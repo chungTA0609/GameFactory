@@ -14,7 +14,9 @@
   },
   "dependencies": {
     "@game-factory/contracts": "workspace:*",
-    "@game-factory/core": "workspace:*"
+    "@game-factory/core": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@openai/codex-sdk": "^0.171.0"
   },
   "scripts": {
     "build": "tsc -b",

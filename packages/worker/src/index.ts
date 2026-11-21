@@ -7,7 +7,7 @@ export const WORKER_BOUNDARY: ModuleBoundary = {
   allowsLlm: true,
   llmInvocationEnabled: true,
   responsibility:
-    "Stateless Execution & Tool Layer housing the FCT-P1-01 Feature Spec & Plan Generator (via injectable configured strong-LLM client) and reserved slots for Codex SDK, Antigravity MCP, prompt-prefix caching, and per-task worker lifecycle.",
+    "Stateless Execution & Tool Layer housing the FCT-P1-01 Feature Spec & Plan Generator, the FCT-P1-05 Codex SDK adapter (core_complex), the FCT-P1-06 Antigravity MCP adapter (small_local), and reserved slots for prompt-prefix caching and per-task worker lifecycle.",
   constraints: [
     "ADR-01: Only Worker layer invokes LLMs; Control Plane (@game-factory/core) stays 100% deterministic (0 LLM tokens).",
     "ADR-06: Conditional single-worker routing (core_complex -> Codex, small_local -> Antigravity).",
@@ -17,8 +17,6 @@ export const WORKER_BOUNDARY: ModuleBoundary = {
 };
 
 const RESERVED_WORKER_ADAPTERS = [
-  "codex (FCT-P1-05)",
-  "antigravity (FCT-P1-06)",
   "prompts (FCT-P1-07)",
   "executor (FCT-P1-08)"
 ] as const;
@@ -32,3 +30,5 @@ export function getWorkerBoundaryInfo(): WorkerBoundaryInfo {
 }
 
 export * from "./spec-generator/index.js";
+export * from "./codex/index.js";
+export * from "./antigravity/index.js";
