@@ -648,7 +648,7 @@ export class TaskPersistenceRepository {
       }
 
       await tx.query(
-        "UPDATE tasks SET current_state = $1, updated_at = NOW() WHERE id = $2",
+        "UPDATE tasks SET current_state = $1, static_check_status = NULL, updated_at = NOW() WHERE id = $2",
         [nextTaskState, input.taskId]
       );
 

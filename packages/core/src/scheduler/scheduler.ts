@@ -495,31 +495,45 @@ export class DagScheduler {
   }
 
   /**
-   * Execution boundary helper: verifies lease fencing validity BEFORE invoking
-   * P0-05 WorkflowEngine.startTaskAttempt (Ready -> Running). Releases the lease
-   * cleanly if the task fails to start due to stale task state.
+   * Execution boundary helper: verifies lease fencing validity (FOR SHARE) and invokes
+   * P0-05 WorkflowEngine.startTaskAttempt (Ready -> Running) within ONE PostgreSQL
+   * transaction so lease expiry/recovery cannot race with task start. Releases the lease
+   * cleanly if the lease was valid but Ready -> Running was rejected due to stale task state.
    */
   public async startClaimedTask(input: StartClaimedTaskInput): Promise<StartClaimedTaskResult> {
-    const validLease = await this.#leaseManager.assertLeaseFencingValid(input.claim.slot.lease);
+    let leaseVerified = false;
 
     try {
-      const started = await this.#workflow.startTaskAttempt({
-        taskId: input.claim.task.id,
-        attemptId: input.claim.attempt.id,
-        expectedSpecRevisionId: input.claim.task.specRevisionId,
-        expectedSpecRevision: input.claim.specRevision,
-        expectedSnapshotHash: input.claim.snapshotHash,
-        actor: input.actor,
-        beforeTaskRef: input.beforeTaskRef ?? null
-      });
+      return await this.#db.withTransaction(async (tx) => {
+        const validLease = await this.#leaseManager.assertLeaseFencingValid(
+          input.claim.slot.lease,
+          tx
+        );
+        leaseVerified = true;
 
-      return { ...started, lease: validLease };
+        const started = await this.#workflow.startTaskAttempt(
+          {
+            taskId: input.claim.task.id,
+            attemptId: input.claim.attempt.id,
+            expectedSpecRevisionId: input.claim.task.specRevisionId,
+            expectedSpecRevision: input.claim.specRevision,
+            expectedSnapshotHash: input.claim.snapshotHash,
+            actor: input.actor,
+            beforeTaskRef: input.beforeTaskRef ?? null
+          },
+          tx
+        );
+
+        return { ...started, lease: validLease };
+      });
     } catch (error) {
       // Avoid leaving an orphaned active lease if Ready -> Running was rejected before execution.
-      try {
-        await this.#leaseManager.releaseClaimedLease(input.claim.slot.lease, input.actor);
-      } catch {
-        // Preserve original start failure.
+      if (leaseVerified) {
+        try {
+          await this.#leaseManager.releaseClaimedLease(input.claim.slot.lease, input.actor);
+        } catch {
+          // Preserve original start failure.
+        }
       }
       throw error;
     }

@@ -387,6 +387,7 @@ export class AuditUsageLeaseRepository {
         AND ($4::uuid IS NULL OR task_id = $4::uuid)
         AND ($5::uuid IS NULL OR attempt_id = $5::uuid)
       LIMIT 1
+      FOR SHARE
       `,
       [
         input.leaseId,

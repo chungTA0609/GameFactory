@@ -67,21 +67,53 @@ export class PostgresDatabase implements TransactionalDatabase {
       throw mapPostgresError(error, "Failed to acquire PostgreSQL client", this.#knownSecrets);
     }
 
+    let destroyClient = false;
     try {
-      await client.query("BEGIN");
-      const executor = new PgClientExecutor(client, this.#knownSecrets);
-      const value = await fn(executor);
-      await client.query("COMMIT");
-      return value;
-    } catch (error) {
       try {
-        await client.query("ROLLBACK");
-      } catch {
-        // Preserve original failure while ensuring client is released safely.
+        await client.query("BEGIN");
+      } catch (error) {
+        destroyClient = true;
+        throw mapPostgresError(
+          error,
+          "Failed to begin PostgreSQL transaction",
+          this.#knownSecrets
+        );
       }
-      throw mapPostgresError(error, "PostgreSQL transaction failed", this.#knownSecrets);
+
+      let value: T;
+      try {
+        const executor = new PgClientExecutor(client, this.#knownSecrets);
+        value = await fn(executor);
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+          // Preserve original failure while discarding broken client from pool.
+        }
+        // SQL errors from PgClientExecutor.query are already mapped to RepositoryError;
+        // domain errors (SchedulerError, WorkflowError, WorktreeError, etc.) propagate unchanged.
+        throw error;
+      }
+
+      try {
+        await client.query("COMMIT");
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+        }
+        throw mapPostgresError(
+          error,
+          "Failed to commit PostgreSQL transaction",
+          this.#knownSecrets
+        );
+      }
+
+      return value;
     } finally {
-      client.release();
+      client.release(destroyClient);
     }
   }
 

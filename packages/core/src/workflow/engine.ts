@@ -4,6 +4,7 @@ import type {
   FactoryRepositories,
   SpecApprovalRecord,
   SqlExecutor,
+  StaticCheckStatus,
   TaskAttemptRecord,
   TaskRecord,
   TaskRunStatus,
@@ -60,6 +61,13 @@ export class WorkflowEngine {
   public constructor(db: TransactionalDatabase, repos: FactoryRepositories) {
     this.#db = db;
     this.#repos = repos;
+  }
+
+  #runInTx<T>(
+    executor: SqlExecutor | undefined,
+    fn: (tx: SqlExecutor) => Promise<T>
+  ): Promise<T> {
+    return executor !== undefined ? fn(executor) : this.#db.withTransaction(fn);
   }
 
   /**
@@ -173,7 +181,7 @@ export class WorkflowEngine {
       readonly taskRunId: string;
       readonly nextTaskState: TaskState;
       readonly nextRunStatus: TaskRunStatus;
-      readonly staticCheckStatus?: "pending" | "pass" | "fail" | "not_applicable" | "blocked";
+      readonly staticCheckStatus?: StaticCheckStatus | null;
       readonly errorSlice?: string | null;
       readonly beforeTaskRef?: string | null;
       readonly commitSha?: string | null;
@@ -187,13 +195,14 @@ export class WorkflowEngine {
       UPDATE tasks
       SET
         current_state = $1,
-        static_check_status = COALESCE($2, static_check_status),
-        latest_commit_sha = COALESCE($3, latest_commit_sha),
+        static_check_status = CASE WHEN $2::boolean THEN $3::text ELSE static_check_status END,
+        latest_commit_sha = COALESCE($4, latest_commit_sha),
         updated_at = NOW()
-      WHERE id = $4
+      WHERE id = $5
       `,
       [
         params.nextTaskState,
+        params.staticCheckStatus !== undefined,
         params.staticCheckStatus ?? null,
         params.commitSha ?? null,
         params.taskId
@@ -364,8 +373,11 @@ export class WorkflowEngine {
   }
 
   /** Ready -> Running */
-  public async startTaskAttempt(input: StartTaskAttemptInput): Promise<TransitionAttemptResult> {
-    return this.#db.withTransaction(async (tx) => {
+  public async startTaskAttempt(
+    input: StartTaskAttemptInput,
+    executor?: SqlExecutor
+  ): Promise<TransitionAttemptResult> {
+    return this.#runInTx(executor, async (tx) => {
       await this.assertSpecRevisionApproved(
         input.expectedSpecRevisionId,
         input.expectedSpecRevision,
@@ -393,6 +405,7 @@ export class WorkflowEngine {
           taskRunId: attempt.taskRunId,
           nextTaskState: "Running",
           nextRunStatus: "running",
+          staticCheckStatus: null,
           beforeTaskRef: input.beforeTaskRef ?? null,
           markStarted: true
         },
@@ -723,7 +736,7 @@ export class WorkflowEngine {
           );
 
           await tx.query(
-            "UPDATE tasks SET current_state = 'Ready', updated_at = NOW() WHERE id = $1",
+            "UPDATE tasks SET current_state = 'Ready', static_check_status = NULL, updated_at = NOW() WHERE id = $1",
             [task.id]
           );
           await tx.query(

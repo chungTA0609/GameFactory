@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-06` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, PostgreSQL schema/migrations/repositories, deterministic state machine & human approval guards, and DAG scheduler with fenced resource leases). Operational runtime commands (`doctor`, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-07` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, PostgreSQL schema/migrations/repositories, deterministic state machine & human approval guards, DAG scheduler with fenced resource leases, and fixed Git worktree manager with Unity `Library/` cache guards). Operational runtime commands (`doctor`, guardrails, context packets, budget/diagnostics, static-check runner, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
 
 ## Source of Truth Documents
 
@@ -127,6 +127,14 @@ Deterministic 0-LLM scheduling and Unity Editor / worktree slot leases live in `
 
 - **DAG scheduling (`DagScheduler`, `evaluateDagSchedule`):** Reuses P0-03 `validateTasksDocument`, P0-04 transactions, and P0-05 `WorkflowEngine` / `evaluateDependencyReleaseEligibility`. Never promotes or claims tasks without human approval of the exact immutable spec revision; enforces `per_task` vs `milestone_only` dependency release with deterministic ordering `(priority ASC, topologicalIndex ASC, taskKey ASC, id ASC)`.
 - **MVP `concurrency=1` & fail-safe lease fencing (`ResourceLeaseManager`):** Enforces one holding lease per slot (`slot-1`) via `uq_resource_leases_one_holding_per_resource` covering both `active` and `recovery_blocked` rows, assigns monotonic `fencing_token` values, validates ownership/fencing at execution boundaries (`LeaseFencingGuard`), and blocks expired leases in `recovery_blocked` until `SlotLivenessVerifier` or explicit human operator clearance confirms no stale worker or `Unity.exe` remains alive.
+
+## Fixed Git Worktree Manager & Unity `Library/` Cache (`FCT-P0-07`)
+
+MVP single-slot worktree lifecycle management lives in `packages/core/src/worktrees/` (exported from `@game-factory/core`) with native Windows PowerShell helper [`scripts/worktree-slot.ps1`](scripts/worktree-slot.ps1):
+
+- **Option A feature branch (`FixedWorktreeManager`):** Manages one persistent secondary worktree (`slot-1`) and one `feat/<feature-id>` branch per feature; records `before_task_ref = HEAD` before each task, inherits prior Static-Check-PASS commits sequentially with no per-task branch/merge, and preserves Unity's gitignored `Library/` cache across branch switches and rollbacks.
+- **Process, lease & diff safety guards:** Uses `WindowsUnityProcessDetector` / `WindowsWorktreeLivenessVerifier` (implementing P0-06 `SlotLivenessVerifier`) plus P0-06 `LeaseFencingGuard` to refuse `checkout`/`switch`/`reset`/remove/merge whenever the tree is dirty, `Unity.exe` is active (or probe is unreliable), or a lease is active/recovery-blocked.
+- **Commit, rollback & feature merge gates:** Exposes `commitVerifiedTaskChanges` (requiring persisted Static Check PASS, excluding `Library/`/secrets while allowing Unity `.meta`/source, and accepting an `FCT-P0-08` `CommitGuardrailHook`), non-destructive `rollbackFailedTaskToBeforeRef` (preserving diff/status to `.recovery-diffs/` before resetting without `-x`), and approval-gated `mergeFeatureBranchIntoBase` (yielding `status: "blocked"` on conflict).
 
 ## Line-Ending Policy (`.gitattributes`)
 
