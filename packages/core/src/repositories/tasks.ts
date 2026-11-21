@@ -262,6 +262,13 @@ export class TaskPersistenceRepository {
     this.#db = db;
   }
 
+  #runInTx<T>(
+    executor: SqlExecutor | undefined,
+    fn: (tx: SqlExecutor) => Promise<T>
+  ): Promise<T> {
+    return executor !== undefined ? fn(executor) : this.#db.withTransaction(fn);
+  }
+
   public async getTaskById(
     taskId: string,
     executor: SqlExecutor = this.#db
@@ -297,10 +304,13 @@ export class TaskPersistenceRepository {
     }));
   }
 
-  public async createTaskRun(input: CreateTaskRunInput): Promise<TaskRunRecord> {
+  public async createTaskRun(
+    input: CreateTaskRunInput,
+    executor?: SqlExecutor
+  ): Promise<TaskRunRecord> {
     const runId = input.id ?? randomUUID();
 
-    return this.#db.withTransaction(async (tx) => {
+    return this.#runInTx(executor, async (tx) => {
       // Lock the parent task row to serialize run_number allocation cleanly.
       const taskCheck = await tx.query<{ id: string }>(
         "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
@@ -346,10 +356,13 @@ export class TaskPersistenceRepository {
     });
   }
 
-  public async createTaskAttempt(input: CreateTaskAttemptInput): Promise<TaskAttemptRecord> {
+  public async createTaskAttempt(
+    input: CreateTaskAttemptInput,
+    executor?: SqlExecutor
+  ): Promise<TaskAttemptRecord> {
     const attemptId = input.id ?? randomUUID();
 
-    return this.#db.withTransaction(async (tx) => {
+    return this.#runInTx(executor, async (tx) => {
       const taskCheck = await tx.query<{ id: string }>(
         "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
         [input.taskId]
@@ -434,7 +447,10 @@ export class TaskPersistenceRepository {
    * Append-only persistence for review_actions + corresponding audit_events entry.
    * Does not overwrite prior review actions.
    */
-  public async recordReviewAction(input: RecordReviewActionInput): Promise<ReviewActionRecord> {
+  public async recordReviewAction(
+    input: RecordReviewActionInput,
+    executor?: SqlExecutor
+  ): Promise<ReviewActionRecord> {
     const actor = assertHumanActor(input.actor);
     const feedback = input.humanFeedback?.trim() ?? null;
     if (input.decision === "rework" && (feedback === null || feedback.length === 0)) {
@@ -446,7 +462,7 @@ export class TaskPersistenceRepository {
 
     const reviewActionId = input.id ?? randomUUID();
 
-    return this.#db.withTransaction(async (tx) => {
+    return this.#runInTx(executor, async (tx) => {
       const inserted = await tx.query<ReviewActionRow>(
         `
         INSERT INTO review_actions (
@@ -521,7 +537,8 @@ export class TaskPersistenceRepository {
    * relational integrity and transactional atomicity only.
    */
   public async recordReworkReviewAndCreateAttempt(
-    input: RecordReworkReviewAndAttemptInput
+    input: RecordReworkReviewAndAttemptInput,
+    executor?: SqlExecutor
   ): Promise<ReworkPersistenceResult> {
     const actor = assertHumanActor(input.actor);
     const feedback = input.humanFeedback.trim();
@@ -539,7 +556,7 @@ export class TaskPersistenceRepository {
     const nextTaskState: TaskState = input.nextTaskState ?? "Ready";
     const nextRunStatus: TaskRunStatus = input.nextRunStatus ?? "ready";
 
-    return this.#db.withTransaction(async (tx) => {
+    return this.#runInTx(executor, async (tx) => {
       const taskLock = await tx.query<{ id: string; spec_revision_id: string }>(
         "SELECT id, spec_revision_id FROM tasks WHERE id = $1 FOR UPDATE",
         [input.taskId]

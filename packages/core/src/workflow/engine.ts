@@ -1,0 +1,1170 @@
+import { validateTaskBudgetForReady } from "../config/policy.js";
+import type {
+  AuditEventRecord,
+  FactoryRepositories,
+  SpecApprovalRecord,
+  SqlExecutor,
+  TaskAttemptRecord,
+  TaskRecord,
+  TaskRunStatus,
+  TaskState,
+  TransactionalDatabase
+} from "../repositories/index.js";
+import { RepositoryError } from "../repositories/errors.js";
+import { WorkflowError } from "./errors.js";
+import {
+  assertHumanReviewActor,
+  assertImmutableRevisionValue,
+  assertTransitionAllowed,
+  assertValidReviewGateMode,
+  evaluateDependencyReleaseEligibility,
+  evaluateFailedRetryPolicy,
+  evaluateFeatureCompletionEligibility,
+  isStaticCheckPass
+} from "./state-machine.js";
+import type {
+  ApproveTaskReviewInput,
+  BlockTaskInHumanReviewInput,
+  CheckFeatureCompletionOptions,
+  CompleteStaticCheckPassInput,
+  CompleteStaticCheckPassResult,
+  EnterStaticCheckInput,
+  FeatureCompletionEligibility,
+  HumanReviewDecisionResult,
+  MarkTaskReadyInput,
+  MarkTaskReadyResult,
+  RecordTaskFailureInput,
+  RejectTaskForReworkInput,
+  RejectTaskForReworkResult,
+  ResolveFailedTaskInput,
+  ResolveFailedTaskResult,
+  RetryPolicyDecision,
+  StartTaskAttemptInput,
+  TransitionAttemptResult
+} from "./types.js";
+
+function mapDuplicateConflict(error: unknown, context: string): never {
+  if (error instanceof RepositoryError && error.code === "DB_DUPLICATE_CONFLICT") {
+    throw new WorkflowError(
+      "WF_DUPLICATE_IDEMPOTENCY_KEY",
+      `${context}: duplicate request or conflicting active state (${error.constraint ?? "unique constraint"}).`
+    );
+  }
+  throw error;
+}
+
+export class WorkflowEngine {
+  readonly #db: TransactionalDatabase;
+  readonly #repos: FactoryRepositories;
+
+  public constructor(db: TransactionalDatabase, repos: FactoryRepositories) {
+    this.#db = db;
+    this.#repos = repos;
+  }
+
+  /**
+   * Independent human spec-approval guard: verifies that the exact immutable
+   * (spec_revision_id, spec_revision, snapshot_hash) has an explicit human
+   * 'approved' record in spec_approvals. Required in both per_task and milestone_only.
+   */
+  public async assertSpecRevisionApproved(
+    specRevisionId: string,
+    expectedSpecRevision: string,
+    expectedSnapshotHash: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<SpecApprovalRecord> {
+    assertImmutableRevisionValue(expectedSpecRevision, specRevisionId);
+
+    const revision = await this.#repos.specRevisions.getSpecRevisionById(specRevisionId, executor);
+    if (revision === undefined) {
+      throw new WorkflowError(
+        "WF_ENTITY_NOT_FOUND",
+        `Spec revision "${specRevisionId}" does not exist.`,
+        { specRevisionId }
+      );
+    }
+
+    if (
+      revision.specRevision !== expectedSpecRevision ||
+      revision.snapshotHash !== expectedSnapshotHash
+    ) {
+      throw new WorkflowError(
+        "WF_STALE_SPEC_REVISION",
+        `Spec revision mismatch: expected "${expectedSpecRevision}" (${expectedSnapshotHash}), found "${revision.specRevision}" (${revision.snapshotHash}).`,
+        { specRevisionId, specRevision: revision.specRevision }
+      );
+    }
+
+    const approval = await this.#repos.specRevisions.getApprovedSpecRevision(
+      specRevisionId,
+      executor
+    );
+    if (
+      approval === undefined ||
+      approval.decision !== "approved" ||
+      approval.specRevision !== revision.specRevision ||
+      approval.snapshotHash !== revision.snapshotHash
+    ) {
+      throw new WorkflowError(
+        "WF_SPEC_APPROVAL_REQUIRED",
+        `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) has not been approved by a human; production cannot start.`,
+        { specRevisionId, specRevision: revision.specRevision }
+      );
+    }
+
+    return approval;
+  }
+
+  async #lockTask(
+    taskId: string,
+    expectedSpecRevisionId: string,
+    tx: SqlExecutor
+  ): Promise<TaskRecord> {
+    await tx.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [taskId]);
+    const task = await this.#repos.tasks.getTaskById(taskId, tx);
+    if (task === undefined) {
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${taskId}" not found.`, { taskId });
+    }
+    if (task.specRevisionId !== expectedSpecRevisionId) {
+      throw new WorkflowError(
+        "WF_STALE_SPEC_REVISION",
+        `Task "${taskId}" belongs to spec revision "${task.specRevisionId}", not "${expectedSpecRevisionId}".`,
+        { taskId, specRevisionId: expectedSpecRevisionId }
+      );
+    }
+    return task;
+  }
+
+  async #assertLatestAttemptInState(
+    taskId: string,
+    attemptId: string,
+    expectedState: TaskState,
+    tx: SqlExecutor
+  ): Promise<TaskAttemptRecord> {
+    const latest = await this.#repos.tasks.getLatestAttemptForTask(taskId, tx);
+    if (latest === undefined) {
+      throw new WorkflowError(
+        "WF_ENTITY_NOT_FOUND",
+        `No task attempt found for task "${taskId}".`,
+        { taskId, attemptId }
+      );
+    }
+    if (latest.id !== attemptId) {
+      throw new WorkflowError(
+        "WF_STALE_ATTEMPT",
+        `Attempt "${attemptId}" is stale; latest attempt for task "${taskId}" is "${latest.id}" (#${latest.attemptNumber}).`,
+        { taskId, attemptId }
+      );
+    }
+    if (latest.state !== expectedState) {
+      throw new WorkflowError(
+        "WF_STALE_STATE",
+        `Attempt "${attemptId}" is in state "${latest.state}", expected "${expectedState}".`,
+        { taskId, attemptId, fromState: latest.state }
+      );
+    }
+    return latest;
+  }
+
+  async #updateTaskAndAttemptStates(
+    params: {
+      readonly taskId: string;
+      readonly attemptId: string;
+      readonly taskRunId: string;
+      readonly nextTaskState: TaskState;
+      readonly nextRunStatus: TaskRunStatus;
+      readonly staticCheckStatus?: "pending" | "pass" | "fail" | "not_applicable" | "blocked";
+      readonly errorSlice?: string | null;
+      readonly beforeTaskRef?: string | null;
+      readonly commitSha?: string | null;
+      readonly markStarted?: boolean;
+      readonly markFinished?: boolean;
+    },
+    tx: SqlExecutor
+  ): Promise<{ readonly task: TaskRecord; readonly attempt: TaskAttemptRecord }> {
+    await tx.query(
+      `
+      UPDATE tasks
+      SET
+        current_state = $1,
+        static_check_status = COALESCE($2, static_check_status),
+        latest_commit_sha = COALESCE($3, latest_commit_sha),
+        updated_at = NOW()
+      WHERE id = $4
+      `,
+      [
+        params.nextTaskState,
+        params.staticCheckStatus ?? null,
+        params.commitSha ?? null,
+        params.taskId
+      ]
+    );
+
+    await tx.query(
+      `
+      UPDATE task_runs
+      SET
+        status = $1,
+        before_task_ref = COALESCE($2, before_task_ref),
+        commit_sha = COALESCE($3, commit_sha),
+        started_at = CASE WHEN $4 THEN COALESCE(started_at, NOW()) ELSE started_at END,
+        finished_at = CASE WHEN $5 THEN NOW() ELSE finished_at END,
+        updated_at = NOW()
+      WHERE id = $6 AND task_id = $7
+      `,
+      [
+        params.nextRunStatus,
+        params.beforeTaskRef ?? null,
+        params.commitSha ?? null,
+        params.markStarted === true,
+        params.markFinished === true,
+        params.taskRunId,
+        params.taskId
+      ]
+    );
+
+    await tx.query(
+      `
+      UPDATE task_attempts
+      SET
+        state = $1,
+        error_slice = COALESCE($2, error_slice),
+        before_task_ref = COALESCE($3, before_task_ref),
+        commit_sha = COALESCE($4, commit_sha),
+        started_at = CASE WHEN $5 THEN COALESCE(started_at, NOW()) ELSE started_at END,
+        finished_at = CASE WHEN $6 THEN NOW() ELSE finished_at END,
+        updated_at = NOW()
+      WHERE id = $7 AND task_id = $8
+      `,
+      [
+        params.nextTaskState,
+        params.errorSlice ?? null,
+        params.beforeTaskRef ?? null,
+        params.commitSha ?? null,
+        params.markStarted === true,
+        params.markFinished === true,
+        params.attemptId,
+        params.taskId
+      ]
+    );
+
+    const updatedTask = await this.#repos.tasks.getTaskById(params.taskId, tx);
+    const updatedAttempt = await this.#repos.tasks.getAttemptById(params.attemptId, tx);
+    if (updatedTask === undefined || updatedAttempt === undefined) {
+      throw new WorkflowError(
+        "WF_ENTITY_NOT_FOUND",
+        `Updated task "${params.taskId}" or attempt "${params.attemptId}" could not be reloaded.`,
+        { taskId: params.taskId, attemptId: params.attemptId }
+      );
+    }
+
+    return { task: updatedTask, attempt: updatedAttempt };
+  }
+
+  /**
+   * Created -> Ready:
+   * Enforces exact immutable spec approval, valid handler budget policy, and
+   * atomically creates the initial run, initial Ready attempt, and audit event.
+   */
+  public async markTaskReady(input: MarkTaskReadyInput): Promise<MarkTaskReadyResult> {
+    try {
+      return await this.#db.withTransaction(async (tx) => {
+        await this.assertSpecRevisionApproved(
+          input.expectedSpecRevisionId,
+          input.expectedSpecRevision,
+          input.expectedSnapshotHash,
+          tx
+        );
+
+        const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        assertTransitionAllowed(task.currentState, "Ready", { taskId: task.id });
+        if (task.currentState !== "Created") {
+          throw new WorkflowError(
+            "WF_STALE_STATE",
+            `markTaskReady requires task in state "Created" (found "${task.currentState}").`,
+            { taskId: task.id, fromState: task.currentState, toState: "Ready" }
+          );
+        }
+
+        const budgetIssues = validateTaskBudgetForReady({
+          handler: task.handler,
+          maxTokens: task.maxTokens,
+          maxTurns: task.maxTurns,
+          compileRetries: task.compileRetries
+        });
+        if (budgetIssues.length > 0) {
+          throw new WorkflowError(
+            "WF_BUDGET_POLICY_VIOLATION",
+            budgetIssues.map((i) => `${i.code}: ${i.message}`).join("; "),
+            { taskId: task.id, fromState: "Created", toState: "Ready" }
+          );
+        }
+
+        const taskRun = await this.#repos.tasks.createTaskRun(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            taskId: task.id,
+            idempotencyKey: input.runIdempotencyKey,
+            status: "ready",
+            beforeTaskRef: input.beforeTaskRef ?? null
+          },
+          tx
+        );
+
+        const attempt = await this.#repos.tasks.createTaskAttempt(
+          {
+            taskRunId: taskRun.id,
+            taskId: task.id,
+            specRevisionId: task.specRevisionId,
+            attemptKind: "initial",
+            state: "Ready",
+            idempotencyKey: input.attemptIdempotencyKey,
+            beforeTaskRef: input.beforeTaskRef ?? null
+          },
+          tx
+        );
+
+        await tx.query("UPDATE tasks SET current_state = 'Ready', updated_at = NOW() WHERE id = $1", [
+          task.id
+        ]);
+        const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+        if (updatedTask === undefined) {
+          throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" vanished.`, {
+            taskId: task.id
+          });
+        }
+
+        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            taskId: task.id,
+            attemptId: attempt.id,
+            eventType: "task.transition.ready",
+            actor: input.actor,
+            payload: {
+              from_state: "Created",
+              to_state: "Ready",
+              spec_revision: input.expectedSpecRevision,
+              snapshot_hash: input.expectedSnapshotHash,
+              task_run_id: taskRun.id
+            }
+          },
+          tx
+        );
+
+        return { task: updatedTask, taskRun, attempt, auditEvent };
+      });
+    } catch (error) {
+      mapDuplicateConflict(error, "markTaskReady");
+    }
+  }
+
+  /** Ready -> Running */
+  public async startTaskAttempt(input: StartTaskAttemptInput): Promise<TransitionAttemptResult> {
+    return this.#db.withTransaction(async (tx) => {
+      await this.assertSpecRevisionApproved(
+        input.expectedSpecRevisionId,
+        input.expectedSpecRevision,
+        input.expectedSnapshotHash,
+        tx
+      );
+
+      const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+      assertTransitionAllowed(task.currentState, "Running", {
+        taskId: task.id,
+        attemptId: input.attemptId
+      });
+
+      const attempt = await this.#assertLatestAttemptInState(
+        task.id,
+        input.attemptId,
+        "Ready",
+        tx
+      );
+
+      const updated = await this.#updateTaskAndAttemptStates(
+        {
+          taskId: task.id,
+          attemptId: attempt.id,
+          taskRunId: attempt.taskRunId,
+          nextTaskState: "Running",
+          nextRunStatus: "running",
+          beforeTaskRef: input.beforeTaskRef ?? null,
+          markStarted: true
+        },
+        tx
+      );
+
+      const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+        {
+          projectId: task.projectId,
+          featureRecordId: task.featureRecordId,
+          specRevisionId: task.specRevisionId,
+          taskId: task.id,
+          attemptId: attempt.id,
+          eventType: "task.transition.running",
+          actor: input.actor,
+          payload: {
+            from_state: "Ready",
+            to_state: "Running",
+            attempt_number: attempt.attemptNumber,
+            attempt_kind: attempt.attemptKind
+          }
+        },
+        tx
+      );
+
+      return { ...updated, auditEvent };
+    });
+  }
+
+  /** Running -> Static Check */
+  public async enterStaticCheck(input: EnterStaticCheckInput): Promise<TransitionAttemptResult> {
+    return this.#db.withTransaction(async (tx) => {
+      const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+      assertTransitionAllowed(task.currentState, "Static Check", {
+        taskId: task.id,
+        attemptId: input.attemptId
+      });
+
+      const attempt = await this.#assertLatestAttemptInState(
+        task.id,
+        input.attemptId,
+        "Running",
+        tx
+      );
+
+      const updated = await this.#updateTaskAndAttemptStates(
+        {
+          taskId: task.id,
+          attemptId: attempt.id,
+          taskRunId: attempt.taskRunId,
+          nextTaskState: "Static Check",
+          nextRunStatus: "static_check",
+          staticCheckStatus: "pending"
+        },
+        tx
+      );
+
+      const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+        {
+          projectId: task.projectId,
+          featureRecordId: task.featureRecordId,
+          specRevisionId: task.specRevisionId,
+          taskId: task.id,
+          attemptId: attempt.id,
+          eventType: "task.transition.static_check",
+          actor: input.actor,
+          payload: { from_state: "Running", to_state: "Static Check" }
+        },
+        tx
+      );
+
+      return { ...updated, auditEvent };
+    });
+  }
+
+  /**
+   * Static Check -> Human Review:
+   * Requires staticCheckStatus === "pass". Never fabricates a human approval event.
+   * Returns derived dependencyEligibility according to the feature's review_gate_mode.
+   */
+  public async completeStaticCheckPass(
+    input: CompleteStaticCheckPassInput
+  ): Promise<CompleteStaticCheckPassResult> {
+    if (!isStaticCheckPass(input.staticCheckStatus)) {
+      throw new WorkflowError(
+        "WF_STATIC_CHECK_NOT_PASSED",
+        `Static Check -> Human Review requires staticCheckStatus="pass" (received "${input.staticCheckStatus}").`,
+        { taskId: input.taskId, attemptId: input.attemptId, fromState: "Static Check", toState: "Human Review" }
+      );
+    }
+
+    return this.#db.withTransaction(async (tx) => {
+      const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+      assertTransitionAllowed(task.currentState, "Human Review", {
+        taskId: task.id,
+        attemptId: input.attemptId
+      });
+
+      const attempt = await this.#assertLatestAttemptInState(
+        task.id,
+        input.attemptId,
+        "Static Check",
+        tx
+      );
+
+      const feature = await this.#repos.projects.getFeatureById(task.featureRecordId, tx);
+      if (feature === undefined) {
+        throw new WorkflowError(
+          "WF_ENTITY_NOT_FOUND",
+          `Feature "${task.featureRecordId}" not found.`,
+          { taskId: task.id }
+        );
+      }
+
+      const mode = assertValidReviewGateMode(feature.reviewGateMode);
+
+      const updated = await this.#updateTaskAndAttemptStates(
+        {
+          taskId: task.id,
+          attemptId: attempt.id,
+          taskRunId: attempt.taskRunId,
+          nextTaskState: "Human Review",
+          nextRunStatus: "human_review",
+          staticCheckStatus: "pass",
+          commitSha: input.commitSha ?? null,
+          markFinished: true
+        },
+        tx
+      );
+
+      const dependencyEligibility = evaluateDependencyReleaseEligibility(updated.task, mode);
+
+      const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+        {
+          projectId: task.projectId,
+          featureRecordId: task.featureRecordId,
+          specRevisionId: task.specRevisionId,
+          taskId: task.id,
+          attemptId: attempt.id,
+          eventType: "task.transition.human_review",
+          actor: input.actor,
+          payload: {
+            from_state: "Static Check",
+            to_state: "Human Review",
+            static_check_status: "pass",
+            commit_sha: input.commitSha ?? null,
+            review_gate_mode: mode,
+            dependency_releasable: dependencyEligibility.dependencyReleasable,
+            requires_individual_human_review: dependencyEligibility.requiresIndividualHumanReview
+          }
+        },
+        tx
+      );
+
+      return { ...updated, auditEvent, dependencyEligibility };
+    });
+  }
+
+  /**
+   * Running -> Failed OR Static Check -> Failed.
+   * Explicitly forbids Created -> Failed or any other unlisted source state.
+   */
+  public async recordFailure(input: RecordTaskFailureInput): Promise<TransitionAttemptResult> {
+    const reason = input.failureReason.trim();
+    if (reason.length === 0) {
+      throw new WorkflowError(
+        "WF_FAILURE_RECORD_REQUIRED",
+        "Transitioning to Failed requires a non-empty failureReason.",
+        { taskId: input.taskId, attemptId: input.attemptId, toState: "Failed" }
+      );
+    }
+
+    return this.#db.withTransaction(async (tx) => {
+      const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+      assertTransitionAllowed(task.currentState, "Failed", {
+        taskId: task.id,
+        attemptId: input.attemptId
+      });
+
+      if (task.currentState !== input.expectedFromState) {
+        throw new WorkflowError(
+          "WF_STALE_STATE",
+          `Task "${task.id}" is in state "${task.currentState}", expected "${input.expectedFromState}".`,
+          { taskId: task.id, attemptId: input.attemptId, fromState: task.currentState, toState: "Failed" }
+        );
+      }
+
+      const attempt = await this.#assertLatestAttemptInState(
+        task.id,
+        input.attemptId,
+        input.expectedFromState,
+        tx
+      );
+
+      const updated = await this.#updateTaskAndAttemptStates(
+        {
+          taskId: task.id,
+          attemptId: attempt.id,
+          taskRunId: attempt.taskRunId,
+          nextTaskState: "Failed",
+          nextRunStatus: "failed",
+          ...(input.expectedFromState === "Static Check" ? { staticCheckStatus: "fail" as const } : {}),
+          errorSlice: input.errorSlice ?? reason,
+          markFinished: true
+        },
+        tx
+      );
+
+      const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+        {
+          projectId: task.projectId,
+          featureRecordId: task.featureRecordId,
+          specRevisionId: task.specRevisionId,
+          taskId: task.id,
+          attemptId: attempt.id,
+          eventType: "task.transition.failed",
+          actor: input.actor,
+          payload: {
+            from_state: input.expectedFromState,
+            to_state: "Failed",
+            failure_reason: reason
+          }
+        },
+        tx
+      );
+
+      return { ...updated, auditEvent };
+    });
+  }
+
+  /**
+   * Failed -> Ready (bounded compile retry) OR Failed -> Blocked (limits exceeded / non-recoverable).
+   */
+  public async resolveFailedTask(input: ResolveFailedTaskInput): Promise<ResolveFailedTaskResult> {
+    try {
+      return await this.#db.withTransaction(async (tx) => {
+        const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        if (task.currentState !== "Failed") {
+          throw new WorkflowError(
+            "WF_STALE_STATE",
+            `resolveFailedTask requires task in state "Failed" (found "${task.currentState}").`,
+            { taskId: task.id, attemptId: input.failedAttemptId, fromState: task.currentState }
+          );
+        }
+
+        const failedAttempt = await this.#assertLatestAttemptInState(
+          task.id,
+          input.failedAttemptId,
+          "Failed",
+          tx
+        );
+
+        let decision: RetryPolicyDecision;
+        if (input.forceBlockReason !== undefined && input.forceBlockReason.trim().length > 0) {
+          decision = {
+            canRetry: false,
+            targetState: "Blocked",
+            reason: input.forceBlockReason.trim()
+          };
+        } else {
+          // Count compile_retry attempts since the latest initial/rework attempt cycle.
+          const retryCountResult = await tx.query<{ retry_count: string | number }>(
+            `
+            SELECT COUNT(*) AS retry_count
+            FROM task_attempts
+            WHERE task_id = $1
+              AND attempt_kind = 'compile_retry'
+              AND attempt_number > COALESCE(
+                (
+                  SELECT MAX(attempt_number)
+                  FROM task_attempts
+                  WHERE task_id = $1 AND attempt_kind IN ('initial', 'rework')
+                ),
+                0
+              )
+            `,
+            [task.id]
+          );
+          const compileRetriesUsed = Number(retryCountResult.rows[0]?.retry_count ?? 0);
+
+          decision = evaluateFailedRetryPolicy({
+            handler: task.handler,
+            compileRetriesUsed,
+            maxCompileRetries: task.compileRetries,
+            maxTokens: task.maxTokens,
+            maxTurns: task.maxTurns,
+            ...(input.tokensUsed !== undefined ? { tokensUsed: input.tokensUsed } : {}),
+            ...(input.turnsUsed !== undefined ? { turnsUsed: input.turnsUsed } : {}),
+            ...(input.recoverable !== undefined ? { recoverable: input.recoverable } : {})
+          });
+        }
+
+        assertTransitionAllowed("Failed", decision.targetState, {
+          taskId: task.id,
+          attemptId: failedAttempt.id
+        });
+
+        if (decision.canRetry) {
+          await this.assertSpecRevisionApproved(
+            input.expectedSpecRevisionId,
+            input.expectedSpecRevision,
+            input.expectedSnapshotHash,
+            tx
+          );
+
+          if (
+            input.retryAttemptIdempotencyKey === undefined ||
+            input.retryAttemptIdempotencyKey.trim().length === 0
+          ) {
+            throw new WorkflowError(
+              "WF_INVALID_INPUT",
+              "retryAttemptIdempotencyKey is required when scheduling a Failed -> Ready retry attempt.",
+              { taskId: task.id, attemptId: failedAttempt.id, fromState: "Failed", toState: "Ready" }
+            );
+          }
+
+          const newAttempt = await this.#repos.tasks.createTaskAttempt(
+            {
+              taskRunId: failedAttempt.taskRunId,
+              taskId: task.id,
+              specRevisionId: task.specRevisionId,
+              attemptKind: "compile_retry",
+              state: "Ready",
+              idempotencyKey: input.retryAttemptIdempotencyKey,
+              beforeTaskRef: input.beforeTaskRef ?? failedAttempt.beforeTaskRef
+            },
+            tx
+          );
+
+          await tx.query(
+            "UPDATE tasks SET current_state = 'Ready', updated_at = NOW() WHERE id = $1",
+            [task.id]
+          );
+          await tx.query(
+            "UPDATE task_runs SET status = 'ready', updated_at = NOW() WHERE id = $1 AND task_id = $2",
+            [failedAttempt.taskRunId, task.id]
+          );
+
+          const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+          if (updatedTask === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
+              taskId: task.id
+            });
+          }
+
+          const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: task.projectId,
+              featureRecordId: task.featureRecordId,
+              specRevisionId: task.specRevisionId,
+              taskId: task.id,
+              attemptId: newAttempt.id,
+              eventType: "task.transition.retry_ready",
+              actor: input.actor,
+              payload: {
+                from_state: "Failed",
+                to_state: "Ready",
+                previous_attempt_id: failedAttempt.id,
+                new_attempt_id: newAttempt.id,
+                reason: decision.reason
+              }
+            },
+            tx
+          );
+
+          return { decision, task: updatedTask, newAttempt, auditEvent };
+        }
+
+        await tx.query(
+          "UPDATE tasks SET current_state = 'Blocked', updated_at = NOW() WHERE id = $1",
+          [task.id]
+        );
+        await tx.query(
+          "UPDATE task_runs SET status = 'blocked', finished_at = NOW(), updated_at = NOW() WHERE id = $1 AND task_id = $2",
+          [failedAttempt.taskRunId, task.id]
+        );
+
+        const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+        if (updatedTask === undefined) {
+          throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
+            taskId: task.id
+          });
+        }
+
+        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            taskId: task.id,
+            attemptId: failedAttempt.id,
+            eventType: "task.transition.blocked",
+            actor: input.actor,
+            payload: {
+              from_state: "Failed",
+              to_state: "Blocked",
+              failed_attempt_id: failedAttempt.id,
+              reason: decision.reason
+            }
+          },
+          tx
+        );
+
+        return { decision, task: updatedTask, auditEvent };
+      });
+    } catch (error) {
+      mapDuplicateConflict(error, "resolveFailedTask");
+    }
+  }
+
+  /** Human Review -> Completed (explicit human approval required) */
+  public async approveTaskInHumanReview(
+    input: ApproveTaskReviewInput
+  ): Promise<HumanReviewDecisionResult> {
+    const actor = assertHumanReviewActor(input.actor);
+
+    try {
+      return await this.#db.withTransaction(async (tx) => {
+        await this.assertSpecRevisionApproved(
+          input.expectedSpecRevisionId,
+          input.expectedSpecRevision,
+          input.expectedSnapshotHash,
+          tx
+        );
+
+        const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        assertTransitionAllowed(task.currentState, "Completed", {
+          taskId: task.id,
+          attemptId: input.attemptId
+        });
+
+        if (task.staticCheckStatus !== "pass") {
+          throw new WorkflowError(
+            "WF_STATIC_CHECK_NOT_PASSED",
+            `Task "${task.id}" cannot be approved without staticCheckStatus="pass".`,
+            { taskId: task.id, attemptId: input.attemptId, fromState: task.currentState, toState: "Completed" }
+          );
+        }
+
+        const attempt = await this.#assertLatestAttemptInState(
+          task.id,
+          input.attemptId,
+          "Human Review",
+          tx
+        );
+
+        const feature = await this.#repos.projects.getFeatureById(task.featureRecordId, tx);
+        if (feature === undefined) {
+          throw new WorkflowError(
+            "WF_ENTITY_NOT_FOUND",
+            `Feature "${task.featureRecordId}" not found.`,
+            { taskId: task.id }
+          );
+        }
+
+        const reviewAction = await this.#repos.tasks.recordReviewAction(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            specRevision: input.expectedSpecRevision,
+            taskId: task.id,
+            attemptId: attempt.id,
+            actor,
+            decision: "approve",
+            humanFeedback: input.note ?? null,
+            idempotencyKey: input.reviewIdempotencyKey
+          },
+          tx
+        );
+
+        const updated = await this.#updateTaskAndAttemptStates(
+          {
+            taskId: task.id,
+            attemptId: attempt.id,
+            taskRunId: attempt.taskRunId,
+            nextTaskState: "Completed",
+            nextRunStatus: "completed",
+            markFinished: true
+          },
+          tx
+        );
+
+        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            taskId: task.id,
+            attemptId: attempt.id,
+            reviewActionId: reviewAction.id,
+            eventType: "task.transition.completed",
+            actor,
+            payload: {
+              from_state: "Human Review",
+              to_state: "Completed",
+              spec_revision: input.expectedSpecRevision,
+              review_action_id: reviewAction.id
+            }
+          },
+          tx
+        );
+
+        const dependencyEligibility = evaluateDependencyReleaseEligibility(
+          updated.task,
+          assertValidReviewGateMode(feature.reviewGateMode)
+        );
+
+        return {
+          ...updated,
+          reviewAction,
+          auditEvent,
+          dependencyEligibility
+        };
+      });
+    } catch (error) {
+      mapDuplicateConflict(error, "approveTaskInHumanReview");
+    }
+  }
+
+  /**
+   * Human Review -> Ready (Reject / Rework):
+   * Atomically persists the immutable review_actions row with nonempty human_feedback
+   * AND creates the new rework task_attempts row carrying the latest human_feedback
+   * snapshot and source_review_action_id via P0-04's recordReworkReviewAndCreateAttempt
+   * inside ONE PostgreSQL transaction.
+   */
+  public async rejectTaskForRework(
+    input: RejectTaskForReworkInput
+  ): Promise<RejectTaskForReworkResult> {
+    const actor = assertHumanReviewActor(input.actor);
+    const feedback = input.humanFeedback.trim();
+    if (feedback.length === 0) {
+      throw new WorkflowError(
+        "WF_REVIEW_FEEDBACK_REQUIRED",
+        "Reject / Rework requires a non-empty human_feedback (review_note).",
+        { taskId: input.taskId, attemptId: input.reviewedAttemptId, fromState: "Human Review", toState: "Ready" }
+      );
+    }
+
+    try {
+      return await this.#db.withTransaction(async (tx) => {
+        await this.assertSpecRevisionApproved(
+          input.expectedSpecRevisionId,
+          input.expectedSpecRevision,
+          input.expectedSnapshotHash,
+          tx
+        );
+
+        const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        assertTransitionAllowed(task.currentState, "Ready", {
+          taskId: task.id,
+          attemptId: input.reviewedAttemptId
+        });
+        if (task.currentState !== "Human Review") {
+          throw new WorkflowError(
+            "WF_STALE_STATE",
+            `Reject / Rework requires task in state "Human Review" (found "${task.currentState}").`,
+            { taskId: task.id, attemptId: input.reviewedAttemptId, fromState: task.currentState, toState: "Ready" }
+          );
+        }
+
+        const reviewedAttempt = await this.#assertLatestAttemptInState(
+          task.id,
+          input.reviewedAttemptId,
+          "Human Review",
+          tx
+        );
+
+        const reworkResult = await this.#repos.tasks.recordReworkReviewAndCreateAttempt(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            specRevision: input.expectedSpecRevision,
+            taskId: task.id,
+            taskRunId: reviewedAttempt.taskRunId,
+            reviewedAttemptId: reviewedAttempt.id,
+            actor,
+            humanFeedback: feedback,
+            reviewIdempotencyKey: input.reviewIdempotencyKey,
+            attemptIdempotencyKey: input.attemptIdempotencyKey,
+            newAttemptState: "Ready",
+            nextTaskState: "Ready",
+            nextRunStatus: "ready",
+            beforeTaskRef: input.beforeTaskRef ?? reviewedAttempt.beforeTaskRef
+          },
+          tx
+        );
+
+        const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+        if (updatedTask === undefined) {
+          throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
+            taskId: task.id
+          });
+        }
+
+        return {
+          ...reworkResult,
+          task: updatedTask
+        };
+      });
+    } catch (error) {
+      mapDuplicateConflict(error, "rejectTaskForRework");
+    }
+  }
+
+  /** Human Review -> Blocked (explicit human block decision) */
+  public async blockTaskInHumanReview(
+    input: BlockTaskInHumanReviewInput
+  ): Promise<HumanReviewDecisionResult> {
+    const actor = assertHumanReviewActor(input.actor);
+    const reason = input.reason.trim();
+    if (reason.length === 0) {
+      throw new WorkflowError(
+        "WF_BLOCK_REASON_REQUIRED",
+        "Explicitly blocking a task in Human Review requires a non-empty reason.",
+        { taskId: input.taskId, attemptId: input.attemptId, fromState: "Human Review", toState: "Blocked" }
+      );
+    }
+
+    try {
+      return await this.#db.withTransaction(async (tx) => {
+        await this.assertSpecRevisionApproved(
+          input.expectedSpecRevisionId,
+          input.expectedSpecRevision,
+          input.expectedSnapshotHash,
+          tx
+        );
+
+        const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        assertTransitionAllowed(task.currentState, "Blocked", {
+          taskId: task.id,
+          attemptId: input.attemptId
+        });
+        if (task.currentState !== "Human Review") {
+          throw new WorkflowError(
+            "WF_STALE_STATE",
+            `Human Review block requires task in state "Human Review" (found "${task.currentState}").`,
+            { taskId: task.id, attemptId: input.attemptId, fromState: task.currentState, toState: "Blocked" }
+          );
+        }
+
+        const attempt = await this.#assertLatestAttemptInState(
+          task.id,
+          input.attemptId,
+          "Human Review",
+          tx
+        );
+
+        const feature = await this.#repos.projects.getFeatureById(task.featureRecordId, tx);
+        if (feature === undefined) {
+          throw new WorkflowError(
+            "WF_ENTITY_NOT_FOUND",
+            `Feature "${task.featureRecordId}" not found.`,
+            { taskId: task.id }
+          );
+        }
+
+        const reviewAction = await this.#repos.tasks.recordReviewAction(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            specRevision: input.expectedSpecRevision,
+            taskId: task.id,
+            attemptId: attempt.id,
+            actor,
+            decision: "block",
+            humanFeedback: reason,
+            idempotencyKey: input.reviewIdempotencyKey
+          },
+          tx
+        );
+
+        const updated = await this.#updateTaskAndAttemptStates(
+          {
+            taskId: task.id,
+            attemptId: attempt.id,
+            taskRunId: attempt.taskRunId,
+            nextTaskState: "Blocked",
+            nextRunStatus: "blocked",
+            markFinished: true
+          },
+          tx
+        );
+
+        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: task.projectId,
+            featureRecordId: task.featureRecordId,
+            specRevisionId: task.specRevisionId,
+            taskId: task.id,
+            attemptId: attempt.id,
+            reviewActionId: reviewAction.id,
+            eventType: "task.transition.blocked_by_human",
+            actor,
+            payload: {
+              from_state: "Human Review",
+              to_state: "Blocked",
+              spec_revision: input.expectedSpecRevision,
+              review_action_id: reviewAction.id,
+              reason
+            }
+          },
+          tx
+        );
+
+        const dependencyEligibility = evaluateDependencyReleaseEligibility(
+          updated.task,
+          assertValidReviewGateMode(feature.reviewGateMode)
+        );
+
+        return {
+          ...updated,
+          reviewAction,
+          auditEvent,
+          dependencyEligibility
+        };
+      });
+    } catch (error) {
+      mapDuplicateConflict(error, "blockTaskInHumanReview");
+    }
+  }
+
+  /**
+   * Checks persisted spec approval, tasks, and explicit human review_actions to determine
+   * whether a feature is eligible for completion/release without ever treating Static Check
+   * PASS alone as feature/release approval.
+   */
+  public async checkFeatureCompletionEligibility(
+    options: CheckFeatureCompletionOptions,
+    executor: SqlExecutor = this.#db
+  ): Promise<FeatureCompletionEligibility> {
+    assertImmutableRevisionValue(options.expectedSpecRevision, options.specRevisionId);
+
+    const feature = await this.#repos.projects.getFeatureById(options.featureRecordId, executor);
+    if (feature === undefined) {
+      throw new WorkflowError(
+        "WF_ENTITY_NOT_FOUND",
+        `Feature "${options.featureRecordId}" not found.`
+      );
+    }
+
+    const specApproval = await this.#repos.specRevisions.getApprovedSpecRevision(
+      options.specRevisionId,
+      executor
+    );
+    const tasks = await this.#repos.tasks.listTasksBySpecRevision(options.specRevisionId, executor);
+
+    const approvedTaskRows = await executor.query<{ task_id: string }>(
+      `
+      SELECT DISTINCT task_id
+      FROM review_actions
+      WHERE feature_record_id = $1
+        AND spec_revision_id = $2
+        AND decision = 'approve'
+      `,
+      [options.featureRecordId, options.specRevisionId]
+    );
+
+    const humanApprovedTaskIds = new Set(approvedTaskRows.rows.map((row) => row.task_id));
+
+    return evaluateFeatureCompletionEligibility({
+      featureRecordId: options.featureRecordId,
+      specRevisionId: options.specRevisionId,
+      specRevision: options.expectedSpecRevision,
+      snapshotHash: options.expectedSnapshotHash,
+      reviewGateMode: assertValidReviewGateMode(feature.reviewGateMode),
+      specApproval,
+      tasks,
+      humanApprovedTaskIds
+    });
+  }
+}

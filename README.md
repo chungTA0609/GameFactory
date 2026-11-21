@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-04` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, and PostgreSQL schema, migrations, and repository/transaction layer). Operational runtime commands (`doctor`, state machine, scheduler, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-05` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, PostgreSQL schema/migrations/repositories, and deterministic state machine & human approval guards). Operational runtime commands (`doctor`, scheduler, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
 
 ## Source of Truth Documents
 
@@ -111,6 +111,15 @@ Versioned runtime schemas (for per-feature outputs, **not** `docs/implementation
 - **Versioned SQL migrations:** [`migrations/0001_initial_factory_schema.sql`](migrations/0001_initial_factory_schema.sql) defines tables, constraints, unique indexes, and append-only/immutability triggers for `projects`, `features`, immutable `spec_revisions`, `spec_approvals` (bound strictly to `spec_revision_id` + `spec_revision` + `snapshot_hash`), `tasks`, `task_dependencies`, `task_runs`, `task_attempts`, `review_actions`, `audit_events`, `tool_usage_records`, and `resource_leases`.
 - **Migration runner & repositories:** `packages/core/src/repositories/` uses `pg` (0 LLM dependencies), records applied migration SHA-256 checksums in `schema_migrations` under a PostgreSQL advisory lock, resolves DB credentials strictly through P0-02 `SecretRef`/`RedactedSecret`, and exposes `recordReworkReviewAndCreateAttempt(...)` to atomically persist `review_actions.human_feedback` and create the rework `task_attempts` row carrying `human_feedback` and `source_review_action_id` in one transaction.
 - **Optional local PostgreSQL:** [`docker-compose.dev.yml`](docker-compose.dev.yml) runs `postgres:16-alpine` bound to `127.0.0.1` with required environment placeholders (no committed credentials).
+
+## Workflow State Machine & Human Approval Guards (`FCT-P0-05`)
+
+Deterministic 0-LLM transition guards and durable workflow operations live in `packages/core/src/workflow/` (exported from `@game-factory/core`):
+
+- **Primary state graph:** `Created → Ready → Running → Static Check → Human Review → Completed`, plus failure/review branches (`Running`/`Static Check → Failed`, `Failed → Ready | Blocked`, `Human Review → Completed | Ready (new rework attempt) | Blocked`), with no `Created → Failed` edge.
+- **Human approval gates:** Spec approval against the exact immutable `(spec_revision_id, spec_revision, snapshot_hash)` is mandatory before `Created → Ready` and `Ready → Running` in both `per_task` and `milestone_only` modes; human review/approval rejects AI/bot actors.
+- **Review gate eligibility (`evaluateDependencyReleaseEligibility`, `evaluateFeatureCompletionEligibility`):** Under `per_task`, every task waits for Human Review approval before releasing dependencies; under `milestone_only`, non-milestone tasks become dependency-releasable after Static Check PASS without fabricating approval events, while milestone/end-of-feature tasks and feature completion still require explicit human approval.
+- **Atomic Reject / Rework (`WorkflowEngine.rejectTaskForRework`):** Composes locked state/revision/attempt guards with P0-04's `recordReworkReviewAndCreateAttempt` in one PostgreSQL transaction.
 
 ## Line-Ending Policy (`.gitattributes`)
 
