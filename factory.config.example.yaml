@@ -1,0 +1,157 @@
+# Mobile Game Agent Factory — Configuration Example (FCT-P0-02)
+#
+# Copy to `factory.config.yaml` (never commit real secrets) and replace all
+# `<REPLACE_WITH_...>` / `null` entries required by the stages you execute.
+#
+# Configuration precedence (lowest -> highest):
+#   1. working_default (explicitly documented working defaults only)
+#   2. file            (this YAML file via --config / FACTORY_CONFIG_PATH)
+#   3. env             (FACTORY_* / UNITY_* / DOTNET_* environment variables)
+#   4. override        (explicit CLI flags / programmatic overrides)
+#
+# Secret boundary:
+#   NEVER put API keys, DB passwords, connection URLs with credentials, or signing
+#   keystores directly in this file. Always use `<source>:<key>` SecretRefs
+#   (`env:<ENV_VAR_NAME>` or `vault:<secret_path>`).
+
+schemaVersion: "1.0"
+
+paths:
+  # Required for stage: worktree
+  factoryRepoRoot: "<REPLACE_WITH_FACTORY_REPO_ROOT>"
+  # Required for stage: unity_cli
+  unityProjectPath: "<REPLACE_WITH_UNITY_PROJECT_PATH>"
+  # Required for stage: worktree (holds 1 fixed worktree in MVP, max 2 in P3)
+  worktreesRoot: "<REPLACE_WITH_WORKTREES_ROOT>"
+  # Optional local artifact storage directory
+  artifactsRoot: "<REPLACE_WITH_ARTIFACTS_ROOT>"
+  # Required for stage: worktree
+  gitBaseBranch: "main"
+  # Working default (Option A: sequential commits on one branch per feature)
+  gitFeatureBranchPattern: "feat/<feature-id>"
+  # Working default: 1 (MVP single fixed worktree; max 2 per ADR-07)
+  mvpConcurrency: 1
+
+unity:
+  # Required for stage: unity_cli (native Windows Unity.exe path)
+  executablePath: "<REPLACE_WITH_UNITY_EXE_PATH>"
+  # Required for stage: unity_cli (must match ProjectSettings/ProjectVersion.txt)
+  editorVersion: "<REPLACE_WITH_PINNED_UNITY_VERSION>"
+  # Working default: android (ios requires macOS/Xcode runner in P2-05)
+  targetPlatform: "android"
+  # Optional directory for Unity -logFile outputs
+  logDirectory: "<REPLACE_WITH_UNITY_LOG_DIR>"
+  # Required for stage: unity_cli (positive integer, milliseconds)
+  batchmodeTimeoutMs: 600000
+  # Optional path to dotnet CLI for fast Roslyn precheck before Unity CLI
+  dotnetExecutablePath: "dotnet"
+
+database:
+  # Required for stage: control_plane_db (SecretRef only; never inline credentials)
+  # Use either `urlSecretRef` OR discrete (`host`, `port`, `database`, `user`, `passwordSecretRef`).
+  urlSecretRef: "env:FACTORY_DATABASE_URL"
+  sslMode: "prefer"
+  poolMax: 5
+
+budgets:
+  # Deterministic handlers ALWAYS consume 0 LLM tokens, 0 turns, and 0 compile retries.
+  deterministic:
+    maxTokens: 0
+    maxTurns: 0
+    compileRetries: 0
+
+  # Exact maxTokens / maxTurns values are CONFIG_REQUIRED (not approved at fixed values).
+  # Set positive integers before running any LLM stage or marking an LLM task Ready.
+  # compileRetries for LLM workers (antigravity, codex) MUST be 1 or 2 (ADR-09).
+  llm:
+    spec_generator:
+      maxTokens: null
+      maxTurns: null
+      compileRetries: 0
+    antigravity:
+      maxTokens: null
+      maxTurns: null
+      compileRetries: 1
+    codex:
+      maxTokens: null
+      maxTurns: null
+      compileRetries: 2
+
+  # CONFIG_REQUIRED for LLM worker stages: max bytes of compile diagnostics sent on retry.
+  # Never send full Editor.log to an LLM.
+  errorSliceMaxBytes: null
+
+routing:
+  # Rule-based, 0-LLM routing policy (ADR-01, ADR-06).
+  deterministicKinds:
+    - "asset"
+    - "build"
+  complexityToHandler:
+    deterministic: "asset_script"
+    small_local: "antigravity"
+    core_complex: "codex"
+  # Must remain true: do not chain Codex -> Antigravity for the same task by default.
+  disallowDualLlmChain: true
+  # Must remain "block": unknown classifications block instead of calling an LLM classifier.
+  onUnknownClassification: "block"
+
+providers:
+  # Model/provider IDs are configurable roles — never hard-coded into workflow logic.
+  specGenerator:
+    provider: "<REPLACE_WITH_STRONG_LLM_PROVIDER>"
+    model: "<REPLACE_WITH_STRONG_LLM_MODEL_ID>"
+    apiKeySecretRef: "env:FACTORY_SPEC_API_KEY"
+    promptCaching: true
+
+  codex:
+    provider: "<REPLACE_WITH_CODEX_PROVIDER>"
+    model: "<REPLACE_WITH_CODEX_MODEL_ID>"
+    apiKeySecretRef: "env:FACTORY_CODEX_API_KEY"
+    promptCaching: true
+
+  antigravity:
+    provider: "<REPLACE_WITH_ANTIGRAVITY_PROVIDER>"
+    model: "<REPLACE_WITH_ANTIGRAVITY_MODEL_ID>"
+    bridgeTransport: "stdio"
+    # Required only when bridgeTransport is "http" or "sse"
+    bridgeEndpoint: null
+    # Optional SecretRef when the bridge requires bearer/auth token
+    authTokenSecretRef: null
+    promptCaching: true
+
+toolAllowlists:
+  # Dynamic Tool Mounting: mount only explicit task-specific tools (wildcards "*" are forbidden).
+  spec_generator:
+    - "spec.read_context"
+    - "spec.write_outputs"
+  antigravity:
+    - "fs.read_slice"
+    - "fs.apply_csharp_patch"
+    - "unity.mcp.scene_builder"
+  codex:
+    - "fs.read_slice"
+    - "fs.apply_csharp_patch"
+    - "unity.mcp.scene_builder"
+  asset_script:
+    - "asset.fetch_raw"
+    - "unity.cli.import_assets"
+  deniedTools:
+    - "fs.patch_unity_yaml"
+    - "qa.run_automated_tests"
+
+reviewGate:
+  # Allowed values ONLY: "per_task" (working default) or "milestone_only".
+  mode: "per_task"
+  # Mandatory in both modes: production cannot begin until a human approves the exact spec revision.
+  requireSpecApprovalBeforeProduction: true
+  # Mandatory (ADR-11): production signing/publishing requires explicit human release approval.
+  requireHumanReleaseApproval: true
+
+signing:
+  # Required ONLY for stage: release_sign (Android production signing behind release approval gate).
+  # Never expose signing secrets in repository files, logs, or LLM prompts.
+  android:
+    keystorePathSecretRef: "env:FACTORY_ANDROID_KEYSTORE_PATH"
+    keystorePasswordSecretRef: "env:FACTORY_ANDROID_KEYSTORE_PASSWORD"
+    keyAliasSecretRef: "env:FACTORY_ANDROID_KEY_ALIAS"
+    keyPasswordSecretRef: "env:FACTORY_ANDROID_KEY_PASSWORD"

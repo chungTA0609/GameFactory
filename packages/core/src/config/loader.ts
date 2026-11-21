@@ -1,0 +1,1853 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { createIssue, FactoryConfigError, type ConfigIssue } from "./errors.js";
+import {
+  isPositiveInteger,
+  validateRequiredNonPlaceholderString,
+  validateReviewGateInput,
+  validateRoutingPolicyInput,
+  validateTaskBudgetForReady,
+  validateToolAllowlistArray,
+  validateToolAllowlistOverlap
+} from "./policy.js";
+import {
+  detectInlineSecretIssues,
+  EnvSecretStore,
+  parseSecretRef,
+  RedactedSecret,
+  SecretStoreRegistry
+} from "./secrets.js";
+import {
+  BRIDGE_TRANSPORTS,
+  CONFIG_PRECEDENCE,
+  CONFIG_SCHEMA_VERSION,
+  TARGET_PLATFORMS,
+  type BridgeTransport,
+  type ConfigValidationStage,
+  type ConfigValueSource,
+  type FactoryConfig,
+  type FactoryConfigOverrides,
+  type LlmHandlerBudgetConfig,
+  type LoadedFactoryConfig,
+  type SecretRef,
+  type TargetPlatform
+} from "./types.js";
+
+export interface LoadFactoryConfigOptions {
+  /** Explicit path to factory.config.yaml. Takes precedence over FACTORY_CONFIG_PATH. */
+  readonly configPath?: string;
+  /** Environment variable map; defaults to process.env. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Explicit highest-precedence programmatic or CLI overrides. */
+  readonly overrides?: FactoryConfigOverrides;
+  /**
+   * Validation stages to enforce. "global" is always enforced.
+   * Defaults to ["global"] so placeholder CLI commands remain usable without runtime secrets/paths.
+   */
+  readonly stages?: readonly ConfigValidationStage[];
+  /** Optional secret store registry used when resolving secrets for requested stages. */
+  readonly secretStores?: SecretStoreRegistry;
+  /**
+   * When true, validates that every SecretRef required by requested stages can actually be resolved
+   * (without returning plaintext secrets on the LoadedFactoryConfig object).
+   * Defaults to true for non-global stages that require secrets.
+   */
+  readonly verifyRequiredSecrets?: boolean;
+}
+
+const ALLOWED_ROOT_KEYS = new Set([
+  "schemaVersion",
+  "paths",
+  "unity",
+  "database",
+  "budgets",
+  "routing",
+  "providers",
+  "toolAllowlists",
+  "reviewGate",
+  "signing"
+]);
+
+const ALLOWED_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  paths: new Set([
+    "factoryRepoRoot",
+    "unityProjectPath",
+    "worktreesRoot",
+    "artifactsRoot",
+    "gitBaseBranch",
+    "gitFeatureBranchPattern",
+    "mvpConcurrency"
+  ]),
+  unity: new Set([
+    "executablePath",
+    "editorVersion",
+    "targetPlatform",
+    "logDirectory",
+    "batchmodeTimeoutMs",
+    "dotnetExecutablePath"
+  ]),
+  database: new Set([
+    "urlSecretRef",
+    "host",
+    "port",
+    "database",
+    "user",
+    "passwordSecretRef",
+    "sslMode",
+    "poolMax"
+  ]),
+  budgets: new Set(["deterministic", "llm", "errorSliceMaxBytes"]),
+  routing: new Set([
+    "deterministicKinds",
+    "complexityToHandler",
+    "disallowDualLlmChain",
+    "onUnknownClassification"
+  ]),
+  providers: new Set(["specGenerator", "codex", "antigravity"]),
+  toolAllowlists: new Set([
+    "spec_generator",
+    "antigravity",
+    "codex",
+    "asset_script",
+    "deniedTools"
+  ]),
+  reviewGate: new Set([
+    "mode",
+    "requireSpecApprovalBeforeProduction",
+    "requireHumanReleaseApproval"
+  ]),
+  signing: new Set(["android"])
+};
+
+const ALLOWED_SSL_MODES = ["disable", "prefer", "require"] as const;
+
+type PlainObject = Record<string, unknown>;
+
+function isPlainObject(value: unknown): value is PlainObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function checkUnknownKeys(
+  obj: PlainObject,
+  allowed: ReadonlySet<string>,
+  prefix: string,
+  issues: ConfigIssue[]
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      issues.push(
+        createIssue(
+          "CFG_UNKNOWN_KEY",
+          path,
+          "global",
+          `Unknown configuration key "${path}". Remove the key or verify spelling against factory.config.example.yaml.`
+        )
+      );
+    }
+  }
+}
+
+function parseOptionalEnvInt(
+  env: Readonly<Record<string, string | undefined>>,
+  envKey: string,
+  configPath: string,
+  issues: ConfigIssue[]
+): number | undefined {
+  const raw = env[envKey];
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_TYPE",
+        configPath,
+        "global",
+        `Environment variable "${envKey}" must be an integer string.`
+      )
+    );
+    return undefined;
+  }
+  return Number.parseInt(trimmed, 10);
+}
+
+function parseOptionalEnvBoolean(
+  env: Readonly<Record<string, string | undefined>>,
+  envKey: string,
+  configPath: string,
+  issues: ConfigIssue[]
+): boolean | undefined {
+  const raw = env[envKey];
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "true") {
+    return true;
+  }
+  if (normalized === "false") {
+    return false;
+  }
+  issues.push(
+    createIssue(
+      "CFG_INVALID_TYPE",
+      configPath,
+      "global",
+      `Environment variable "${envKey}" must be "true" or "false".`
+    )
+  );
+  return undefined;
+}
+
+function parseOptionalEnvString(
+  env: Readonly<Record<string, string | undefined>>,
+  envKey: string
+): string | undefined {
+  const raw = env[envKey];
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  return raw.trim();
+}
+
+function parseOptionalEnvList(
+  env: Readonly<Record<string, string | undefined>>,
+  envKey: string
+): string[] | undefined {
+  const raw = env[envKey];
+  if (raw === undefined || raw.trim().length === 0) {
+    return undefined;
+  }
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function buildEnvLayer(
+  env: Readonly<Record<string, string | undefined>>,
+  issues: ConfigIssue[]
+): PlainObject {
+  const setNested = (root: PlainObject, path: readonly string[], value: unknown): void => {
+    if (value === undefined) {
+      return;
+    }
+    let current = root;
+    for (let i = 0; i < path.length - 1; i++) {
+      const segment = path[i]!;
+      const existing = current[segment];
+      if (!isPlainObject(existing)) {
+        const next: PlainObject = {};
+        current[segment] = next;
+        current = next;
+      } else {
+        current = existing;
+      }
+    }
+    const leaf = path[path.length - 1]!;
+    current[leaf] = value;
+  };
+
+  const out: PlainObject = {};
+
+  setNested(out, ["paths", "factoryRepoRoot"], parseOptionalEnvString(env, "FACTORY_REPO_ROOT"));
+  setNested(out, ["paths", "unityProjectPath"], parseOptionalEnvString(env, "UNITY_PROJECT_PATH"));
+  setNested(out, ["paths", "worktreesRoot"], parseOptionalEnvString(env, "FACTORY_WORKTREES_ROOT"));
+  setNested(out, ["paths", "artifactsRoot"], parseOptionalEnvString(env, "FACTORY_ARTIFACTS_ROOT"));
+  setNested(out, ["paths", "gitBaseBranch"], parseOptionalEnvString(env, "FACTORY_GIT_BASE_BRANCH"));
+  setNested(
+    out,
+    ["paths", "gitFeatureBranchPattern"],
+    parseOptionalEnvString(env, "FACTORY_GIT_FEATURE_BRANCH_PATTERN")
+  );
+  setNested(
+    out,
+    ["paths", "mvpConcurrency"],
+    parseOptionalEnvInt(env, "FACTORY_MVP_CONCURRENCY", "paths.mvpConcurrency", issues)
+  );
+
+  setNested(out, ["unity", "executablePath"], parseOptionalEnvString(env, "UNITY_EXECUTABLE_PATH"));
+  setNested(out, ["unity", "editorVersion"], parseOptionalEnvString(env, "UNITY_EDITOR_VERSION"));
+  setNested(out, ["unity", "targetPlatform"], parseOptionalEnvString(env, "UNITY_TARGET_PLATFORM"));
+  setNested(out, ["unity", "logDirectory"], parseOptionalEnvString(env, "UNITY_LOG_DIRECTORY"));
+  setNested(
+    out,
+    ["unity", "batchmodeTimeoutMs"],
+    parseOptionalEnvInt(env, "UNITY_BATCHMODE_TIMEOUT_MS", "unity.batchmodeTimeoutMs", issues)
+  );
+  setNested(
+    out,
+    ["unity", "dotnetExecutablePath"],
+    parseOptionalEnvString(env, "DOTNET_EXECUTABLE_PATH")
+  );
+
+  setNested(
+    out,
+    ["database", "urlSecretRef"],
+    parseOptionalEnvString(env, "FACTORY_DATABASE_URL_SECRET_REF")
+  );
+  setNested(out, ["database", "host"], parseOptionalEnvString(env, "FACTORY_DATABASE_HOST"));
+  setNested(
+    out,
+    ["database", "port"],
+    parseOptionalEnvInt(env, "FACTORY_DATABASE_PORT", "database.port", issues)
+  );
+  setNested(out, ["database", "database"], parseOptionalEnvString(env, "FACTORY_DATABASE_NAME"));
+  setNested(out, ["database", "user"], parseOptionalEnvString(env, "FACTORY_DATABASE_USER"));
+  setNested(
+    out,
+    ["database", "passwordSecretRef"],
+    parseOptionalEnvString(env, "FACTORY_DATABASE_PASSWORD_SECRET_REF")
+  );
+  setNested(out, ["database", "sslMode"], parseOptionalEnvString(env, "FACTORY_DATABASE_SSL_MODE"));
+  setNested(
+    out,
+    ["database", "poolMax"],
+    parseOptionalEnvInt(env, "FACTORY_DATABASE_POOL_MAX", "database.poolMax", issues)
+  );
+
+  setNested(
+    out,
+    ["budgets", "llm", "spec_generator", "maxTokens"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_SPEC_MAX_TOKENS",
+      "budgets.llm.spec_generator.maxTokens",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "spec_generator", "maxTurns"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_SPEC_MAX_TURNS",
+      "budgets.llm.spec_generator.maxTurns",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "antigravity", "maxTokens"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_ANTIGRAVITY_MAX_TOKENS",
+      "budgets.llm.antigravity.maxTokens",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "antigravity", "maxTurns"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_ANTIGRAVITY_MAX_TURNS",
+      "budgets.llm.antigravity.maxTurns",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "antigravity", "compileRetries"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_ANTIGRAVITY_COMPILE_RETRIES",
+      "budgets.llm.antigravity.compileRetries",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "codex", "maxTokens"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_CODEX_MAX_TOKENS",
+      "budgets.llm.codex.maxTokens",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "codex", "maxTurns"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_CODEX_MAX_TURNS",
+      "budgets.llm.codex.maxTurns",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "llm", "codex", "compileRetries"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_BUDGET_CODEX_COMPILE_RETRIES",
+      "budgets.llm.codex.compileRetries",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["budgets", "errorSliceMaxBytes"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_ERROR_SLICE_MAX_BYTES",
+      "budgets.errorSliceMaxBytes",
+      issues
+    )
+  );
+
+  setNested(
+    out,
+    ["providers", "specGenerator", "provider"],
+    parseOptionalEnvString(env, "FACTORY_SPEC_PROVIDER")
+  );
+  setNested(
+    out,
+    ["providers", "specGenerator", "model"],
+    parseOptionalEnvString(env, "FACTORY_SPEC_MODEL")
+  );
+  setNested(
+    out,
+    ["providers", "specGenerator", "endpoint"],
+    parseOptionalEnvString(env, "FACTORY_SPEC_ENDPOINT")
+  );
+  setNested(
+    out,
+    ["providers", "specGenerator", "promptCaching"],
+    parseOptionalEnvBoolean(
+      env,
+      "FACTORY_SPEC_PROMPT_CACHING",
+      "providers.specGenerator.promptCaching",
+      issues
+    )
+  );
+
+  setNested(
+    out,
+    ["providers", "codex", "provider"],
+    parseOptionalEnvString(env, "FACTORY_CODEX_PROVIDER")
+  );
+  setNested(
+    out,
+    ["providers", "codex", "model"],
+    parseOptionalEnvString(env, "FACTORY_CODEX_MODEL")
+  );
+  setNested(
+    out,
+    ["providers", "codex", "endpoint"],
+    parseOptionalEnvString(env, "FACTORY_CODEX_ENDPOINT")
+  );
+  setNested(
+    out,
+    ["providers", "codex", "promptCaching"],
+    parseOptionalEnvBoolean(
+      env,
+      "FACTORY_CODEX_PROMPT_CACHING",
+      "providers.codex.promptCaching",
+      issues
+    )
+  );
+
+  setNested(
+    out,
+    ["providers", "antigravity", "provider"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_PROVIDER")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "model"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_MODEL")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "bridgeTransport"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BRIDGE_TRANSPORT")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "bridgeEndpoint"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BRIDGE_ENDPOINT")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "promptCaching"],
+    parseOptionalEnvBoolean(
+      env,
+      "FACTORY_ANTIGRAVITY_PROMPT_CACHING",
+      "providers.antigravity.promptCaching",
+      issues
+    )
+  );
+
+  setNested(
+    out,
+    ["toolAllowlists", "spec_generator"],
+    parseOptionalEnvList(env, "FACTORY_TOOLS_SPEC_GENERATOR")
+  );
+  setNested(
+    out,
+    ["toolAllowlists", "antigravity"],
+    parseOptionalEnvList(env, "FACTORY_TOOLS_ANTIGRAVITY")
+  );
+  setNested(out, ["toolAllowlists", "codex"], parseOptionalEnvList(env, "FACTORY_TOOLS_CODEX"));
+  setNested(
+    out,
+    ["toolAllowlists", "asset_script"],
+    parseOptionalEnvList(env, "FACTORY_TOOLS_ASSET_SCRIPT")
+  );
+  setNested(
+    out,
+    ["toolAllowlists", "deniedTools"],
+    parseOptionalEnvList(env, "FACTORY_TOOLS_DENIED")
+  );
+
+  setNested(
+    out,
+    ["reviewGate", "mode"],
+    parseOptionalEnvString(env, "FACTORY_REVIEW_GATE_MODE")
+  );
+
+  return out;
+}
+
+function mergeLayers(
+  layers: readonly { source: ConfigValueSource; data: PlainObject | undefined }[]
+): { merged: PlainObject; sources: Record<string, ConfigValueSource> } {
+  const merged: PlainObject = {};
+  const sources: Record<string, ConfigValueSource> = {};
+
+  const apply = (
+    target: PlainObject,
+    incoming: PlainObject,
+    source: ConfigValueSource,
+    prefix: string
+  ): void => {
+    for (const [key, value] of Object.entries(incoming)) {
+      if (value === undefined) {
+        continue;
+      }
+      const path = prefix ? `${prefix}.${key}` : key;
+      const existing = target[key];
+      if (isPlainObject(value) && !key.endsWith("SecretRef")) {
+        const nextTarget: PlainObject = isPlainObject(existing) ? existing : {};
+        target[key] = nextTarget;
+        apply(nextTarget, value, source, path);
+      } else {
+        target[key] = value;
+        sources[path] = source;
+      }
+    }
+  };
+
+  for (const layer of layers) {
+    if (layer.data !== undefined) {
+      apply(merged, layer.data, layer.source, "");
+    }
+  }
+
+  return { merged, sources };
+}
+
+function readOptionalString(
+  obj: PlainObject | undefined,
+  key: string,
+  path: string,
+  issues: ConfigIssue[]
+): string | undefined {
+  if (obj === undefined || obj[key] === undefined || obj[key] === null) {
+    return undefined;
+  }
+  const value = obj[key];
+  if (typeof value !== "string") {
+    issues.push(
+      createIssue("CFG_INVALID_TYPE", path, "global", `Expected "${path}" to be a string.`)
+    );
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    issues.push(
+      createIssue("CFG_INVALID_VALUE", path, "global", `"${path}" cannot be an empty string.`)
+    );
+    return undefined;
+  }
+  return trimmed;
+}
+
+function readOptionalPositiveInt(
+  obj: PlainObject | undefined,
+  key: string,
+  path: string,
+  issues: ConfigIssue[]
+): number | undefined {
+  if (obj === undefined || obj[key] === undefined || obj[key] === null) {
+    return undefined;
+  }
+  const value = obj[key];
+  if (!isPositiveInteger(value)) {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        path,
+        "global",
+        `Expected "${path}" to be a positive integer.`
+      )
+    );
+    return undefined;
+  }
+  return value;
+}
+
+function readOptionalBoolean(
+  obj: PlainObject | undefined,
+  key: string,
+  path: string,
+  defaultValue: boolean,
+  issues: ConfigIssue[]
+): boolean {
+  if (obj === undefined || obj[key] === undefined || obj[key] === null) {
+    return defaultValue;
+  }
+  const value = obj[key];
+  if (typeof value !== "boolean") {
+    issues.push(
+      createIssue("CFG_INVALID_TYPE", path, "global", `Expected "${path}" to be a boolean.`)
+    );
+    return defaultValue;
+  }
+  return value;
+}
+
+function readOptionalSecretRef(
+  obj: PlainObject | undefined,
+  key: string,
+  path: string,
+  issues: ConfigIssue[]
+): SecretRef | undefined {
+  if (obj === undefined || obj[key] === undefined || obj[key] === null) {
+    return undefined;
+  }
+  const parsed = parseSecretRef(obj[key], path, "global");
+  if (parsed.issue !== undefined) {
+    issues.push(parsed.issue);
+    return undefined;
+  }
+  return parsed.ref;
+}
+
+function readSectionObject(
+  root: PlainObject,
+  key: string,
+  issues: ConfigIssue[]
+): PlainObject | undefined {
+  const value = root[key];
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!isPlainObject(value)) {
+    issues.push(
+      createIssue("CFG_INVALID_TYPE", key, "global", `Section "${key}" must be a YAML mapping/object.`)
+    );
+    return undefined;
+  }
+  const allowed = ALLOWED_SECTION_KEYS[key];
+  if (allowed !== undefined) {
+    checkUnknownKeys(value, allowed, key, issues);
+  }
+  return value;
+}
+
+function parseLlmBudgetSection(
+  raw: unknown,
+  handler: "spec_generator" | "antigravity" | "codex",
+  issues: ConfigIssue[]
+): LlmHandlerBudgetConfig {
+  const basePath = `budgets.llm.${handler}`;
+  if (raw === undefined || raw === null) {
+    return { maxTokens: undefined, maxTurns: undefined, compileRetries: undefined };
+  }
+  if (!isPlainObject(raw)) {
+    issues.push(
+      createIssue("CFG_INVALID_TYPE", basePath, "global", `${basePath} must be an object.`)
+    );
+    return { maxTokens: undefined, maxTurns: undefined, compileRetries: undefined };
+  }
+
+  checkUnknownKeys(raw, new Set(["maxTokens", "maxTurns", "compileRetries"]), basePath, issues);
+
+  let maxTokens: number | undefined;
+  if (raw["maxTokens"] !== undefined && raw["maxTokens"] !== null) {
+    if (!isPositiveInteger(raw["maxTokens"])) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_LLM_BUDGET",
+          `${basePath}.maxTokens`,
+          "global",
+          `${basePath}.maxTokens must be a positive integer (never 0 or negative for LLM handlers).`
+        )
+      );
+    } else {
+      maxTokens = raw["maxTokens"];
+    }
+  }
+
+  let maxTurns: number | undefined;
+  if (raw["maxTurns"] !== undefined && raw["maxTurns"] !== null) {
+    if (!isPositiveInteger(raw["maxTurns"])) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_LLM_BUDGET",
+          `${basePath}.maxTurns`,
+          "global",
+          `${basePath}.maxTurns must be a positive integer (never 0 or negative for LLM handlers).`
+        )
+      );
+    } else {
+      maxTurns = raw["maxTurns"];
+    }
+  }
+
+  let compileRetries: number | undefined;
+  if (raw["compileRetries"] !== undefined && raw["compileRetries"] !== null) {
+    const retries = raw["compileRetries"];
+    if (handler === "spec_generator") {
+      if (retries !== 0) {
+        issues.push(
+          createIssue(
+            "CFG_INVALID_COMPILE_RETRIES",
+            `${basePath}.compileRetries`,
+            "global",
+            'budgets.llm.spec_generator.compileRetries must be 0 or omitted.'
+          )
+        );
+      } else {
+        compileRetries = 0;
+      }
+    } else if (retries !== 1 && retries !== 2) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_COMPILE_RETRIES",
+          `${basePath}.compileRetries`,
+          "global",
+          `${basePath}.compileRetries allows only 1 or 2 for LLM compile-retry policy (ADR-09).`
+        )
+      );
+    } else {
+      compileRetries = retries;
+    }
+  }
+
+  return { maxTokens, maxTurns, compileRetries };
+}
+
+function loadYamlConfigFile(
+  configPath: string,
+  issues: ConfigIssue[]
+): PlainObject | undefined {
+  const resolved = resolve(configPath);
+  if (!existsSync(resolved)) {
+    issues.push(
+      createIssue(
+        "CFG_FILE_NOT_FOUND",
+        "configPath",
+        "global",
+        `Configuration file not found at "${resolved}".`
+      )
+    );
+    return undefined;
+  }
+
+  let rawText: string;
+  try {
+    rawText = readFileSync(resolved, "utf8");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unknown read error";
+    issues.push(
+      createIssue(
+        "CFG_FILE_READ_FAILED",
+        "configPath",
+        "global",
+        `Failed to read configuration file "${resolved}": ${detail}`
+      )
+    );
+    return undefined;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(rawText);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "invalid YAML";
+    issues.push(
+      createIssue(
+        "CFG_YAML_PARSE_ERROR",
+        "configPath",
+        "global",
+        `Failed to parse YAML in "${resolved}": ${detail}`
+      )
+    );
+    return undefined;
+  }
+
+  if (parsed === null || parsed === undefined) {
+    return {};
+  }
+
+  if (!isPlainObject(parsed)) {
+    issues.push(
+      createIssue(
+        "CFG_YAML_PARSE_ERROR",
+        "configPath",
+        "global",
+        `Root of "${resolved}" must be a YAML mapping/object.`
+      )
+    );
+    return undefined;
+  }
+
+  return parsed;
+}
+
+function validateStageRequirements(
+  config: FactoryConfig,
+  stages: readonly ConfigValidationStage[],
+  secretStores: SecretStoreRegistry,
+  verifyRequiredSecrets: boolean,
+  issues: ConfigIssue[]
+): void {
+  const checkSecret = (
+    ref: SecretRef | undefined,
+    path: string,
+    stage: ConfigValidationStage,
+    description: string
+  ): void => {
+    if (ref === undefined) {
+      issues.push(
+        createIssue(
+          "CFG_MISSING_REQUIRED",
+          path,
+          stage,
+          `Missing required ${description} SecretRef for stage "${stage}".`
+        )
+      );
+      return;
+    }
+    if (verifyRequiredSecrets) {
+      const resolved = secretStores.resolve(ref, path, stage);
+      if (resolved.issue !== undefined) {
+        issues.push(resolved.issue);
+      }
+    }
+  };
+
+  for (const stage of stages) {
+    switch (stage) {
+      case "global":
+        break;
+
+      case "control_plane_db": {
+        const hasUrlRef = config.database.urlSecretRef !== undefined;
+        const hasDiscrete =
+          config.database.host !== undefined ||
+          config.database.database !== undefined ||
+          config.database.user !== undefined ||
+          config.database.passwordSecretRef !== undefined;
+
+        if (!hasUrlRef && !hasDiscrete) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "database.urlSecretRef",
+              stage,
+              'Configure either "database.urlSecretRef" or discrete PostgreSQL settings (host, port, database, user, passwordSecretRef).'
+            )
+          );
+        } else if (hasUrlRef) {
+          checkSecret(
+            config.database.urlSecretRef,
+            "database.urlSecretRef",
+            stage,
+            "PostgreSQL connection URL"
+          );
+        } else {
+          const hostIssue = validateRequiredNonPlaceholderString(
+            config.database.host,
+            "database.host",
+            stage,
+            "PostgreSQL host"
+          );
+          if (hostIssue !== undefined) issues.push(hostIssue);
+
+          if (config.database.port === undefined) {
+            issues.push(
+              createIssue(
+                "CFG_MISSING_REQUIRED",
+                "database.port",
+                stage,
+                "Missing required PostgreSQL port."
+              )
+            );
+          }
+
+          const dbIssue = validateRequiredNonPlaceholderString(
+            config.database.database,
+            "database.database",
+            stage,
+            "PostgreSQL database name"
+          );
+          if (dbIssue !== undefined) issues.push(dbIssue);
+
+          const userIssue = validateRequiredNonPlaceholderString(
+            config.database.user,
+            "database.user",
+            stage,
+            "PostgreSQL user"
+          );
+          if (userIssue !== undefined) issues.push(userIssue);
+
+          checkSecret(
+            config.database.passwordSecretRef,
+            "database.passwordSecretRef",
+            stage,
+            "PostgreSQL password"
+          );
+        }
+        break;
+      }
+
+      case "worktree": {
+        const checks = [
+          validateRequiredNonPlaceholderString(
+            config.paths.factoryRepoRoot,
+            "paths.factoryRepoRoot",
+            stage,
+            "factory repository root path"
+          ),
+          validateRequiredNonPlaceholderString(
+            config.paths.worktreesRoot,
+            "paths.worktreesRoot",
+            stage,
+            "fixed Git worktrees root directory"
+          ),
+          validateRequiredNonPlaceholderString(
+            config.paths.gitBaseBranch,
+            "paths.gitBaseBranch",
+            stage,
+            "Git base branch name"
+          )
+        ];
+        for (const issue of checks) {
+          if (issue !== undefined) issues.push(issue);
+        }
+        break;
+      }
+
+      case "unity_cli": {
+        const checks = [
+          validateRequiredNonPlaceholderString(
+            config.paths.unityProjectPath,
+            "paths.unityProjectPath",
+            stage,
+            "Unity project path"
+          ),
+          validateRequiredNonPlaceholderString(
+            config.unity.executablePath,
+            "unity.executablePath",
+            stage,
+            "Unity.exe executable path"
+          ),
+          validateRequiredNonPlaceholderString(
+            config.unity.editorVersion,
+            "unity.editorVersion",
+            stage,
+            "pinned Unity Editor version"
+          )
+        ];
+        for (const issue of checks) {
+          if (issue !== undefined) issues.push(issue);
+        }
+        if (config.unity.batchmodeTimeoutMs === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "unity.batchmodeTimeoutMs",
+              stage,
+              "Missing required positive integer unity.batchmodeTimeoutMs for Unity CLI execution."
+            )
+          );
+        }
+        break;
+      }
+
+      case "spec_generator": {
+        const providerIssue = validateRequiredNonPlaceholderString(
+          config.providers.specGenerator.provider,
+          "providers.specGenerator.provider",
+          stage,
+          "Spec Generator provider ID"
+        );
+        if (providerIssue !== undefined) issues.push(providerIssue);
+
+        const modelIssue = validateRequiredNonPlaceholderString(
+          config.providers.specGenerator.model,
+          "providers.specGenerator.model",
+          stage,
+          "Spec Generator model ID"
+        );
+        if (modelIssue !== undefined) issues.push(modelIssue);
+
+        checkSecret(
+          config.providers.specGenerator.apiKeySecretRef,
+          "providers.specGenerator.apiKeySecretRef",
+          stage,
+          "Spec Generator API key"
+        );
+
+        issues.push(
+          ...validateTaskBudgetForReady(
+            {
+              handler: "spec_generator",
+              maxTokens: config.budgets.llm.spec_generator.maxTokens,
+              maxTurns: config.budgets.llm.spec_generator.maxTurns,
+              compileRetries: config.budgets.llm.spec_generator.compileRetries ?? 0
+            },
+            "budgets.llm.spec_generator",
+            stage
+          )
+        );
+
+        if (config.toolAllowlists.spec_generator.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "toolAllowlists.spec_generator",
+              stage,
+              "Configure an explicit non-empty toolAllowlists.spec_generator list before running Spec Generator."
+            )
+          );
+        }
+        break;
+      }
+
+      case "worker_codex": {
+        const providerIssue = validateRequiredNonPlaceholderString(
+          config.providers.codex.provider,
+          "providers.codex.provider",
+          stage,
+          "Codex provider ID"
+        );
+        if (providerIssue !== undefined) issues.push(providerIssue);
+
+        const modelIssue = validateRequiredNonPlaceholderString(
+          config.providers.codex.model,
+          "providers.codex.model",
+          stage,
+          "Codex model ID"
+        );
+        if (modelIssue !== undefined) issues.push(modelIssue);
+
+        checkSecret(
+          config.providers.codex.apiKeySecretRef,
+          "providers.codex.apiKeySecretRef",
+          stage,
+          "Codex API key"
+        );
+
+        issues.push(
+          ...validateTaskBudgetForReady(
+            {
+              handler: "codex",
+              maxTokens: config.budgets.llm.codex.maxTokens,
+              maxTurns: config.budgets.llm.codex.maxTurns,
+              compileRetries: config.budgets.llm.codex.compileRetries
+            },
+            "budgets.llm.codex",
+            stage
+          )
+        );
+
+        if (config.budgets.errorSliceMaxBytes === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "budgets.errorSliceMaxBytes",
+              stage,
+              "Missing required positive integer budgets.errorSliceMaxBytes (never send full build logs to an LLM)."
+            )
+          );
+        }
+
+        if (config.toolAllowlists.codex.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "toolAllowlists.codex",
+              stage,
+              "Configure an explicit non-empty toolAllowlists.codex list before running Codex worker tasks."
+            )
+          );
+        }
+        break;
+      }
+
+      case "worker_antigravity": {
+        const providerIssue = validateRequiredNonPlaceholderString(
+          config.providers.antigravity.provider,
+          "providers.antigravity.provider",
+          stage,
+          "Antigravity provider ID"
+        );
+        if (providerIssue !== undefined) issues.push(providerIssue);
+
+        const modelIssue = validateRequiredNonPlaceholderString(
+          config.providers.antigravity.model,
+          "providers.antigravity.model",
+          stage,
+          "Antigravity model ID"
+        );
+        if (modelIssue !== undefined) issues.push(modelIssue);
+
+        if (config.providers.antigravity.bridgeTransport === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "providers.antigravity.bridgeTransport",
+              stage,
+              'Missing required providers.antigravity.bridgeTransport ("stdio" | "http" | "sse").'
+            )
+          );
+        } else if (
+          config.providers.antigravity.bridgeTransport === "http" ||
+          config.providers.antigravity.bridgeTransport === "sse"
+        ) {
+          const endpointIssue = validateRequiredNonPlaceholderString(
+            config.providers.antigravity.bridgeEndpoint,
+            "providers.antigravity.bridgeEndpoint",
+            stage,
+            "Antigravity MCP bridge endpoint"
+          );
+          if (endpointIssue !== undefined) issues.push(endpointIssue);
+        }
+
+        if (config.providers.antigravity.authTokenSecretRef !== undefined) {
+          checkSecret(
+            config.providers.antigravity.authTokenSecretRef,
+            "providers.antigravity.authTokenSecretRef",
+            stage,
+            "Antigravity bridge auth token"
+          );
+        }
+
+        issues.push(
+          ...validateTaskBudgetForReady(
+            {
+              handler: "antigravity",
+              maxTokens: config.budgets.llm.antigravity.maxTokens,
+              maxTurns: config.budgets.llm.antigravity.maxTurns,
+              compileRetries: config.budgets.llm.antigravity.compileRetries
+            },
+            "budgets.llm.antigravity",
+            stage
+          )
+        );
+
+        if (config.budgets.errorSliceMaxBytes === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "budgets.errorSliceMaxBytes",
+              stage,
+              "Missing required positive integer budgets.errorSliceMaxBytes (never send full build logs to an LLM)."
+            )
+          );
+        }
+
+        if (config.toolAllowlists.antigravity.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              "toolAllowlists.antigravity",
+              stage,
+              "Configure an explicit non-empty toolAllowlists.antigravity list before running Antigravity worker tasks."
+            )
+          );
+        }
+        break;
+      }
+
+      case "release_sign": {
+        if (config.unity.targetPlatform === "android") {
+          checkSecret(
+            config.signing.android.keystorePathSecretRef,
+            "signing.android.keystorePathSecretRef",
+            stage,
+            "Android release keystore path"
+          );
+          checkSecret(
+            config.signing.android.keystorePasswordSecretRef,
+            "signing.android.keystorePasswordSecretRef",
+            stage,
+            "Android release keystore password"
+          );
+          checkSecret(
+            config.signing.android.keyAliasSecretRef,
+            "signing.android.keyAliasSecretRef",
+            stage,
+            "Android release key alias"
+          );
+          checkSecret(
+            config.signing.android.keyPasswordSecretRef,
+            "signing.android.keyPasswordSecretRef",
+            stage,
+            "Android release key password"
+          );
+        }
+        break;
+      }
+    }
+  }
+}
+
+export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): LoadedFactoryConfig {
+  const env = options.env ?? process.env;
+  const issues: ConfigIssue[] = [];
+
+  const requestedStages: ConfigValidationStage[] = ["global"];
+  if (options.stages !== undefined) {
+    for (const stage of options.stages) {
+      if (stage === "release_sign" && !requestedStages.includes("unity_cli")) {
+        requestedStages.push("unity_cli");
+      }
+      if (!requestedStages.includes(stage)) {
+        requestedStages.push(stage);
+      }
+    }
+  }
+
+  const effectiveConfigPath =
+    options.configPath ?? parseOptionalEnvString(env, "FACTORY_CONFIG_PATH");
+
+  let fileData: PlainObject | undefined;
+  if (effectiveConfigPath !== undefined) {
+    fileData = loadYamlConfigFile(effectiveConfigPath, issues);
+  }
+
+  if (fileData !== undefined) {
+    issues.push(...detectInlineSecretIssues(fileData, "", "global"));
+    checkUnknownKeys(fileData, ALLOWED_ROOT_KEYS, "", issues);
+  }
+
+  const envData = buildEnvLayer(env, issues);
+
+  let overrideData: PlainObject | undefined;
+  if (options.overrides !== undefined) {
+    overrideData = options.overrides as PlainObject;
+    issues.push(...detectInlineSecretIssues(overrideData, "", "global"));
+    checkUnknownKeys(overrideData, ALLOWED_ROOT_KEYS, "", issues);
+  }
+
+  const { merged, sources } = mergeLayers([
+    { source: "file", data: fileData },
+    { source: "env", data: envData },
+    { source: "override", data: overrideData }
+  ]);
+
+  if (
+    merged["schemaVersion"] !== undefined &&
+    merged["schemaVersion"] !== CONFIG_SCHEMA_VERSION
+  ) {
+    issues.push(
+      createIssue(
+        "CFG_UNSUPPORTED_SCHEMA_VERSION",
+        "schemaVersion",
+        "global",
+        `Unsupported schemaVersion ${JSON.stringify(merged["schemaVersion"])}; expected "${CONFIG_SCHEMA_VERSION}".`
+      )
+    );
+  }
+  if (sources["schemaVersion"] === undefined) {
+    sources["schemaVersion"] = "working_default";
+  }
+
+  const pathsObj = readSectionObject(merged, "paths", issues);
+  const unityObj = readSectionObject(merged, "unity", issues);
+  const databaseObj = readSectionObject(merged, "database", issues);
+  const budgetsObj = readSectionObject(merged, "budgets", issues);
+  const routingObj = readSectionObject(merged, "routing", issues);
+  const providersObj = readSectionObject(merged, "providers", issues);
+  const toolAllowlistsObj = readSectionObject(merged, "toolAllowlists", issues);
+  const reviewGateObj = readSectionObject(merged, "reviewGate", issues);
+  const signingObj = readSectionObject(merged, "signing", issues);
+
+  // Paths
+  const mvpConcurrencyRaw = pathsObj?.["mvpConcurrency"];
+  let mvpConcurrency = 1;
+  if (mvpConcurrencyRaw !== undefined && mvpConcurrencyRaw !== null) {
+    if (mvpConcurrencyRaw !== 1 && mvpConcurrencyRaw !== 2) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          "paths.mvpConcurrency",
+          "global",
+          "paths.mvpConcurrency must be 1 (MVP working default) or 2 (max fixed worktree slots per ADR-07)."
+        )
+      );
+    } else {
+      mvpConcurrency = mvpConcurrencyRaw;
+    }
+  } else {
+    sources["paths.mvpConcurrency"] = "working_default";
+  }
+
+  const gitFeatureBranchPattern =
+    readOptionalString(
+      pathsObj,
+      "gitFeatureBranchPattern",
+      "paths.gitFeatureBranchPattern",
+      issues
+    ) ?? "feat/<feature-id>";
+  if (sources["paths.gitFeatureBranchPattern"] === undefined) {
+    sources["paths.gitFeatureBranchPattern"] = "working_default";
+  }
+
+  // Unity
+  let targetPlatform: TargetPlatform = "android";
+  const rawPlatform = unityObj?.["targetPlatform"];
+  if (rawPlatform !== undefined && rawPlatform !== null) {
+    if (
+      typeof rawPlatform !== "string" ||
+      !(TARGET_PLATFORMS as readonly string[]).includes(rawPlatform)
+    ) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          "unity.targetPlatform",
+          "global",
+          `unity.targetPlatform must be one of: ${TARGET_PLATFORMS.join(", ")}.`
+        )
+      );
+    } else {
+      targetPlatform = rawPlatform as TargetPlatform;
+    }
+  } else {
+    sources["unity.targetPlatform"] = "working_default";
+  }
+
+  // Database
+  let dbPort: number | undefined;
+  if (databaseObj?.["port"] !== undefined && databaseObj["port"] !== null) {
+    const rawPort = databaseObj["port"];
+    if (!isPositiveInteger(rawPort) || rawPort > 65535) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          "database.port",
+          "global",
+          "database.port must be an integer between 1 and 65535."
+        )
+      );
+    } else {
+      dbPort = rawPort;
+    }
+  }
+
+  let sslMode: "disable" | "prefer" | "require" | undefined;
+  if (databaseObj?.["sslMode"] !== undefined && databaseObj["sslMode"] !== null) {
+    const rawSsl = databaseObj["sslMode"];
+    if (
+      typeof rawSsl !== "string" ||
+      !(ALLOWED_SSL_MODES as readonly string[]).includes(rawSsl)
+    ) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          "database.sslMode",
+          "global",
+          `database.sslMode must be one of: ${ALLOWED_SSL_MODES.join(", ")}.`
+        )
+      );
+    } else {
+      sslMode = rawSsl as "disable" | "prefer" | "require";
+    }
+  }
+
+  // Budgets
+  if (budgetsObj?.["deterministic"] !== undefined && budgetsObj["deterministic"] !== null) {
+    const det = budgetsObj["deterministic"];
+    if (!isPlainObject(det)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          "budgets.deterministic",
+          "global",
+          "budgets.deterministic must be an object."
+        )
+      );
+    } else {
+      checkUnknownKeys(
+        det,
+        new Set(["maxTokens", "maxTurns", "compileRetries"]),
+        "budgets.deterministic",
+        issues
+      );
+      issues.push(
+        ...validateTaskBudgetForReady(
+          {
+            handler: "asset_script",
+            maxTokens: det["maxTokens"] ?? 0,
+            maxTurns: det["maxTurns"] ?? 0,
+            compileRetries: det["compileRetries"] ?? 0
+          },
+          "budgets.deterministic",
+          "global"
+        )
+      );
+    }
+  } else {
+    sources["budgets.deterministic"] = "working_default";
+  }
+
+  const llmBudgetsObj = budgetsObj?.["llm"];
+  let llmBudgetsPlain: PlainObject | undefined;
+  if (llmBudgetsObj !== undefined && llmBudgetsObj !== null) {
+    if (!isPlainObject(llmBudgetsObj)) {
+      issues.push(
+        createIssue("CFG_INVALID_TYPE", "budgets.llm", "global", "budgets.llm must be an object.")
+      );
+    } else {
+      checkUnknownKeys(
+        llmBudgetsObj,
+        new Set(["spec_generator", "antigravity", "codex"]),
+        "budgets.llm",
+        issues
+      );
+      llmBudgetsPlain = llmBudgetsObj;
+    }
+  }
+
+  const specBudget = parseLlmBudgetSection(llmBudgetsPlain?.["spec_generator"], "spec_generator", issues);
+  const antigravityBudget = parseLlmBudgetSection(llmBudgetsPlain?.["antigravity"], "antigravity", issues);
+  const codexBudget = parseLlmBudgetSection(llmBudgetsPlain?.["codex"], "codex", issues);
+
+  // Routing
+  const routingResult = validateRoutingPolicyInput(routingObj, "global");
+  issues.push(...routingResult.issues);
+  if (routingObj === undefined) {
+    sources["routing"] = "working_default";
+  }
+
+  // Providers (no hard-coded model names or providers)
+  const readProviderObj = (key: string, allowed: readonly string[]): PlainObject | undefined => {
+    const raw = providersObj?.[key];
+    if (raw === undefined || raw === null) {
+      return undefined;
+    }
+    if (!isPlainObject(raw)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          `providers.${key}`,
+          "global",
+          `providers.${key} must be an object.`
+        )
+      );
+      return undefined;
+    }
+    checkUnknownKeys(raw, new Set(allowed), `providers.${key}`, issues);
+    return raw;
+  };
+
+  const specProviderObj = readProviderObj("specGenerator", [
+    "provider",
+    "model",
+    "endpoint",
+    "apiKeySecretRef",
+    "promptCaching"
+  ]);
+  const codexProviderObj = readProviderObj("codex", [
+    "provider",
+    "model",
+    "endpoint",
+    "apiKeySecretRef",
+    "promptCaching"
+  ]);
+  const antigravityProviderObj = readProviderObj("antigravity", [
+    "provider",
+    "model",
+    "bridgeTransport",
+    "bridgeEndpoint",
+    "authTokenSecretRef",
+    "promptCaching"
+  ]);
+
+  let bridgeTransport: BridgeTransport | undefined;
+  const rawTransport = antigravityProviderObj?.["bridgeTransport"];
+  if (rawTransport !== undefined && rawTransport !== null) {
+    if (
+      typeof rawTransport !== "string" ||
+      !(BRIDGE_TRANSPORTS as readonly string[]).includes(rawTransport)
+    ) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          "providers.antigravity.bridgeTransport",
+          "global",
+          `providers.antigravity.bridgeTransport must be one of: ${BRIDGE_TRANSPORTS.join(", ")}.`
+        )
+      );
+    } else {
+      bridgeTransport = rawTransport as BridgeTransport;
+    }
+  }
+
+  // Tool allowlists
+  const specTools = validateToolAllowlistArray(
+    toolAllowlistsObj?.["spec_generator"],
+    "toolAllowlists.spec_generator",
+    "global"
+  );
+  const antigravityTools = validateToolAllowlistArray(
+    toolAllowlistsObj?.["antigravity"],
+    "toolAllowlists.antigravity",
+    "global"
+  );
+  const codexTools = validateToolAllowlistArray(
+    toolAllowlistsObj?.["codex"],
+    "toolAllowlists.codex",
+    "global"
+  );
+  const assetTools = validateToolAllowlistArray(
+    toolAllowlistsObj?.["asset_script"],
+    "toolAllowlists.asset_script",
+    "global"
+  );
+  const deniedTools = validateToolAllowlistArray(
+    toolAllowlistsObj?.["deniedTools"],
+    "toolAllowlists.deniedTools",
+    "global"
+  );
+  issues.push(
+    ...specTools.issues,
+    ...antigravityTools.issues,
+    ...codexTools.issues,
+    ...assetTools.issues,
+    ...deniedTools.issues
+  );
+
+  const toolAllowlists = {
+    spec_generator: specTools.tools,
+    antigravity: antigravityTools.tools,
+    codex: codexTools.tools,
+    asset_script: assetTools.tools,
+    deniedTools: deniedTools.tools
+  };
+  issues.push(...validateToolAllowlistOverlap(toolAllowlists, "global"));
+
+  // Review gate
+  const reviewGateResult = validateReviewGateInput(
+    reviewGateObj?.["mode"],
+    reviewGateObj?.["requireSpecApprovalBeforeProduction"],
+    reviewGateObj?.["requireHumanReleaseApproval"],
+    "global"
+  );
+  issues.push(...reviewGateResult.issues);
+  if (sources["reviewGate.mode"] === undefined) {
+    sources["reviewGate.mode"] = "working_default";
+  }
+
+  // Signing
+  let androidSigningObj: PlainObject | undefined;
+  if (signingObj?.["android"] !== undefined && signingObj["android"] !== null) {
+    if (!isPlainObject(signingObj["android"])) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          "signing.android",
+          "global",
+          "signing.android must be an object."
+        )
+      );
+    } else {
+      checkUnknownKeys(
+        signingObj["android"],
+        new Set([
+          "keystorePathSecretRef",
+          "keystorePasswordSecretRef",
+          "keyAliasSecretRef",
+          "keyPasswordSecretRef"
+        ]),
+        "signing.android",
+        issues
+      );
+      androidSigningObj = signingObj["android"];
+    }
+  }
+
+  const config: FactoryConfig = {
+    schemaVersion: CONFIG_SCHEMA_VERSION,
+    paths: {
+      factoryRepoRoot: readOptionalString(
+        pathsObj,
+        "factoryRepoRoot",
+        "paths.factoryRepoRoot",
+        issues
+      ),
+      unityProjectPath: readOptionalString(
+        pathsObj,
+        "unityProjectPath",
+        "paths.unityProjectPath",
+        issues
+      ),
+      worktreesRoot: readOptionalString(pathsObj, "worktreesRoot", "paths.worktreesRoot", issues),
+      artifactsRoot: readOptionalString(pathsObj, "artifactsRoot", "paths.artifactsRoot", issues),
+      gitBaseBranch: readOptionalString(pathsObj, "gitBaseBranch", "paths.gitBaseBranch", issues),
+      gitFeatureBranchPattern,
+      mvpConcurrency
+    },
+    unity: {
+      executablePath: readOptionalString(
+        unityObj,
+        "executablePath",
+        "unity.executablePath",
+        issues
+      ),
+      editorVersion: readOptionalString(unityObj, "editorVersion", "unity.editorVersion", issues),
+      targetPlatform,
+      logDirectory: readOptionalString(unityObj, "logDirectory", "unity.logDirectory", issues),
+      batchmodeTimeoutMs: readOptionalPositiveInt(
+        unityObj,
+        "batchmodeTimeoutMs",
+        "unity.batchmodeTimeoutMs",
+        issues
+      ),
+      dotnetExecutablePath: readOptionalString(
+        unityObj,
+        "dotnetExecutablePath",
+        "unity.dotnetExecutablePath",
+        issues
+      )
+    },
+    database: {
+      urlSecretRef: readOptionalSecretRef(
+        databaseObj,
+        "urlSecretRef",
+        "database.urlSecretRef",
+        issues
+      ),
+      host: readOptionalString(databaseObj, "host", "database.host", issues),
+      port: dbPort,
+      database: readOptionalString(databaseObj, "database", "database.database", issues),
+      user: readOptionalString(databaseObj, "user", "database.user", issues),
+      passwordSecretRef: readOptionalSecretRef(
+        databaseObj,
+        "passwordSecretRef",
+        "database.passwordSecretRef",
+        issues
+      ),
+      sslMode,
+      poolMax: readOptionalPositiveInt(databaseObj, "poolMax", "database.poolMax", issues)
+    },
+    budgets: {
+      deterministic: { maxTokens: 0, maxTurns: 0, compileRetries: 0 },
+      llm: {
+        spec_generator: specBudget,
+        antigravity: antigravityBudget,
+        codex: codexBudget
+      },
+      errorSliceMaxBytes: readOptionalPositiveInt(
+        budgetsObj,
+        "errorSliceMaxBytes",
+        "budgets.errorSliceMaxBytes",
+        issues
+      )
+    },
+    routing: routingResult.routing ?? {
+      deterministicKinds: ["asset", "build"],
+      complexityToHandler: {
+        deterministic: "asset_script",
+        small_local: "antigravity",
+        core_complex: "codex"
+      },
+      disallowDualLlmChain: true,
+      onUnknownClassification: "block"
+    },
+    providers: {
+      specGenerator: {
+        provider: readOptionalString(
+          specProviderObj,
+          "provider",
+          "providers.specGenerator.provider",
+          issues
+        ),
+        model: readOptionalString(
+          specProviderObj,
+          "model",
+          "providers.specGenerator.model",
+          issues
+        ),
+        endpoint: readOptionalString(
+          specProviderObj,
+          "endpoint",
+          "providers.specGenerator.endpoint",
+          issues
+        ),
+        apiKeySecretRef: readOptionalSecretRef(
+          specProviderObj,
+          "apiKeySecretRef",
+          "providers.specGenerator.apiKeySecretRef",
+          issues
+        ),
+        promptCaching: readOptionalBoolean(
+          specProviderObj,
+          "promptCaching",
+          "providers.specGenerator.promptCaching",
+          true,
+          issues
+        )
+      },
+      codex: {
+        provider: readOptionalString(codexProviderObj, "provider", "providers.codex.provider", issues),
+        model: readOptionalString(codexProviderObj, "model", "providers.codex.model", issues),
+        endpoint: readOptionalString(codexProviderObj, "endpoint", "providers.codex.endpoint", issues),
+        apiKeySecretRef: readOptionalSecretRef(
+          codexProviderObj,
+          "apiKeySecretRef",
+          "providers.codex.apiKeySecretRef",
+          issues
+        ),
+        promptCaching: readOptionalBoolean(
+          codexProviderObj,
+          "promptCaching",
+          "providers.codex.promptCaching",
+          true,
+          issues
+        )
+      },
+      antigravity: {
+        provider: readOptionalString(
+          antigravityProviderObj,
+          "provider",
+          "providers.antigravity.provider",
+          issues
+        ),
+        model: readOptionalString(
+          antigravityProviderObj,
+          "model",
+          "providers.antigravity.model",
+          issues
+        ),
+        bridgeTransport,
+        bridgeEndpoint: readOptionalString(
+          antigravityProviderObj,
+          "bridgeEndpoint",
+          "providers.antigravity.bridgeEndpoint",
+          issues
+        ),
+        authTokenSecretRef: readOptionalSecretRef(
+          antigravityProviderObj,
+          "authTokenSecretRef",
+          "providers.antigravity.authTokenSecretRef",
+          issues
+        ),
+        promptCaching: readOptionalBoolean(
+          antigravityProviderObj,
+          "promptCaching",
+          "providers.antigravity.promptCaching",
+          true,
+          issues
+        )
+      }
+    },
+    toolAllowlists,
+    reviewGate: reviewGateResult.reviewGate ?? {
+      mode: "per_task",
+      requireSpecApprovalBeforeProduction: true,
+      requireHumanReleaseApproval: true
+    },
+    signing: {
+      android: {
+        keystorePathSecretRef: readOptionalSecretRef(
+          androidSigningObj,
+          "keystorePathSecretRef",
+          "signing.android.keystorePathSecretRef",
+          issues
+        ),
+        keystorePasswordSecretRef: readOptionalSecretRef(
+          androidSigningObj,
+          "keystorePasswordSecretRef",
+          "signing.android.keystorePasswordSecretRef",
+          issues
+        ),
+        keyAliasSecretRef: readOptionalSecretRef(
+          androidSigningObj,
+          "keyAliasSecretRef",
+          "signing.android.keyAliasSecretRef",
+          issues
+        ),
+        keyPasswordSecretRef: readOptionalSecretRef(
+          androidSigningObj,
+          "keyPasswordSecretRef",
+          "signing.android.keyPasswordSecretRef",
+          issues
+        )
+      }
+    }
+  };
+
+  const secretStores =
+    options.secretStores ?? new SecretStoreRegistry([new EnvSecretStore(env)]);
+  const verifyRequiredSecrets = options.verifyRequiredSecrets ?? true;
+
+  validateStageRequirements(config, requestedStages, secretStores, verifyRequiredSecrets, issues);
+
+  if (issues.length > 0) {
+    throw new FactoryConfigError(issues);
+  }
+
+  return {
+    config,
+    configPath: effectiveConfigPath !== undefined ? resolve(effectiveConfigPath) : undefined,
+    validatedStages: requestedStages,
+    precedence: CONFIG_PRECEDENCE,
+    sources
+  };
+}
+
+/**
+ * Resolves a SecretRef on demand into a RedactedSecret wrapper.
+ * Throws FactoryConfigError with stable error code if unavailable, missing, or placeholder.
+ */
+export function resolveConfiguredSecret(
+  ref: SecretRef | undefined,
+  configPath: string,
+  stage: ConfigValidationStage,
+  secretStores: SecretStoreRegistry = new SecretStoreRegistry()
+): RedactedSecret {
+  if (ref === undefined) {
+    throw new FactoryConfigError([
+      createIssue(
+        "CFG_MISSING_REQUIRED",
+        configPath,
+        stage,
+        `Missing required secret reference at "${configPath}" for stage "${stage}".`
+      )
+    ]);
+  }
+  const result = secretStores.resolve(ref, configPath, stage);
+  if (result.issue !== undefined || result.secret === undefined) {
+    throw new FactoryConfigError([
+      result.issue ??
+        createIssue(
+          "CFG_SECRET_NOT_FOUND",
+          configPath,
+          stage,
+          `Secret "${ref.source}:${ref.key}" could not be resolved.`
+        )
+    ]);
+  }
+  return result.secret;
+}

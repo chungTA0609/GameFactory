@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-01` (repository initialization, module boundaries, workspace configuration, line-ending policy, and placeholder CLI only). Operational commands (`doctor`, database, scheduler, routing, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-02` (repository initialization, module boundaries, typed configuration loader, policy validation, and secret boundaries). Operational runtime commands (`doctor`, database migrations, scheduler, routing executor, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
 
 ## Source of Truth Documents
 
@@ -76,6 +76,27 @@ To clean generated `dist/` and `*.tsbuildinfo` artifacts:
 ```powershell
 corepack pnpm run clean
 ```
+
+## Configuration & Secret Boundaries (`FCT-P0-02`)
+
+Typed, 0-LLM configuration loading and policy validation live in `packages/core/src/config/` (exported from `@game-factory/core`):
+
+- **Example configuration (non-secret):** [`factory.config.example.yaml`](factory.config.example.yaml)
+- **Environment placeholders only:** [`.env.example`](.env.example)
+
+### Configuration Precedence (lowest → highest)
+
+1. `working_default` — explicitly documented working defaults only (`reviewGate.mode: "per_task"`, `paths.mvpConcurrency: 1`, `paths.gitFeatureBranchPattern: "feat/<feature-id>"`, `unity.targetPlatform: "android"`, `budgets.deterministic` all `0`, rule-based routing invariants). Never invents paths, credentials, model IDs, or LLM token/turn caps.
+2. `file` — YAML configuration file (`configPath` option or `FACTORY_CONFIG_PATH`).
+3. `env` — environment variable overrides (`FACTORY_*`, `UNITY_*`, `DOTNET_*`).
+4. `override` — explicit programmatic or CLI overrides.
+
+### Stage-Scoped Validation & Secret Handling
+
+- Validation separates `global` invariants (so the placeholder CLI runs without DB/Unity/LLM credentials) from stage-specific requirements (`control_plane_db`, `worktree`, `unity_cli`, `spec_generator`, `worker_codex`, `worker_antigravity`, `release_sign`).
+- `reviewGate.mode` accepts only `per_task` or `milestone_only`; both enforce mandatory human spec approval before production and human release approval before signing.
+- LLM budgets require positive integers (`maxTokens`, `maxTurns`) before an LLM task can become `Ready`, and `compileRetries` must be `1` or `2`; deterministic handlers must remain `0`.
+- Secrets are referenced strictly via `SecretRef` (`env:<KEY>` or `vault:<KEY>`), resolved into `RedactedSecret` wrappers, rejected if embedded inline in YAML, and redacted from logs/error text and outbound prompt payloads.
 
 ## Line-Ending Policy (`.gitattributes`)
 
