@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "1.0",
+  "invocationId": "item-selection-slice-build-scene-0001",
+  "operation": "build_scene",
+  "buildScene": {
+    "scenePath": "Assets/Scenes/ItemSelectionSlice.unity",
+    "allowOverwrite": true,
+    "setup": "default_game_objects",
+    "nodes": [
+      {
+        "name": "SelectableItemCube",
+        "parentIndex": -1,
+        "active": true,
+        "primitiveType": "Cube",
+        "hasPosition": true,
+        "position": { "x": 0, "y": 0, "z": 0 },
+        "hasRotationEuler": false,
+        "hasScale": true,
+        "scale": { "x": 1.2, "y": 1.2, "z": 1.2 },
+        "components": [
+          "GameFactory.ItemSelection.SelectableItem"
+        ]
+      },
+      {
+        "name": "ItemInteractionStateUI",
+        "parentIndex": -1,
+        "active": true,
+        "hasPosition": false,
+        "hasRotationEuler": false,
+        "hasScale": false,
+        "components": [
+          "GameFactory.ItemSelection.ItemInteractionLabel"
+        ]
+      },
+      {
+        "name": "ItemSelectionController",
+        "parentIndex": -1,
+        "active": true,
+        "hasPosition": false,
+        "hasRotationEuler": false,
+        "hasScale": false,
+        "components": [
+          "GameFactory.ItemSelection.ItemSelectionController"
+        ]
+      }
+    ]
+  }
+}

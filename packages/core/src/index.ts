@@ -16,7 +16,7 @@ export const CONTROL_PLANE_BOUNDARY: ModuleBoundary = {
   ]
 };
 
-const RESERVED_CONTROL_PLANE_SUBMODULES = ["dispatcher (FCT-P1-09)"] as const;
+const RESERVED_CONTROL_PLANE_SUBMODULES = [] as const;
 
 export function getControlPlaneBoundaryInfo(): ControlPlaneBoundaryInfo {
   return {
@@ -36,3 +36,4 @@ export * from "./context/index.js";
 export * from "./budget/index.js";
 export * from "./diagnostics/index.js";
 export * from "./static-checks/index.js";
+export * from "./dispatcher/index.js";

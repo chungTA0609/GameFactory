@@ -1,0 +1,201 @@
+import type { ReviewGateMode } from "@game-factory/contracts";
+import type {
+  FactoryRepositories,
+  ResourceLeaseRecord,
+  TaskRecord,
+  TaskState
+} from "../repositories/index.js";
+import type {
+  DagScheduleEvaluation,
+  DagScheduler,
+  ResourceLeaseManager,
+  ScheduledTaskClaim,
+  ScheduleFeatureInput
+} from "../scheduler/index.js";
+import type {
+  FeatureCompletionEligibility,
+  WorkflowEngine
+} from "../workflow/index.js";
+
+export type DispatchRoutingRuleId =
+  | "ROUTE_ASSET_SCRIPT"
+  | "ROUTE_CI_BUILD"
+  | "ROUTE_SMALL_LOCAL_ANTIGRAVITY"
+  | "ROUTE_CORE_COMPLEX_CODEX"
+  | "ROUTE_UNKNOWN_HANDLER_BLOCKED"
+  | "ROUTE_INVALID_CLASSIFICATION_BLOCKED"
+  | "ROUTE_INVALID_BUDGET_BLOCKED"
+  | "ROUTE_EMPTY_SCOPE_BLOCKED"
+  | "ROUTE_HANDLER_PORT_UNCONFIGURED_BLOCKED";
+
+export type DispatchTargetRoute =
+  | "asset_pipeline"
+  | "antigravity_mcp"
+  | "codex_sdk"
+  | "ci_build"
+  | "blocked";
+
+/**
+ * Auditable, 100% deterministic Control Plane routing decision (ADR-01, ADR-06, FCT-P1-09).
+ * Uses strictly 0 LLM tokens and never falls back silently between handlers.
+ */
+export interface RoutingDecisionRecord {
+  readonly ruleId: DispatchRoutingRuleId;
+  readonly allowed: boolean;
+  readonly targetRoute: DispatchTargetRoute;
+  readonly usesLlm: boolean;
+  /** Compile-time & runtime proof that Control Plane routing uses 0 LLM tokens. */
+  readonly llmTokensUsedForRouting: 0;
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly kind: string;
+  readonly complexity: string;
+  readonly handler: string;
+  readonly decidedAtUtc: string;
+  readonly reason: string;
+}
+
+export interface EvaluateTaskRouteInput {
+  readonly task: Pick<
+    TaskRecord,
+    | "id"
+    | "taskKey"
+    | "featureRecordId"
+    | "specRevisionId"
+    | "kind"
+    | "complexity"
+    | "handler"
+    | "scope"
+    | "maxTokens"
+    | "maxTurns"
+    | "compileRetries"
+  >;
+  readonly specRevision: string;
+  readonly nowUtc?: string;
+}
+
+export interface DispatchPortContext {
+  readonly claim: ScheduledTaskClaim;
+  readonly featureId: string;
+  readonly actor: string;
+  readonly routingDecision: RoutingDecisionRecord;
+}
+
+export type DispatchedHandlerStatus =
+  | "HUMAN_REVIEW_PENDING"
+  | "RETRY_SCHEDULED"
+  | "BLOCKED"
+  | "FAILED";
+
+export interface DispatchedHandlerOutcome {
+  readonly status: DispatchedHandlerStatus;
+  readonly finalTaskState: TaskState;
+  readonly summary: string;
+  readonly errorCode?: string | null;
+  readonly commitSha?: string | null;
+  /** True when the handler port already released the claimed slot lease. */
+  readonly leaseAlreadyReleased?: boolean;
+  /** Always false: runtime workers/dispatchers NEVER auto-complete Human Review. */
+  readonly humanReviewCompleted: false;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Narrow handler execution ports bound at the CLI/Worker composition boundary so
+ * `@game-factory/core` remains 100% zero-LLM with zero dependency on `@game-factory/worker`.
+ */
+export interface AssetPipelineDispatchPort {
+  executeAssetTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome>;
+}
+
+export interface AntigravityWorkerDispatchPort {
+  executeSmallLocalTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome>;
+}
+
+export interface CodexWorkerDispatchPort {
+  executeCoreComplexTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome>;
+}
+
+export interface CiBuildDispatchPort {
+  executeCiBuildTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome>;
+}
+
+export interface DispatcherHandlerPorts {
+  readonly assetPipeline?: AssetPipelineDispatchPort;
+  readonly antigravityWorker?: AntigravityWorkerDispatchPort;
+  readonly codexWorker?: CodexWorkerDispatchPort;
+  readonly ciBuild?: CiBuildDispatchPort;
+}
+
+export interface RuleBasedDispatcherDependencies {
+  readonly repos: FactoryRepositories;
+  readonly workflow: WorkflowEngine;
+  readonly scheduler: DagScheduler;
+  readonly leaseManager: ResourceLeaseManager;
+  readonly ports: DispatcherHandlerPorts;
+}
+
+export interface DispatchFeatureCycleInput extends ScheduleFeatureInput {
+  readonly featureId: string;
+}
+
+export interface DispatchExecutedResult {
+  readonly status: "dispatched";
+  readonly llmTokensUsedForRouting: 0;
+  readonly reviewGateMode: ReviewGateMode;
+  readonly routingDecision: RoutingDecisionRecord;
+  readonly claim: ScheduledTaskClaim;
+  readonly outcome: DispatchedHandlerOutcome;
+  readonly leaseReleased: boolean;
+  readonly humanReviewCompleted: false;
+}
+
+export interface DispatchBlockedResult {
+  readonly status: "blocked";
+  readonly llmTokensUsedForRouting: 0;
+  readonly reviewGateMode: ReviewGateMode;
+  readonly routingDecision: RoutingDecisionRecord;
+  readonly claim: ScheduledTaskClaim;
+  readonly finalTaskState: TaskState;
+  readonly reason: string;
+  readonly leaseReleased: boolean;
+  readonly humanReviewCompleted: false;
+}
+
+export interface DispatchIdleResult {
+  readonly status: "idle";
+  readonly llmTokensUsedForRouting: 0;
+  readonly reason: string;
+  readonly promotedTaskIds: readonly string[];
+  readonly evaluation: DagScheduleEvaluation;
+  readonly featureCompletion: FeatureCompletionEligibility;
+  readonly humanReviewCompleted: false;
+}
+
+export interface DispatchSlotsBusyResult {
+  readonly status: "slots_busy";
+  readonly llmTokensUsedForRouting: 0;
+  readonly reason: string;
+  readonly activeLeases: readonly ResourceLeaseRecord[];
+  readonly promotedTaskIds: readonly string[];
+  readonly evaluation: DagScheduleEvaluation;
+  readonly humanReviewCompleted: false;
+}
+
+export interface DispatchRecoveryBlockedResult {
+  readonly status: "blocked_for_recovery";
+  readonly llmTokensUsedForRouting: 0;
+  readonly reason: string;
+  readonly blockedLeases: readonly ResourceLeaseRecord[];
+  readonly humanReviewCompleted: false;
+}
+
+export type DispatchCycleResult =
+  | DispatchExecutedResult
+  | DispatchBlockedResult
+  | DispatchIdleResult
+  | DispatchSlotsBusyResult
+  | DispatchRecoveryBlockedResult;

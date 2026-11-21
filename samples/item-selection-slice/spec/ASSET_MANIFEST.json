@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "feature_id": "item-selection-state",
+  "spec_revision": "rev-0001",
+  "assets": [
+    {
+      "id": "ASSET_ITEM_ICON_01",
+      "type": "sprite",
+      "source": {
+        "kind": "reuse_existing",
+        "uri": "Assets/Art/ItemSelection/item_icon.png",
+        "provenance": "Minimal 1x1 PNG placeholder created inside repository for FCT-P1-10 vertical slice verification.",
+        "license": "Project-Internal-CC0"
+      },
+      "target_path": "Assets/Art/ItemSelection/item_icon.png",
+      "import_config": {
+        "importer": "sprite_2d",
+        "texture_type": "Sprite",
+        "pixels_per_unit": 100,
+        "compression": "none",
+        "filter_mode": "point",
+        "generate_mipmaps": false
+      },
+      "depends_on": [],
+      "content_hash": "c414cd0e204de974f73753c7e28d7638e7b3691bb8b1a2bab6b25bb7fed7ce77"
+    }
+  ]
+}
