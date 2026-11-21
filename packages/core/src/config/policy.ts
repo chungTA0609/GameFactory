@@ -1,29 +1,24 @@
+import {
+  ALLOWED_LLM_COMPILE_RETRIES,
+  APPROVED_COMPLEXITY_TO_HANDLER,
+  isDeterministicHandler,
+  isPositiveInteger
+} from "@game-factory/contracts";
 import { createIssue, FactoryConfigError, type ConfigIssue } from "./errors.js";
 import { isPlaceholderSecretOrValue } from "./secrets.js";
 import {
-  DETERMINISTIC_HANDLERS,
   REVIEW_GATE_MODES,
   type ConfigValidationStage,
-  type DeterministicHandler,
   type ReviewGateConfig,
   type ReviewGateMode,
   type RoutingPolicyConfig,
   type TaskBudgetPolicyInput,
-  type TaskHandler,
   type ToolAllowlistsConfig
 } from "./types.js";
 
-export const ALLOWED_LLM_COMPILE_RETRIES = [1, 2] as const;
+export { ALLOWED_LLM_COMPILE_RETRIES, isDeterministicHandler, isPositiveInteger };
 
 const VALID_TOOL_ID_PATTERN = /^[a-zA-Z0-9._:/-]+$/;
-
-export function isPositiveInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value > 0;
-}
-
-export function isDeterministicHandler(handler: TaskHandler): handler is DeterministicHandler {
-  return (DETERMINISTIC_HANDLERS as readonly string[]).includes(handler);
-}
 
 export function validateReviewGateInput(
   rawMode: unknown,
@@ -268,11 +263,7 @@ export function validateRoutingPolicyInput(
       );
     } else {
       const mapObj = mapping as Record<string, unknown>;
-      const expected: Readonly<Record<string, string>> = {
-        deterministic: "asset_script",
-        small_local: "antigravity",
-        core_complex: "codex"
-      };
+      const expected: Readonly<Record<string, string>> = APPROVED_COMPLEXITY_TO_HANDLER;
       for (const key of Object.keys(mapObj)) {
         if (!(key in expected)) {
           issues.push(

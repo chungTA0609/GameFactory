@@ -49,9 +49,13 @@ export const CONTRACTS_BOUNDARY: ModuleBoundary = {
   layer: "contracts",
   allowsLlm: false,
   llmInvocationEnabled: false,
-  responsibility: "Shared module boundary contracts and future runtime spec/TASKS.json schemas.",
+  responsibility:
+    "Shared module boundary contracts, versioned runtime JSON Schemas, and deterministic validators.",
   constraints: [
-    "Zero runtime dependencies and zero LLM dependencies.",
-    "Runtime schemas and validators are deferred to FCT-P0-03."
+    "Zero third-party runtime dependencies and zero LLM dependencies.",
+    "Runtime TASKS.json, ASSET_MANIFEST.json, and revision-linked spec metadata validators implemented in FCT-P0-03."
   ]
 };
+
+export * from "./shared.js";
+export * from "./validators/index.js";

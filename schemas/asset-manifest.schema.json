@@ -1,0 +1,183 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://game-factory.local/schemas/asset-manifest.schema.json",
+  "title": "Mobile Game Agent Factory Feature ASSET_MANIFEST.json",
+  "description": "Versioned deterministic asset manifest consumed by 0-LLM asset scripts and Unity importer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "feature_id",
+    "spec_revision",
+    "assets"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Supported ASSET_MANIFEST.json contract version."
+    },
+    "feature_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "spec_revision": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{3,127}$",
+      "description": "Immutable or uniquely identified spec revision bound to human approval (never 'latest')."
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/asset"
+      }
+    }
+  },
+  "$defs": {
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "type",
+        "source",
+        "target_path",
+        "import_config",
+        "depends_on"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_-]{1,63}$"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "sprite",
+            "texture",
+            "ui",
+            "audio",
+            "material_source",
+            "font",
+            "model"
+          ]
+        },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "provenance", "license"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "reuse_existing",
+                "local_copy",
+                "script_api",
+                "procedural_script"
+              ]
+            },
+            "provider": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "uri": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "provenance": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "license": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "generation_params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean", "null"]
+          }
+        },
+        "target_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 260,
+          "description": "Relative Unity asset destination path (never .meta, .unity, or .prefab)."
+        },
+        "import_config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["importer"],
+          "properties": {
+            "importer": {
+              "type": "string",
+              "enum": [
+                "texture_2d",
+                "sprite_2d",
+                "audio_clip",
+                "model",
+                "font",
+                "default"
+              ]
+            },
+            "texture_type": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "pixels_per_unit": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "compression": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "filter_mode": {
+              "type": "string",
+              "enum": ["point", "bilinear", "trilinear"]
+            },
+            "generate_mipmaps": {
+              "type": "boolean"
+            },
+            "audio_load_type": {
+              "type": "string",
+              "enum": [
+                "decompress_on_load",
+                "compressed_in_memory",
+                "streaming"
+              ]
+            },
+            "extra": {
+              "type": "object",
+              "additionalProperties": {
+                "type": ["string", "number", "boolean"]
+              }
+            }
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_-]{1,63}$"
+          }
+        },
+        "content_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "Optional lowercase SHA-256 hex digest for cache/reuse verification."
+        }
+      }
+    }
+  }
+}

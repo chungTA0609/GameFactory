@@ -1,3 +1,25 @@
+import {
+  DETERMINISTIC_HANDLERS,
+  LLM_HANDLERS,
+  REVIEW_GATE_MODES,
+  type DeterministicHandler,
+  type LlmHandler,
+  type ReviewGateMode,
+  type TaskBudgetPolicyInput,
+  type TaskHandler
+} from "@game-factory/contracts";
+
+export {
+  DETERMINISTIC_HANDLERS,
+  LLM_HANDLERS,
+  REVIEW_GATE_MODES,
+  type DeterministicHandler,
+  type LlmHandler,
+  type ReviewGateMode,
+  type TaskBudgetPolicyInput,
+  type TaskHandler
+};
+
 export const CONFIG_SCHEMA_VERSION = "1.0" as const;
 
 export const CONFIG_PRECEDENCE = [
@@ -9,9 +31,6 @@ export const CONFIG_PRECEDENCE = [
 
 export type ConfigValueSource = (typeof CONFIG_PRECEDENCE)[number];
 
-export const REVIEW_GATE_MODES = ["per_task", "milestone_only"] as const;
-export type ReviewGateMode = (typeof REVIEW_GATE_MODES)[number];
-
 export const TARGET_PLATFORMS = ["android", "ios"] as const;
 export type TargetPlatform = (typeof TARGET_PLATFORMS)[number];
 
@@ -20,22 +39,6 @@ export type BridgeTransport = (typeof BRIDGE_TRANSPORTS)[number];
 
 export const SECRET_SOURCES = ["env", "vault"] as const;
 export type SecretSource = (typeof SECRET_SOURCES)[number];
-
-export const DETERMINISTIC_HANDLERS = [
-  "asset_script",
-  "static_check",
-  "ci_build"
-] as const;
-export type DeterministicHandler = (typeof DETERMINISTIC_HANDLERS)[number];
-
-export const LLM_HANDLERS = [
-  "spec_generator",
-  "antigravity",
-  "codex"
-] as const;
-export type LlmHandler = (typeof LLM_HANDLERS)[number];
-
-export type TaskHandler = DeterministicHandler | LlmHandler;
 
 export const CONFIG_VALIDATION_STAGES = [
   "global",
@@ -191,13 +194,6 @@ export interface FactoryConfigOverrides {
   readonly toolAllowlists?: Record<string, unknown>;
   readonly reviewGate?: Record<string, unknown>;
   readonly signing?: Record<string, unknown>;
-}
-
-export interface TaskBudgetPolicyInput {
-  readonly handler: TaskHandler;
-  readonly maxTokens: unknown;
-  readonly maxTurns: unknown;
-  readonly compileRetries: unknown;
 }
 
 export interface LoadedFactoryConfig {

@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://game-factory.local/schemas/spec-metadata.schema.json",
+  "title": "Mobile Game Agent Factory Spec Document Revision Metadata",
+  "description": "Revision-linked metadata contract for GDD.md and TECH_SPEC.md frontmatter or companion manifest.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "doc_type",
+    "feature_id",
+    "spec_revision",
+    "approval_status"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "doc_type": {
+      "type": "string",
+      "enum": ["gdd", "tech_spec"]
+    },
+    "feature_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$"
+    },
+    "spec_revision": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{3,127}$",
+      "description": "Immutable or uniquely identified spec revision (never 'latest')."
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Optional lowercase SHA-256 hex digest of the specification body for snapshot immutability."
+    },
+    "approval_status": {
+      "type": "string",
+      "enum": ["draft", "approved", "rejected", "superseded"]
+    },
+    "approved_by": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Required human approver identity when approval_status is 'approved'."
+    },
+    "approved_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Required ISO-8601 timestamp when approval_status is 'approved'."
+    }
+  }
+}

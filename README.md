@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-02` (repository initialization, module boundaries, typed configuration loader, policy validation, and secret boundaries). Operational runtime commands (`doctor`, database migrations, scheduler, routing executor, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-03` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas, and deterministic contract/DAG/scope/spec-metadata validators). Operational runtime commands (`doctor`, database migrations, state machine, scheduler, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
 
 ## Source of Truth Documents
 
@@ -97,6 +97,14 @@ Typed, 0-LLM configuration loading and policy validation live in `packages/core/
 - `reviewGate.mode` accepts only `per_task` or `milestone_only`; both enforce mandatory human spec approval before production and human release approval before signing.
 - LLM budgets require positive integers (`maxTokens`, `maxTurns`) before an LLM task can become `Ready`, and `compileRetries` must be `1` or `2`; deterministic handlers must remain `0`.
 - Secrets are referenced strictly via `SecretRef` (`env:<KEY>` or `vault:<KEY>`), resolved into `RedactedSecret` wrappers, rejected if embedded inline in YAML, and redacted from logs/error text and outbound prompt payloads.
+
+## Runtime Schemas & Deterministic Validators (`FCT-P0-03`)
+
+Versioned runtime schemas (for per-feature outputs, **not** `docs/implementation/FACTORY_IMPLEMENTATION_BACKLOG_v1.0.json`) live in `schemas/` and are validated deterministically (0 LLM, 0 external runtime dependencies) in `packages/contracts/src/validators/`:
+
+- **Runtime `TASKS.json` schema:** [`schemas/tasks.schema.json`](schemas/tasks.schema.json) — enforces `schema_version: "1.0"`, immutable `spec_revision`, unique task IDs, acyclic DAG dependencies, repository-relative scoped paths (rejecting absolute/drive/UNC paths, `..` traversal, overbroad wildcards, and direct `.unity`/`.prefab`/`.meta` YAML targets), handler/complexity/budget policies (`0` tokens/turns/retries for deterministic handlers; positive integers and `1–2` compile retries for LLM workers), and `milestone` / `end_of_feature` human-review gates aligned with `review_gate_mode`.
+- **Feature `ASSET_MANIFEST.json` schema:** [`schemas/asset-manifest.schema.json`](schemas/asset-manifest.schema.json) — enforces provenance/license metadata, credential-free source URIs, Unity import settings, relative non-YAML/non-`.meta` target paths, and acyclic asset dependencies.
+- **Revision-linked `GDD.md` / `TECH_SPEC.md` metadata schema:** [`schemas/spec-metadata.schema.json`](schemas/spec-metadata.schema.json) — validates leading Markdown frontmatter or companion metadata objects bound to an immutable `spec_revision` (forbidding mutable aliases such as `latest` and AI approvers) plus 4-file bundle consistency.
 
 ## Line-Ending Policy (`.gitattributes`)
 

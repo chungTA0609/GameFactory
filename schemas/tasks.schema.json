@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://game-factory.local/schemas/tasks.schema.json",
+  "title": "Mobile Game Agent Factory Runtime Feature TASKS.json",
+  "description": "Versioned runtime task graph for a single game feature. Not the Factory implementation backlog.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "feature_id",
+    "spec_revision",
+    "tasks"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "description": "Supported TASKS.json contract version."
+    },
+    "feature_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{1,63}$",
+      "description": "Stable feature identifier slug."
+    },
+    "spec_revision": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{3,127}$",
+      "description": "Immutable or uniquely identified spec revision bound to human approval (never 'latest')."
+    },
+    "review_gate_mode": {
+      "type": "string",
+      "enum": ["per_task", "milestone_only"],
+      "description": "Optional runtime review gate policy aligned with FCT-P0-02 (defaults to configured reviewGate.mode)."
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/task"
+      }
+    }
+  },
+  "$defs": {
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "complexity",
+        "depends_on",
+        "scope",
+        "handler",
+        "max_tokens",
+        "max_turns",
+        "compile_retries",
+        "acceptance"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_-]{1,63}$",
+          "description": "Unique task identifier within this feature."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["asset", "code_scene", "build"]
+        },
+        "complexity": {
+          "type": "string",
+          "enum": ["deterministic", "small_local", "core_complex"]
+        },
+        "handler": {
+          "type": "string",
+          "enum": ["asset_script", "ci_build", "antigravity", "codex"]
+        },
+        "depends_on": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_-]{1,63}$"
+          }
+        },
+        "scope": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 260
+          }
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0 for deterministic handlers; positive integer required for LLM handlers before Ready."
+        },
+        "max_turns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0 for deterministic handlers; positive integer required for LLM handlers before Ready."
+        },
+        "compile_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2,
+          "description": "0 for deterministic handlers; 1 or 2 for LLM handlers (ADR-09)."
+        },
+        "acceptance": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 260
+          }
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "milestone": {
+          "type": "boolean",
+          "default": false,
+          "description": "Marks a human-reviewed milestone task for review_gate_mode=milestone_only."
+        },
+        "end_of_feature": {
+          "type": "boolean",
+          "default": false,
+          "description": "Marks a feature-completion human review gate."
+        },
+        "requires_human_review": {
+          "type": "boolean",
+          "description": "Must not be false when milestone or end_of_feature is true."
+        }
+      }
+    }
+  }
+}
