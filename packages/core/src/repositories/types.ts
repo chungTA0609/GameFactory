@@ -264,6 +264,8 @@ export interface CreateTaskAttemptInput {
   readonly idempotencyKey: string;
   readonly humanFeedback?: string | null;
   readonly sourceReviewActionId?: string | null;
+  /** Bounded diagnostic slice copied ONLY into compile_retry attempts from the immediately preceding failed attempt. */
+  readonly errorSlice?: string | null;
   readonly beforeTaskRef?: string | null;
 }
 
@@ -447,6 +449,9 @@ export interface RenewLeaseInput {
   readonly holderId: string;
   readonly fencingToken: number;
   readonly ttlMs: number;
+  readonly slotId?: string;
+  readonly taskId?: string | null;
+  readonly attemptId?: string | null;
 }
 
 export interface VerifyLeaseInput {

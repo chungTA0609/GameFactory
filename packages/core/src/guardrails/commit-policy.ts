@@ -43,10 +43,10 @@ async function loadAndVerifyCommitEligibleTask(
       { taskId: params.taskId, taskKey: params.taskKey }
     );
   }
-  if (task.currentState !== "Static Check" && task.currentState !== "Human Review") {
+  if (task.currentState !== "Static Check") {
     throw new GuardrailError(
       "GRD_STATIC_CHECK_REQUIRED",
-      `Task "${params.taskKey}" is in state "${task.currentState}"; commit policy requires "Static Check" or "Human Review" after Static Check PASS.`,
+      `Task "${params.taskKey}" is in state "${task.currentState}"; guarded commits must occur strictly in "Static Check" after Static Check PASS and before transitioning to "Human Review".`,
       { taskId: params.taskId, taskKey: params.taskKey, attemptId: params.attemptId }
     );
   }
@@ -63,11 +63,18 @@ async function loadAndVerifyCommitEligibleTask(
     latestAttempt === undefined ||
     latestAttempt.id !== params.attemptId ||
     (params.taskRunId !== undefined && latestAttempt.taskRunId !== params.taskRunId) ||
-    (latestAttempt.state !== "Static Check" && latestAttempt.state !== "Human Review")
+    latestAttempt.state !== "Static Check"
   ) {
     throw new GuardrailError(
       "GRD_STATIC_CHECK_REQUIRED",
-      `Attempt "${params.attemptId}" is not the latest verified attempt in "Static Check" or "Human Review" for task "${params.taskKey}".`,
+      `Attempt "${params.attemptId}" is not the latest verified attempt in "Static Check" for task "${params.taskKey}".`,
+      { taskId: params.taskId, taskKey: params.taskKey, attemptId: params.attemptId }
+    );
+  }
+  if (latestAttempt.commitSha !== null) {
+    throw new GuardrailError(
+      "GRD_DUPLICATE_COMMIT",
+      `Attempt "${params.attemptId}" for task "${params.taskKey}" already has persisted commit SHA "${latestAttempt.commitSha}"; refusing duplicate commit.`,
       { taskId: params.taskId, taskKey: params.taskKey, attemptId: params.attemptId }
     );
   }
@@ -184,7 +191,7 @@ export class GuardrailCommitHook implements CommitGuardrailHook {
 /**
  * Coordinated FCT-P0-08 + FCT-P0-07 runtime commit policy.
  * Guarantees that every runtime task commit:
- * 1. Has persisted Static Check PASS in "Static Check" or "Human Review" for the latest attempt.
+ * 1. Has persisted Static Check PASS in "Static Check" (before Human Review) with no duplicate commit SHA.
  * 2. Passes full worktree diff + untracked file + symlink + task scope + Unity provenance checks.
  * 3. Stages ONLY verified authorized paths (never unrelated pre-staged files, caches, or secrets).
  * 4. Delegates Git staging, commit (with Task-Id / Attempt-Id / Spec-Revision), and SHA persistence

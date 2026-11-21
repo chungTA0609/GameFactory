@@ -117,7 +117,7 @@ export class ScopedContextIndexer {
     const realRoot = realpathSync.native(resolve(worktreePath));
     const discovered = new Map<string, { readonly normalizedPath: string; readonly absPath: string }>();
 
-    const visit = (relPath: string): void => {
+    const visit = (relPath: string, allowDirectoryRecursion: boolean): void => {
       if (discovered.size >= maxIndexedFiles) {
         return;
       }
@@ -160,7 +160,7 @@ export class ScopedContextIndexer {
         return;
       }
 
-      if (stat.isDirectory()) {
+      if (stat.isDirectory() && allowDirectoryRecursion) {
         let entries;
         try {
           entries = readdirSync(absPath, { withFileTypes: true }).sort((a, b) =>
@@ -187,21 +187,28 @@ export class ScopedContextIndexer {
           ) {
             continue;
           }
-          visit(`${relPath}/${entry.name}`);
+          visit(`${relPath}/${entry.name}`, true);
         }
       }
     };
 
-    const roots = new Set<string>();
+    // Track whether each scope root permits directory recursion (directory_prefix / glob)
+    // vs exact-file-only matching (exact_file never traverses into a directory subtree).
+    const rootRecursionByPrefix = new Map<string, boolean>();
     for (const rule of taskScopeRules) {
       const prefix = rule.staticPrefixSegments.join("/");
-      if (prefix.length > 0) {
-        roots.add(prefix);
+      if (prefix.length === 0) {
+        continue;
       }
+      const allowsRecursion = rule.matchKind !== "exact_file";
+      rootRecursionByPrefix.set(
+        prefix,
+        (rootRecursionByPrefix.get(prefix) ?? false) || allowsRecursion
+      );
     }
 
-    for (const rootRel of [...roots].sort((a, b) => a.localeCompare(b))) {
-      visit(rootRel);
+    for (const rootRel of [...rootRecursionByPrefix.keys()].sort((a, b) => a.localeCompare(b))) {
+      visit(rootRel, rootRecursionByPrefix.get(rootRel) ?? false);
     }
 
     return [...discovered.values()].sort((a, b) =>

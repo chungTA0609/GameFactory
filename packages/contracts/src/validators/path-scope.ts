@@ -22,6 +22,8 @@ const FORBIDDEN_SECRET_EXTENSION_PATTERN =
   /\.(?:keystore|jks|p12|mobileprovision|pem|key)$/i;
 
 const UNITY_SERIALIZED_YAML_EXTENSION_PATTERN = /\.(?:unity|prefab|meta)$/i;
+const EXACT_FILE_LEAF_PATTERN = /^[^.].*\.[^.]+$/;
+const DEFAULT_MIN_DIRECTORY_PREFIX_SEGMENTS = 2;
 
 export interface PathScopeValidationOptions {
   /**
@@ -35,6 +37,12 @@ export interface PathScopeValidationOptions {
   readonly forbidUnityYamlTargets?: boolean;
   /** Whether glob wildcards (* or **) are permitted in the validated value. Defaults to true. */
   readonly allowGlobWildcards?: boolean;
+  /**
+   * Minimum explicit static directory segments required for any rule authorizing a directory
+   * subtree (whether via wildcards like `Assets/**` or bare directory prefixes like `Assets`).
+   * Defaults to 2 (matching FCT-P0-08 `minWildcardPrefixSegments`).
+   */
+  readonly minDirectoryPrefixSegments?: number;
 }
 
 export interface NormalizedScopeEntry {
@@ -158,6 +166,7 @@ export function validateScopedPath(
     return { diagnostics };
   }
 
+  const hasTrailingSlash = normalized.endsWith("/");
   const withoutTrailingSlash = normalized.replace(/\/+$/, "");
   if (withoutTrailingSlash.length === 0) {
     diagnostics.push(
@@ -194,7 +203,8 @@ export function validateScopedPath(
     }
   }
 
-  if (!allowGlobWildcards && (withoutTrailingSlash.includes("*") || withoutTrailingSlash.includes("?"))) {
+  const hasWildcard = withoutTrailingSlash.includes("*") || withoutTrailingSlash.includes("?");
+  if (!allowGlobWildcards && hasWildcard) {
     diagnostics.push(
       createDiagnostic(
         "CTR_INVALID_VALUE",
@@ -205,13 +215,63 @@ export function validateScopedPath(
     return { diagnostics };
   }
 
+  const minDirectoryPrefixSegments =
+    options.minDirectoryPrefixSegments ?? DEFAULT_MIN_DIRECTORY_PREFIX_SEGMENTS;
+  if (!Number.isInteger(minDirectoryPrefixSegments) || minDirectoryPrefixSegments < 1) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_VALUE",
+        diagnosticPath,
+        `minDirectoryPrefixSegments must be a positive integer (received ${String(minDirectoryPrefixSegments)}).`
+      )
+    );
+    return { diagnostics };
+  }
   const staticPrefix = extractStaticPrefix(withoutTrailingSlash);
-  if (staticPrefix.length === 0) {
+  const staticPrefixSegments = staticPrefix.length > 0 ? staticPrefix.split("/") : [];
+
+  if (staticPrefixSegments.length === 0) {
     diagnostics.push(
       createDiagnostic(
         "CTR_OVERBROAD_SCOPE_WILDCARD",
         diagnosticPath,
         `Uncontrolled root wildcard "${rawInput}" is forbidden; scope must start with an explicit allowed directory prefix.`
+      )
+    );
+    return { diagnostics };
+  }
+
+  const leafSegment = segments[segments.length - 1] ?? "";
+  const isExactFileRule =
+    !hasWildcard && !hasTrailingSlash && EXACT_FILE_LEAF_PATTERN.test(leafSegment);
+
+  if (hasWildcard) {
+    if (staticPrefixSegments.length < minDirectoryPrefixSegments) {
+      diagnostics.push(
+        createDiagnostic(
+          "CTR_OVERBROAD_SCOPE_WILDCARD",
+          diagnosticPath,
+          `Overbroad wildcard scope "${rawInput}" is forbidden; wildcard scopes must anchor at least ${minDirectoryPrefixSegments} explicit directory segment(s).`
+        )
+      );
+      return { diagnostics };
+    }
+    if (segments.filter((segment) => segment === "**").length > 1) {
+      diagnostics.push(
+        createDiagnostic(
+          "CTR_OVERBROAD_SCOPE_WILDCARD",
+          diagnosticPath,
+          `Scope "${rawInput}" uses multiple "**" wildcards and is overly broad.`
+        )
+      );
+      return { diagnostics };
+    }
+  } else if (!isExactFileRule && segments.length < minDirectoryPrefixSegments) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_OVERBROAD_SCOPE_WILDCARD",
+        diagnosticPath,
+        `Overbroad directory scope "${rawInput}" is forbidden; directory scopes must anchor at least ${minDirectoryPrefixSegments} explicit directory segment(s).`
       )
     );
     return { diagnostics };

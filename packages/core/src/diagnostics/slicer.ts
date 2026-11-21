@@ -28,6 +28,7 @@ const STACK_FRAME_PATTERN =
 
 const MAX_DIAGNOSTICS_EXTRACTED = 25;
 const MAX_STACK_LINES = 12;
+export const DEFAULT_ERROR_SLICE_MAX_BYTES = 8 * 1024;
 
 function normalizePathSlashes(raw: string): string {
   return raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
@@ -81,15 +82,26 @@ function matchesScopePrefix(
   });
 }
 
-function truncateUtf8ToMaxBytes(text: string, maxBytes: number): { readonly text: string; readonly truncated: boolean } {
+export function truncateUtf8ToMaxBytes(
+  text: string,
+  maxBytes: number
+): { readonly text: string; readonly truncated: boolean } {
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error(`truncateUtf8ToMaxBytes requires a positive integer maxBytes (received ${String(maxBytes)}).`);
+  }
   if (Buffer.byteLength(text, "utf8") <= maxBytes) {
     return { text, truncated: false };
   }
   const suffix = "\n...[diagnostics truncated to configured byte budget]";
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
   if (maxBytes <= suffixBytes) {
+    let sliceLen = maxBytes;
+    const buf = Buffer.from(text, "utf8");
+    while (sliceLen > 0 && (buf[sliceLen]! & 0xc0) === 0x80) {
+      sliceLen -= 1;
+    }
     return {
-      text: Buffer.from(text, "utf8").subarray(0, maxBytes).toString("utf8"),
+      text: buf.subarray(0, sliceLen).toString("utf8"),
       truncated: true
     };
   }
@@ -103,6 +115,27 @@ function truncateUtf8ToMaxBytes(text: string, maxBytes: number): { readonly text
     text: `${buf.subarray(0, sliceLen).toString("utf8")}${suffix}`,
     truncated: true
   };
+}
+
+/**
+ * Normalizes, optionally redacts secrets from, and UTF-8 byte-caps a diagnostic error slice
+ * before persisting to `task_attempts.error_slice` or attaching to a `compile_retry` packet.
+ */
+export function boundDiagnosticErrorSlice(
+  rawText: string,
+  options: {
+    readonly maxBytes?: number;
+    readonly knownSecrets?: readonly string[];
+    readonly redactSecrets?: boolean;
+  } = {}
+): string {
+  const maxBytes = options.maxBytes ?? DEFAULT_ERROR_SLICE_MAX_BYTES;
+  const normalized = rawText.replace(/\r\n/g, "\n").trim();
+  const sanitized =
+    options.redactSecrets === false
+      ? normalized
+      : redactSecretsFromText(normalized, options.knownSecrets ?? []);
+  return truncateUtf8ToMaxBytes(sanitized, maxBytes).text;
 }
 
 /**

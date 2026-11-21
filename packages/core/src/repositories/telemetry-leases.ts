@@ -377,9 +377,20 @@ export class AuditUsageLeaseRepository {
         AND fencing_token = $3
         AND status = 'active'
         AND expires_at > NOW()
+        AND ($5::text IS NULL OR slot_id = $5::text)
+        AND ($6::uuid IS NULL OR task_id = $6::uuid)
+        AND ($7::uuid IS NULL OR attempt_id = $7::uuid)
       RETURNING *
       `,
-      [input.leaseId, input.holderId, input.fencingToken, input.ttlMs]
+      [
+        input.leaseId,
+        input.holderId,
+        input.fencingToken,
+        input.ttlMs,
+        input.slotId ?? null,
+        input.taskId ?? null,
+        input.attemptId ?? null
+      ]
     );
     return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
   }

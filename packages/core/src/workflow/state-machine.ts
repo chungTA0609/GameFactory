@@ -109,6 +109,15 @@ export function evaluateFailedRetryPolicy(input: RetryBudgetSnapshot): RetryPoli
     };
   }
 
+  if (input.staticCheckStatus === "blocked") {
+    return {
+      canRetry: false,
+      targetState: "Blocked",
+      reason:
+        'Static Check status is "blocked" (environment, verification, or lease blocker); automatic compile retries are forbidden until the blocker is resolved.'
+    };
+  }
+
   if (isDeterministicHandler(input.handler)) {
     return {
       canRetry: false,

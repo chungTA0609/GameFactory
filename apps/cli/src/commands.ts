@@ -13,14 +13,21 @@ import {
   loadFactoryConfig,
   loadGuardrailPolicyFromYaml,
   redactSecretsFromText,
+  resolveUnityProjectRelativePath,
+  SchedulerError,
   ScopeDiffGuardrails,
   SecretStoreRegistry,
   StaticCheckRunner,
   WorkflowEngine,
+  WorktreeError,
   type FactoryConfig,
   type FactoryRepositories,
+  type LeaseHeartbeatHandle,
   type PostgresDatabase,
-  type SpecRevisionRecord
+  type SpecRevisionRecord,
+  type StaticCheckStatus,
+  type TaskAttemptRecord,
+  type TaskRecord
 } from "@game-factory/core";
 import { getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
 import { runFactoryDoctor } from "./doctor.js";
@@ -658,6 +665,62 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
       return 2;
     }
 
+    // Derive and validate repository-relative Unity project directory (root "" or subdirectory like "unity").
+    let unityProjectRelativePath: string;
+    try {
+      unityProjectRelativePath = resolveUnityProjectRelativePath(
+        project.repoRoot,
+        project.unityProjectPath
+      );
+    } catch (error) {
+      const msg = `BLOCKED: Invalid Unity project path configuration: ${formatCliError(error)}`;
+      writeJsonOrText(asJson, { status: "BLOCKED", reason: msg }, () => msg);
+      return 2;
+    }
+
+    const guardrailPolicy =
+      guardrailPolicyPath !== undefined
+        ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
+        : undefined;
+    const guardrails = new ScopeDiffGuardrails({
+      ...(guardrailPolicy !== undefined ? { policy: guardrailPolicy } : {}),
+      repos
+    });
+    const staticRunner = new StaticCheckRunner({ guardrails });
+
+    const worktreeManager = new FixedWorktreeManager(
+      {
+        repoRoot: project.repoRoot,
+        worktreesRoot,
+        baseBranch,
+        featureBranchPattern: config.paths.gitFeatureBranchPattern,
+        unityProjectRelativePath
+      },
+      { db, repos, workflow, leaseGuard: scheduler.leases }
+    );
+
+    // Pre-claim fixed worktree slot initialization (H-08A):
+    // Safely initializes slot-1 if not yet registered; refuses while Unity is active,
+    // while any lease is held, or if an unregistered directory exists on disk.
+    const slotInspection = await worktreeManager.inspectSlot(project.id);
+    if (!slotInspection.registeredInGit) {
+      try {
+        await worktreeManager.ensureSlotInitialized({
+          projectId: project.id,
+          actor
+        });
+      } catch (initError) {
+        const msg = `BLOCKED: Failed to initialize persistent worktree slot "${worktreeManager.slotId}": ${formatCliError(initError)}`;
+        writeJsonOrText(
+          asJson,
+          { status: "BLOCKED", slotId: worktreeManager.slotId, reason: msg },
+          () => msg
+        );
+        return 2;
+      }
+    }
+
+    const leaseTtlMs = scheduler.defaultLeaseTtlMs;
     const cycle = await scheduler.scheduleNextTask({
       projectId: project.id,
       featureRecordId: feature.id,
@@ -666,6 +729,7 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
       expectedSnapshotHash: expectedHash,
       holderId: `cli:${hostname()}:${process.pid}`,
       actor,
+      leaseTtlMs,
       ownerPid: process.pid,
       ownerHostname: hostname()
     });
@@ -683,29 +747,86 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
       return 2;
     }
 
-    const worktreeManager = new FixedWorktreeManager(
-      {
-        repoRoot: project.repoRoot,
-        worktreesRoot,
-        baseBranch,
-        featureBranchPattern: config.paths.gitFeatureBranchPattern
-      },
-      { db, repos, workflow, leaseGuard: scheduler.leases }
+    // Start deterministic lease renewal heartbeat immediately after claim (H-09)
+    // so long-running Unity batchmode compilations retain valid ownership without expiry.
+    const heartbeat: LeaseHeartbeatHandle = scheduler.leases.startLeaseHeartbeat(
+      cycle.slot.lease,
+      { ttlMs: leaseTtlMs }
     );
 
-    const guardrailPolicy =
-      guardrailPolicyPath !== undefined
-        ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
-        : undefined;
-    const guardrails = new ScopeDiffGuardrails({
-      ...(guardrailPolicy !== undefined ? { policy: guardrailPolicy } : {}),
-      repos
-    });
-    const staticRunner = new StaticCheckRunner({ guardrails });
+    let taskLifecycleState: "Ready" | "Running" | "Static Check" | "Terminal" = "Ready";
+    let activeTask: TaskRecord = cycle.task;
+    let activeAttempt: TaskAttemptRecord = cycle.attempt;
+    let unityExecutionStarted = false;
+    let commitSha: string | null = null;
+    let reconcileRecoveryRequired = false;
+
+    const isBlockerFailure = (error: unknown): boolean => {
+      if (heartbeat.failed) {
+        return true;
+      }
+      if (error instanceof SchedulerError) {
+        return (
+          error.code === "SCH_LEASE_EXPIRED" ||
+          error.code === "SCH_STALE_LEASE_FENCING" ||
+          error.code === "SCH_SLOT_CONFLICT" ||
+          error.code === "SCH_SLOT_RECOVERY_BLOCKED"
+        );
+      }
+      if (error instanceof WorktreeError) {
+        return (
+          error.code === "WT_STALE_LEASE_FENCING" ||
+          error.code === "WT_UNITY_PROCESS_ACTIVE" ||
+          error.code === "WT_UNITY_PROBE_UNCERTAIN" ||
+          error.code === "WT_ACTIVE_LEASE_BLOCKS_OP" ||
+          error.code === "WT_OWNERSHIP_UNCERTAIN" ||
+          error.code === "WT_NOT_ISOLATED_WORKTREE" ||
+          error.code === "WT_DIRTY_WORKING_TREE" ||
+          error.code === "WT_INVALID_INPUT"
+        );
+      }
+      return false;
+    };
+
+    const recordFailureAndBlockSafely = async (params: {
+      readonly fromState: "Running" | "Static Check";
+      readonly staticCheckStatus?: Extract<StaticCheckStatus, "fail" | "blocked">;
+      readonly reason: string;
+      readonly errorSlice?: string;
+    }): Promise<void> => {
+      await workflow.recordFailure({
+        taskId: activeTask.id,
+        attemptId: activeAttempt.id,
+        expectedSpecRevisionId: revision.id,
+        expectedFromState: params.fromState,
+        actor,
+        ...(params.staticCheckStatus !== undefined
+          ? { staticCheckStatus: params.staticCheckStatus }
+          : {}),
+        ...(config.budgets.errorSliceMaxBytes !== undefined
+          ? { errorSliceMaxBytes: config.budgets.errorSliceMaxBytes }
+          : {}),
+        failureReason: params.reason,
+        errorSlice: params.errorSlice ?? params.reason
+      });
+      await workflow.resolveFailedTask({
+        taskId: activeTask.id,
+        failedAttemptId: activeAttempt.id,
+        expectedSpecRevisionId: revision.id,
+        expectedSpecRevision: specRevisionKey,
+        expectedSnapshotHash: expectedHash,
+        actor,
+        recoverable: false,
+        forceBlockReason: params.reason
+      });
+      taskLifecycleState = "Terminal";
+    };
 
     try {
+      heartbeat.assertHealthy();
+
       const prepared = await worktreeManager.prepareTaskOnFeatureBranch({
-        slot: cycle.slot,
+        slot: { ...cycle.slot, lease: heartbeat.currentClaim },
         featureId: feature.featureId,
         taskRunId: cycle.attempt.taskRunId,
         actor,
@@ -713,31 +834,50 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
         ownerHostname: hostname()
       });
 
+      // Validate canonical Unity project root inside the prepared worktree BEFORE Ready -> Running (H-08B).
+      const verifiedUnityProjectPath = worktreeManager.resolveVerifiedUnityProjectPath();
+
+      heartbeat.assertHealthy();
+
       const started = await scheduler.startClaimedTask({
-        claim: cycle,
+        claim: {
+          ...cycle,
+          slot: { ...cycle.slot, lease: heartbeat.currentClaim }
+        },
         actor,
         beforeTaskRef: prepared.beforeTaskRef
       });
+      activeTask = started.task;
+      activeAttempt = started.attempt;
+      taskLifecycleState = "Running";
+
+      heartbeat.assertHealthy();
 
       await workflow.enterStaticCheck({
-        taskId: started.task.id,
-        attemptId: started.attempt.id,
+        taskId: activeTask.id,
+        attemptId: activeAttempt.id,
         expectedSpecRevisionId: revision.id,
         actor
       });
+      taskLifecycleState = "Static Check";
 
-      // Mandatory P0-08 guardrails + P0-12 Static Check runner (never bypassed).
+      heartbeat.assertHealthy();
+
+      // Mandatory P0-08 guardrails + P0-12 Static Check runner (never bypassed),
+      // wired with heartbeat.signal so lease loss immediately aborts/isolates Unity execution.
+      unityExecutionStarted = true;
       const checkResult = await staticRunner.run({
         projectId: project.id,
         featureRecordId: feature.id,
         specRevisionId: revision.id,
-        taskId: started.task.id,
-        taskKey: started.task.taskKey,
-        attemptId: started.attempt.id,
+        taskId: activeTask.id,
+        taskKey: activeTask.taskKey,
+        attemptId: activeAttempt.id,
         worktreePath: prepared.worktreePath,
-        unityProjectPath: prepared.worktreePath,
-        taskScope: started.task.scope,
+        unityProjectPath: verifiedUnityProjectPath,
+        taskScope: activeTask.scope,
         actor,
+        abortSignal: heartbeat.signal,
         ...(config.unity.dotnetExecutablePath !== undefined
           ? { dotnetExecutablePath: config.unity.dotnetExecutablePath }
           : {}),
@@ -756,118 +896,326 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
         requireUnityCompile: true
       });
 
+      // If lease renewal failed while static checks / Unity ran, block execution & refuse commit (H-09 + H-10).
+      if (heartbeat.failed) {
+        const leaseReason = `Lease heartbeat failed during Static Check execution; refusing commit authorization: ${formatCliError(heartbeat.failureError ?? new Error("lease lost"))}`;
+        try {
+          await recordFailureAndBlockSafely({
+            fromState: "Static Check",
+            staticCheckStatus: "blocked",
+            reason: leaseReason,
+            errorSlice: leaseReason
+          });
+        } catch {
+          // Preserve original lease failure if DB is also unreachable.
+        }
+        writeJsonOrText(
+          asJson,
+          {
+            status: "BLOCKED",
+            taskKey: activeTask.taskKey,
+            persistedStaticCheckStatus: "blocked",
+            reason: leaseReason,
+            checkResult
+          },
+          () => `BLOCKED: ${leaseReason}`
+        );
+        return 2;
+      }
+
       if (checkResult.overallOutcome === "BLOCKED" || checkResult.overallOutcome === "NOT_VERIFIED") {
-        // Record failure/block cleanly without fabricating PASS.
-        await workflow.recordFailure({
-          taskId: started.task.id,
-          attemptId: started.attempt.id,
-          expectedSpecRevisionId: revision.id,
-          expectedFromState: "Static Check",
-          actor,
-          failureReason: checkResult.summary,
+        // Persist static_check_status="blocked" (NOT "fail") for environment/verification blockers (H-10).
+        const persistedStaticStatus: Extract<StaticCheckStatus, "fail" | "blocked"> =
+          checkResult.persistedStatus === "fail" ? "fail" : "blocked";
+        await recordFailureAndBlockSafely({
+          fromState: "Static Check",
+          staticCheckStatus: persistedStaticStatus,
+          reason: checkResult.summary,
           errorSlice: checkResult.diagnostics?.formattedPayload ?? checkResult.summary
-        });
-        await workflow.resolveFailedTask({
-          taskId: started.task.id,
-          failedAttemptId: started.attempt.id,
-          expectedSpecRevisionId: revision.id,
-          expectedSpecRevision: specRevisionKey,
-          expectedSnapshotHash: expectedHash,
-          actor,
-          forceBlockReason: checkResult.summary
         });
         writeJsonOrText(
           asJson,
-          { status: checkResult.overallOutcome, taskKey: started.task.taskKey, checkResult },
+          {
+            status: checkResult.overallOutcome,
+            taskKey: activeTask.taskKey,
+            persistedStaticCheckStatus: persistedStaticStatus,
+            checkResult
+          },
           () => `${checkResult.overallOutcome}: ${checkResult.summary}`
         );
         return 2;
       }
 
       if (checkResult.overallOutcome === "FAIL") {
-        await workflow.recordFailure({
-          taskId: started.task.id,
-          attemptId: started.attempt.id,
-          expectedSpecRevisionId: revision.id,
-          expectedFromState: "Static Check",
-          actor,
-          failureReason: checkResult.summary,
+        await recordFailureAndBlockSafely({
+          fromState: "Static Check",
+          staticCheckStatus: "fail",
+          reason: checkResult.summary,
           errorSlice: checkResult.diagnostics?.formattedPayload ?? checkResult.summary
-        });
-        await workflow.resolveFailedTask({
-          taskId: started.task.id,
-          failedAttemptId: started.attempt.id,
-          expectedSpecRevisionId: revision.id,
-          expectedSpecRevision: specRevisionKey,
-          expectedSnapshotHash: expectedHash,
-          actor,
-          recoverable: false,
-          forceBlockReason: checkResult.summary
         });
         writeJsonOrText(
           asJson,
-          { status: "FAIL", taskKey: started.task.taskKey, checkResult },
+          {
+            status: "FAIL",
+            taskKey: activeTask.taskKey,
+            persistedStaticCheckStatus: "fail",
+            checkResult
+          },
           () => `FAIL: ${checkResult.summary}`
         );
         return 1;
       }
 
-      // Static Check PASS -> transition to Human Review via P0-05.
-      const transitioned = await workflow.completeStaticCheckPass({
-        taskId: started.task.id,
-        attemptId: started.attempt.id,
+      heartbeat.assertHealthy();
+
+      // Step 1: Record Static Check PASS while keeping the task in "Static Check"
+      // (NOT yet entering Human Review and NOT releasing milestone_only dependencies — H-05).
+      await workflow.recordStaticCheckPass({
+        taskId: activeTask.id,
+        attemptId: activeAttempt.id,
         expectedSpecRevisionId: revision.id,
         actor,
-        staticCheckStatus: "pass"
+        staticCheckStatus: "pass",
+        summary: checkResult.summary
       });
 
-      let commitSha: string | null = null;
-      if (commitChanges && checkResult.guardrailEvaluation.approvedPaths.length > 0) {
+      const hasChangedFiles = checkResult.guardrailEvaluation.diff.allChangedPaths.length > 0;
+
+      if (hasChangedFiles && !commitChanges) {
+        const uncommittedReason = `Worktree contains ${checkResult.guardrailEvaluation.diff.allChangedPaths.length} verified changed file(s) but --commit was not passed; refusing to enter Human Review or release dependencies without a committed SHA.`;
+        await recordFailureAndBlockSafely({
+          fromState: "Static Check",
+          staticCheckStatus: "blocked",
+          reason: uncommittedReason,
+          errorSlice: uncommittedReason
+        });
+        writeJsonOrText(
+          asJson,
+          {
+            status: "BLOCKED",
+            taskKey: activeTask.taskKey,
+            persistedStaticCheckStatus: "blocked",
+            reason: uncommittedReason,
+            checkResult
+          },
+          () => `BLOCKED: ${uncommittedReason}`
+        );
+        return 2;
+      }
+
+      // Step 2: Execute guarded Git commit strictly BEFORE transitioning to Human Review (H-05).
+      if (hasChangedFiles && commitChanges) {
+        heartbeat.assertHealthy();
         const commitPolicy = new GuardedCommitPolicy({
           repos,
           worktreeManager,
           guardrails
         });
-        const committed = await commitPolicy.commitAuthorizedTaskChanges({
-          slot: cycle.slot,
-          taskId: started.task.id,
-          taskKey: started.task.taskKey,
-          taskRunId: started.attempt.taskRunId,
-          attemptId: started.attempt.id,
-          specRevisionId: revision.id,
-          specRevision: specRevisionKey,
-          staticCheckPassed: true,
-          commitSummary: started.task.title ?? `deterministic task ${started.task.taskKey}`,
-          actor
-        });
-        commitSha = committed.commit.commitSha;
+        try {
+          const committed = await commitPolicy.commitAuthorizedTaskChanges({
+            slot: { ...cycle.slot, lease: heartbeat.currentClaim },
+            taskId: activeTask.id,
+            taskKey: activeTask.taskKey,
+            taskRunId: activeAttempt.taskRunId,
+            attemptId: activeAttempt.id,
+            specRevisionId: revision.id,
+            specRevision: specRevisionKey,
+            staticCheckPassed: true,
+            commitSummary: activeTask.title ?? `deterministic task ${activeTask.taskKey}`,
+            actor
+          });
+          commitSha = committed.commit.commitSha;
+        } catch (commitError) {
+          const commitReason = formatCliError(commitError);
+          const isPersistencePartialFailure =
+            commitError instanceof WorktreeError &&
+            commitError.code === "WT_COMMIT_PERSISTENCE_FAILED";
+          const isDuplicateCommit =
+            commitError instanceof WorktreeError &&
+            commitError.code === "WT_DUPLICATE_COMMIT";
+          const requiresReconcile = isPersistencePartialFailure || isDuplicateCommit;
+          const partialCommitSha =
+            commitError instanceof WorktreeError ? (commitError.details.commitSha ?? null) : null;
+
+          // If Git commit already exists on disk (WT_COMMIT_PERSISTENCE_FAILED or
+          // WT_DUPLICATE_COMMIT), preserve Group 1 H-05 recoverability in "Static Check"
+          // (never discarding the commit or overwriting static_check_status="pass").
+          if (requiresReconcile) {
+            reconcileRecoveryRequired = true;
+          } else {
+            const commitBlocker = isBlockerFailure(commitError);
+            try {
+              await recordFailureAndBlockSafely({
+                fromState: "Static Check",
+                staticCheckStatus: commitBlocker ? "blocked" : "fail",
+                reason: commitReason,
+                errorSlice: commitReason
+              });
+            } catch {
+              // If DB is unavailable, task remains in "Static Check" (never Human Review).
+            }
+          }
+
+          const blocker = requiresReconcile || isBlockerFailure(commitError);
+          const statusLabel = blocker ? "BLOCKED" : "FAIL";
+          writeJsonOrText(
+            asJson,
+            {
+              status: statusLabel,
+              taskKey: activeTask.taskKey,
+              commitSha: partialCommitSha,
+              recoveryRequired: requiresReconcile,
+              reason: commitReason,
+              checkResult
+            },
+            () => `${statusLabel}: ${commitReason}`
+          );
+          return blocker ? 2 : 1;
+        }
       }
+
+      heartbeat.assertHealthy();
+
+      // Step 3: Transition Static Check -> Human Review ONLY AFTER verified commit succeeds (H-05).
+      const transitioned = await workflow.completeStaticCheckPass({
+        taskId: activeTask.id,
+        attemptId: activeAttempt.id,
+        expectedSpecRevisionId: revision.id,
+        actor,
+        staticCheckStatus: "pass",
+        commitSha,
+        requireCommittedSha: hasChangedFiles
+      });
+      taskLifecycleState = "Terminal";
 
       writeJsonOrText(
         asJson,
         {
           status: "PASS",
           llmTokensUsed: 0,
-          taskKey: started.task.taskKey,
+          taskKey: activeTask.taskKey,
           state: transitioned.task.currentState,
+          unityProjectPath: verifiedUnityProjectPath,
           commitSha,
+          leaseRenewals: heartbeat.renewalCount,
           dependencyEligibility: transitioned.dependencyEligibility,
           checkResult
         },
         () =>
           [
-            `PASS: Deterministic task "${started.task.taskKey}" cleared P0-08 guardrails and P0-12 static checks (0 LLM tokens).`,
+            `PASS: Deterministic task "${activeTask.taskKey}" cleared P0-08 guardrails and P0-12 static checks (0 LLM tokens).`,
             `  state: ${transitioned.task.currentState}`,
-            `  commit_sha: ${commitSha ?? "(not committed; pass --commit if worktree has verified changes)"}`,
+            `  unity_project_path: ${verifiedUnityProjectPath}`,
+            `  commit_sha: ${commitSha ?? "(no worktree file changes to commit)"}`,
             `  dependency_releasable: ${String(transitioned.dependencyEligibility.dependencyReleasable)} (${transitioned.dependencyEligibility.reason})`
           ].join("\n")
       );
       return 0;
+    } catch (unexpectedError) {
+      const effectiveError =
+        heartbeat.failed && heartbeat.failureError !== null
+          ? heartbeat.failureError
+          : unexpectedError;
+      const reason = formatCliError(effectiveError);
+      const blocker = isBlockerFailure(effectiveError);
+
+      // Preserve H-05 recovery semantics if a Git commit already succeeded before an error.
+      if (reconcileRecoveryRequired || commitSha !== null) {
+        const recoveryMsg = `Post-commit transition error after verified commit "${commitSha ?? "unknown"}"; preserving recoverable "Static Check" state without discarding commit: ${reason}`;
+        writeJsonOrText(
+          asJson,
+          {
+            status: "BLOCKED",
+            taskKey: activeTask.taskKey,
+            state: "Static Check",
+            commitSha,
+            recoveryRequired: true,
+            reason: recoveryMsg
+          },
+          () => `BLOCKED: ${recoveryMsg}`
+        );
+        return 2;
+      }
+
+      // Recover in-flight attempts in Running or Static Check so scheduler is never permanently stuck (H-08C).
+      // Errors before Running (taskLifecycleState === "Ready") NEVER trigger invalid Ready -> Failed transitions.
+      if (taskLifecycleState === "Running" || taskLifecycleState === "Static Check") {
+        const persistedStaticStatus: Extract<StaticCheckStatus, "fail" | "blocked"> | undefined =
+          taskLifecycleState === "Static Check"
+            ? (blocker ? "blocked" : "fail")
+            : (blocker ? "blocked" : undefined);
+        try {
+          await recordFailureAndBlockSafely({
+            fromState: taskLifecycleState,
+            ...(persistedStaticStatus !== undefined
+              ? { staticCheckStatus: persistedStaticStatus }
+              : {}),
+            reason,
+            errorSlice: reason
+          });
+        } catch {
+          // Preserve original failure even if PostgreSQL recovery persistence also fails.
+        }
+      }
+
+      const statusLabel = blocker ? "BLOCKED" : "FAIL";
+      writeJsonOrText(
+        asJson,
+        {
+          status: statusLabel,
+          taskKey: activeTask.taskKey,
+          state: taskLifecycleState === "Terminal" ? "Blocked" : taskLifecycleState,
+          reason
+        },
+        () => `${statusLabel}: ${reason}`
+      );
+      return blocker ? 2 : 1;
     } finally {
-      try {
-        await scheduler.leases.releaseClaimedLease(cycle.slot.lease, actor);
-      } catch {
-        // Lease may already be released or expired/recovery_blocked.
+      // Always stop heartbeat and await any in-flight renewal before evaluating lease release (H-09).
+      await heartbeat.stop();
+
+      // Never release a lease whose heartbeat failed (preserve recovery_blocked / fencing safety),
+      // and never release while an active Unity process may still be writing to the slot (H-08C + H-09).
+      if (!heartbeat.failed) {
+        let safeToRelease = true;
+        if (unityExecutionStarted) {
+          try {
+            const unityProbe = await worktreeManager.probeActiveUnityInSlot();
+            safeToRelease = unityProbe.probeReliable && unityProbe.activeProcesses.length === 0;
+            if (!safeToRelease) {
+              try {
+                await repos.telemetryLeases.appendAuditEvent({
+                  projectId: project.id,
+                  featureRecordId: feature.id,
+                  specRevisionId: revision.id,
+                  taskId: activeTask.id,
+                  attemptId: activeAttempt.id,
+                  eventType: "lease.release_deferred_active_unity",
+                  actor,
+                  payload: {
+                    lease_id: heartbeat.currentClaim.leaseId,
+                    slot_id: worktreeManager.slotId,
+                    probe_reliable: unityProbe.probeReliable,
+                    active_unity_pids: unityProbe.activeProcesses.map((p) => p.pid),
+                    reason: unityProbe.reason ?? "active Unity process detected"
+                  }
+                });
+              } catch {
+                // Best-effort audit record; lease remains safely unreleased.
+              }
+            }
+          } catch {
+            safeToRelease = false;
+          }
+        }
+
+        if (safeToRelease) {
+          try {
+            await scheduler.leases.releaseClaimedLease(heartbeat.currentClaim, actor);
+          } catch {
+            // Lease may already be released (e.g., by startClaimedTask on failure) or expired/recovery_blocked.
+          }
+        }
       }
     }
   });

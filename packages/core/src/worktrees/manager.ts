@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type {
@@ -36,13 +44,18 @@ import type {
   MergeFeatureBranchResult,
   PrepareTaskWorktreeInput,
   PrepareTaskWorktreeResult,
+  ReconcileCommittedTaskShaInput,
   RemoveSlotWorktreeInput,
   RollbackFailedTaskInput,
   RollbackFailedTaskResult,
   UnityProcessDetector,
+  UnityProcessProbeResult,
   WorktreeSlotInspection,
   WorktreeSlotLockFile
 } from "./types.js";
+
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 
 function pathsEqual(a: string, b: string): boolean {
   const normA = resolve(a).replaceAll("/", "\\").replace(/\\+$/, "");
@@ -55,6 +68,88 @@ function pathsEqual(a: string, b: string): boolean {
 function isSubpath(parent: string, child: string): boolean {
   const rel = relative(resolve(parent), resolve(child));
   return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function normalizeUnityProjectRelativePathInput(rawRel: string): string {
+  const trimmed = rawRel.trim();
+  if (trimmed.length === 0 || trimmed === ".") {
+    return "";
+  }
+  if (CONTROL_CHAR_PATTERN.test(trimmed)) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      "unityProjectRelativePath contains forbidden control characters."
+    );
+  }
+  if (
+    WINDOWS_DRIVE_PATTERN.test(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\")
+  ) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      `unityProjectRelativePath must be repository-relative, not absolute ("${rawRel}").`
+    );
+  }
+  const slashNormalized = trimmed.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (slashNormalized.length === 0 || slashNormalized === ".") {
+    return "";
+  }
+  if (slashNormalized.includes("//")) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      `unityProjectRelativePath "${rawRel}" contains empty path segments.`
+    );
+  }
+  const segments = slashNormalized.split("/");
+  for (const segment of segments) {
+    if (segment === "." || segment === ".." || segment.includes(":")) {
+      throw new WorktreeError(
+        "WT_INVALID_INPUT",
+        `unityProjectRelativePath "${rawRel}" contains forbidden traversal or colon segment "${segment}".`
+      );
+    }
+  }
+  return slashNormalized;
+}
+
+/**
+ * Derives the validated repository-relative Unity project directory from `repoRoot`
+ * and a configured `unityProjectPath` (either absolute inside `repoRoot` or relative
+ * to `repoRoot`). Supports both root-level (`""`) and subdirectory (e.g. `"unity"`)
+ * Unity projects and rejects paths escaping `repoRoot`.
+ */
+export function resolveUnityProjectRelativePath(
+  repoRoot: string,
+  configuredUnityProjectPath: string
+): string {
+  const trimmedRepo = repoRoot.trim();
+  const trimmedUnity = configuredUnityProjectPath.trim();
+  if (trimmedRepo.length === 0 || trimmedUnity.length === 0) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      "Both repoRoot and unityProjectPath must be non-empty paths."
+    );
+  }
+  if (CONTROL_CHAR_PATTERN.test(trimmedRepo) || CONTROL_CHAR_PATTERN.test(trimmedUnity)) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      "repoRoot or unityProjectPath contains forbidden control characters."
+    );
+  }
+
+  const absRepo = resolve(trimmedRepo);
+  const absUnity = isAbsolute(trimmedUnity)
+    ? resolve(trimmedUnity)
+    : resolve(absRepo, trimmedUnity);
+  const rel = relative(absRepo, absUnity);
+  if (rel.startsWith("..") || isAbsolute(rel)) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      `Configured Unity project path "${configuredUnityProjectPath}" escapes repository root "${absRepo}".`
+    );
+  }
+  return normalizeUnityProjectRelativePathInput(rel);
 }
 
 /**
@@ -118,13 +213,31 @@ export class FixedWorktreeManager {
       );
     }
 
+    const unityProjectRelativePath = normalizeUnityProjectRelativePathInput(
+      config.unityProjectRelativePath ?? ""
+    );
+    const resolvedUnityProjectPath =
+      unityProjectRelativePath.length > 0
+        ? resolve(slotPath, unityProjectRelativePath)
+        : slotPath;
+    if (
+      !pathsEqual(slotPath, resolvedUnityProjectPath) &&
+      !isSubpath(slotPath, resolvedUnityProjectPath)
+    ) {
+      throw new WorktreeError(
+        "WT_INVALID_INPUT",
+        `Unity project path "${resolvedUnityProjectPath}" escapes isolated worktree slot "${slotPath}".`,
+        { slotId, worktreePath: slotPath }
+      );
+    }
+
     this.#config = {
       repoRoot,
       worktreesRoot,
       baseBranch: config.baseBranch.trim(),
       featureBranchPattern: config.featureBranchPattern ?? "feat/<feature-id>",
       slotId,
-      unityProjectRelativePath: (config.unityProjectRelativePath ?? "").trim(),
+      unityProjectRelativePath,
       recoveryDiffsDir: resolve(
         config.recoveryDiffsDir ?? resolve(worktreesRoot, ".recovery-diffs")
       )
@@ -145,16 +258,137 @@ export class FixedWorktreeManager {
     return resolve(this.#config.worktreesRoot, this.#config.slotId);
   }
 
+  public get unityProjectRelativePath(): string {
+    return this.#config.unityProjectRelativePath;
+  }
+
+  public get unityProjectPath(): string {
+    return this.#config.unityProjectRelativePath.length > 0
+      ? resolve(this.worktreePath, this.#config.unityProjectRelativePath)
+      : this.worktreePath;
+  }
+
   public get unityLibraryPath(): string {
-    const unityRoot =
-      this.#config.unityProjectRelativePath.length > 0
-        ? resolve(this.worktreePath, this.#config.unityProjectRelativePath)
-        : this.worktreePath;
-    return resolve(unityRoot, "Library");
+    return resolve(this.unityProjectPath, "Library");
   }
 
   public get lockFilePath(): string {
     return resolve(this.#config.worktreesRoot, ".locks", `${this.#config.slotId}.lock.json`);
+  }
+
+  /**
+   * Probes whether any Unity.exe / Unity child process is actively operating against this slot.
+   * Fails closed (`probeReliable: false`) when process inspection cannot verify safety.
+   */
+  public async probeActiveUnityInSlot(): Promise<UnityProcessProbeResult> {
+    return this.#unityDetector.findActiveUnityProcesses(this.worktreePath);
+  }
+
+  /**
+   * Resolves and verifies the configured Unity project directory inside the prepared worktree:
+   * - Canonicalizes worktree root and walks every relative path segment without following symlinks/junctions.
+   * - Rejects paths escaping the worktree root.
+   * - Verifies required Unity structure (`Assets/`, `ProjectSettings/`, `ProjectSettings/ProjectVersion.txt`).
+   */
+  public resolveVerifiedUnityProjectPath(): string {
+    let realWorktreeRoot: string;
+    try {
+      realWorktreeRoot = realpathSync.native(resolve(this.worktreePath));
+      if (!lstatSync(realWorktreeRoot).isDirectory()) {
+        throw new Error("worktree root is not a directory");
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "worktree inaccessible";
+      throw new WorktreeError(
+        "WT_NOT_ISOLATED_WORKTREE",
+        `Cannot canonicalize worktree "${this.worktreePath}" for Unity project resolution: ${detail}`,
+        { slotId: this.slotId, worktreePath: this.worktreePath }
+      );
+    }
+
+    const verifyInsideWorktree = (
+      relPath: string,
+      expectedKind: "directory" | "file",
+      description: string
+    ): string => {
+      const segments = relPath.length > 0 ? relPath.split("/") : [];
+      let currentLexical = realWorktreeRoot;
+      for (let i = 0; i < segments.length; i += 1) {
+        currentLexical = resolve(currentLexical, segments[i]!);
+        let stat;
+        try {
+          stat = lstatSync(currentLexical);
+        } catch {
+          throw new WorktreeError(
+            "WT_INVALID_INPUT",
+            `Expected ${description} at "${relPath}" inside worktree "${realWorktreeRoot}" is missing.`,
+            { slotId: this.slotId, worktreePath: this.worktreePath }
+          );
+        }
+        if (stat.isSymbolicLink()) {
+          throw new WorktreeError(
+            "WT_INVALID_INPUT",
+            `Refusing symlink or NTFS junction at "${segments.slice(0, i + 1).join("/")}" while resolving Unity project path.`,
+            { slotId: this.slotId, worktreePath: this.worktreePath }
+          );
+        }
+        let realCurrent: string;
+        try {
+          realCurrent = realpathSync.native(currentLexical);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : "realpath failed";
+          throw new WorktreeError(
+            "WT_INVALID_INPUT",
+            `Cannot canonicalize "${currentLexical}" inside worktree: ${detail}`,
+            { slotId: this.slotId, worktreePath: this.worktreePath }
+          );
+        }
+        if (
+          (!pathsEqual(realWorktreeRoot, realCurrent) && !isSubpath(realWorktreeRoot, realCurrent)) ||
+          !pathsEqual(realCurrent, currentLexical)
+        ) {
+          throw new WorktreeError(
+            "WT_INVALID_INPUT",
+            `Path "${segments.slice(0, i + 1).join("/")}" resolves to "${realCurrent}" outside worktree "${realWorktreeRoot}".`,
+            { slotId: this.slotId, worktreePath: this.worktreePath }
+          );
+        }
+      }
+
+      const finalStat = lstatSync(currentLexical);
+      if (expectedKind === "directory" && !finalStat.isDirectory()) {
+        throw new WorktreeError(
+          "WT_INVALID_INPUT",
+          `Expected ${description} at "${relPath || "."}" to be a directory.`,
+          { slotId: this.slotId, worktreePath: this.worktreePath }
+        );
+      }
+      if (expectedKind === "file" && !finalStat.isFile()) {
+        throw new WorktreeError(
+          "WT_INVALID_INPUT",
+          `Expected ${description} at "${relPath}" to be a regular file.`,
+          { slotId: this.slotId, worktreePath: this.worktreePath }
+        );
+      }
+      return currentLexical;
+    };
+
+    const prefix = this.#config.unityProjectRelativePath;
+    const unityRoot =
+      prefix.length > 0
+        ? verifyInsideWorktree(prefix, "directory", "Unity project directory")
+        : realWorktreeRoot;
+    const joinRel = (sub: string): string => (prefix.length > 0 ? `${prefix}/${sub}` : sub);
+
+    verifyInsideWorktree(joinRel("Assets"), "directory", "Unity Assets directory");
+    verifyInsideWorktree(joinRel("ProjectSettings"), "directory", "Unity ProjectSettings directory");
+    verifyInsideWorktree(
+      joinRel("ProjectSettings/ProjectVersion.txt"),
+      "file",
+      "Unity ProjectSettings/ProjectVersion.txt"
+    );
+
+    return unityRoot;
   }
 
   async #gitOrThrow(args: readonly string[], cwd: string): Promise<GitExecResult> {
@@ -508,6 +742,7 @@ export class FixedWorktreeManager {
     return {
       slotId: this.slotId,
       worktreePath: this.worktreePath,
+      unityProjectPath: this.unityProjectPath,
       unityLibraryPath: this.unityLibraryPath,
       branchName,
       beforeTaskRef,
@@ -515,12 +750,48 @@ export class FixedWorktreeManager {
     };
   }
 
+  async #inspectHeadCommitForAttempt(params: {
+    readonly taskId: string;
+    readonly taskKey: string;
+    readonly attemptId: string;
+    readonly specRevision: string;
+    readonly beforeTaskRef: string | null;
+  }): Promise<{ readonly matches: boolean; readonly headSha: string | null }> {
+    const headRes = await this.#git.exec(["rev-parse", "HEAD"], this.worktreePath);
+    if (headRes.exitCode !== 0) {
+      return { matches: false, headSha: null };
+    }
+    const headSha = assertValidCommitSha(headRes.stdout, "head_sha");
+    if (params.beforeTaskRef !== null && headSha === params.beforeTaskRef.toLowerCase()) {
+      return { matches: false, headSha };
+    }
+    const msgRes = await this.#git.exec(["log", "-1", "--format=%B", "HEAD"], this.worktreePath);
+    if (msgRes.exitCode !== 0) {
+      return { matches: false, headSha };
+    }
+    const lines = new Set(
+      msgRes.stdout
+        .replace(/\r\n/g, "\n")
+        .split("\n")
+        .map((line) => line.trim())
+    );
+    const matches =
+      lines.has(`Task-Id: ${params.taskId}`) &&
+      lines.has(`Task-Key: ${params.taskKey}`) &&
+      lines.has(`Attempt-Id: ${params.attemptId}`) &&
+      lines.has(`Spec-Revision: ${params.specRevision}`);
+    return { matches, headSha };
+  }
+
   /**
    * Runtime Factory commit-after-Static-Check-PASS boundary (FCT-P0-07 interface;
    * full scope/diff/YAML guardrail rules plug in via `guardrailHook` in FCT-P0-08).
-   * - Never commits before Static Check PASS or outside Static Check / Human Review state.
+   * - Commits strictly while in `"Static Check"` with persisted `static_check_status = 'pass'`
+   *   (BEFORE transitioning to `"Human Review"` or releasing `milestone_only` dependencies).
+   * - Prevents duplicate commits by verifying both DB `attempt.commitSha === null` and Git HEAD trailers.
    * - Excludes Library/, Temp/, Obj/, secrets, and build caches while permitting Unity `.meta` & source.
-   * - Persists resulting commit SHA onto tasks, task_runs, task_attempts, and audit_events.
+   * - Persists resulting commit SHA onto tasks, task_runs, task_attempts, and audit_events; surfaces
+   *   `WT_COMMIT_PERSISTENCE_FAILED` with the exact `commitSha` if DB persistence fails after Git commit.
    */
   public async commitVerifiedTaskChanges(
     input: CommitTaskChangesInput
@@ -568,10 +839,10 @@ export class FixedWorktreeManager {
         { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
       );
     }
-    if (task.currentState !== "Static Check" && task.currentState !== "Human Review") {
+    if (task.currentState !== "Static Check") {
       throw new WorktreeError(
         "WT_STATIC_CHECK_REQUIRED",
-        `Persisted task "${input.taskKey}" is in state "${task.currentState}"; runtime commits are permitted only in "Static Check" or "Human Review" after Static Check PASS.`,
+        `Persisted task "${input.taskKey}" is in state "${task.currentState}"; runtime commits must occur strictly in "Static Check" after Static Check PASS and before transitioning to "Human Review".`,
         { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
       );
     }
@@ -587,12 +858,45 @@ export class FixedWorktreeManager {
       latestAttempt === undefined ||
       latestAttempt.id !== input.attemptId ||
       latestAttempt.taskRunId !== input.taskRunId ||
-      (latestAttempt.state !== "Static Check" && latestAttempt.state !== "Human Review")
+      latestAttempt.state !== "Static Check"
     ) {
       throw new WorktreeError(
         "WT_STATIC_CHECK_REQUIRED",
-        `Attempt "${input.attemptId}" is not the latest verified attempt in "Static Check" or "Human Review" for task "${input.taskKey}".`,
+        `Attempt "${input.attemptId}" is not the latest verified attempt in "Static Check" for task "${input.taskKey}".`,
         { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+    if (latestAttempt.commitSha !== null) {
+      throw new WorktreeError(
+        "WT_DUPLICATE_COMMIT",
+        `Attempt "${input.attemptId}" for task "${input.taskKey}" already has persisted commit SHA "${latestAttempt.commitSha}"; refusing duplicate commit.`,
+        {
+          slotId: this.slotId,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          commitSha: latestAttempt.commitSha
+        }
+      );
+    }
+
+    const headCheck = await this.#inspectHeadCommitForAttempt({
+      taskId: input.taskId,
+      taskKey: input.taskKey,
+      attemptId: input.attemptId,
+      specRevision: input.specRevision,
+      beforeTaskRef: latestAttempt.beforeTaskRef
+    });
+    if (headCheck.matches && headCheck.headSha !== null) {
+      throw new WorktreeError(
+        "WT_DUPLICATE_COMMIT",
+        `Git HEAD (${headCheck.headSha}) already contains a commit matching Task-Id "${input.taskId}" and Attempt-Id "${input.attemptId}"; refusing duplicate commit. Use reconcileCommittedTaskSha to recover DB persistence.`,
+        {
+          slotId: this.slotId,
+          worktreePath: this.worktreePath,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          commitSha: headCheck.headSha
+        }
       );
     }
 
@@ -677,7 +981,14 @@ export class FixedWorktreeManager {
       `Fencing-Token: ${validLease.fencingToken}`
     ].join("\n");
 
-    await this.#gitOrThrow(["commit", "-m", commitMessage], this.worktreePath);
+    try {
+      await this.#gitOrThrow(["commit", "-m", commitMessage], this.worktreePath);
+    } catch (error) {
+      // Non-destructive index unstage (never touches working tree edits) if git commit failed before HEAD moved.
+      await this.#git.exec(["reset", "HEAD", "--", ...normalizedPaths], this.worktreePath);
+      throw error;
+    }
+
     const headRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.worktreePath);
     const commitSha = assertValidCommitSha(headRes.stdout, "commit_sha");
     const branchRes = await this.#gitOrThrow(
@@ -686,18 +997,203 @@ export class FixedWorktreeManager {
     );
     const branchName = branchRes.stdout.trim();
 
+    try {
+      await this.#db.withTransaction(async (tx) => {
+        await tx.query(
+          "UPDATE tasks SET latest_commit_sha = $1, updated_at = NOW() WHERE id = $2",
+          [commitSha, input.taskId]
+        );
+        await tx.query(
+          "UPDATE task_runs SET commit_sha = $1, updated_at = NOW() WHERE id = $2 AND task_id = $3",
+          [commitSha, input.taskRunId, input.taskId]
+        );
+        await tx.query(
+          "UPDATE task_attempts SET commit_sha = $1, updated_at = NOW() WHERE id = $2 AND task_id = $3",
+          [commitSha, input.attemptId, input.taskId]
+        );
+        await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: input.slot.projectId,
+            featureRecordId: input.slot.featureRecordId,
+            specRevisionId: input.specRevisionId,
+            taskId: input.taskId,
+            attemptId: input.attemptId,
+            eventType: "worktree.task_committed",
+            actor: input.actor,
+            payload: {
+              slot_id: this.slotId,
+              branch: branchName,
+              commit_sha: commitSha,
+              staged_count: stagedPaths.length,
+              fencing_token: validLease.fencingToken
+            }
+          },
+          tx
+        );
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "database persistence failed";
+      throw new WorktreeError(
+        "WT_COMMIT_PERSISTENCE_FAILED",
+        `Git commit "${commitSha}" succeeded on branch "${branchName}", but persisting the commit SHA to PostgreSQL failed (${detail}). Task remains in "Static Check" (NOT Human Review); recover with reconcileCommittedTaskSha without creating a duplicate commit.`,
+        {
+          slotId: this.slotId,
+          worktreePath: this.worktreePath,
+          branch: branchName,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          commitSha
+        }
+      );
+    }
+
+    return {
+      commitSha,
+      branchName,
+      stagedPaths,
+      taskId: input.taskId,
+      attemptId: input.attemptId
+    };
+  }
+
+  /**
+   * Explicit partial-failure recovery path when Git commit succeeded on the feature branch
+   * (`WT_COMMIT_PERSISTENCE_FAILED`) and PostgreSQL commit SHA persistence must be reconciled
+   * without creating a duplicate Git commit.
+   */
+  public async reconcileCommittedTaskSha(
+    input: ReconcileCommittedTaskShaInput
+  ): Promise<CommitTaskChangesResult> {
+    if (input.slot.slotId !== this.slotId) {
+      throw new WorktreeError(
+        "WT_INVALID_SLOT",
+        `Bound slot "${input.slot.slotId}" does not match manager slot "${this.slotId}".`,
+        { slotId: input.slot.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+
+    if (
+      input.slot.lease.taskId !== input.taskId ||
+      input.slot.lease.attemptId !== input.attemptId
+    ) {
+      throw new WorktreeError(
+        "WT_STALE_LEASE_FENCING",
+        `Slot lease "${input.slot.lease.leaseId}" does not match task/attempt (${input.taskId}/${input.attemptId}).`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+
+    const validLease = await this.#leaseGuard.assertLeaseFencingValid(input.slot.lease);
+    await this.#assertNoActiveUnity("reconcileCommittedTaskSha");
+
+    const task = await this.#repos.tasks.getTaskById(input.taskId);
+    if (task === undefined) {
+      throw new WorktreeError("WT_INVALID_INPUT", `Task "${input.taskId}" not found.`, {
+        taskId: input.taskId
+      });
+    }
+    if (
+      task.specRevisionId !== input.specRevisionId ||
+      task.currentState !== "Static Check" ||
+      task.staticCheckStatus !== "pass"
+    ) {
+      throw new WorktreeError(
+        "WT_STATIC_CHECK_REQUIRED",
+        `Cannot reconcile commit SHA for task "${input.taskKey}": expected state="Static Check" and staticCheckStatus="pass" (found state="${task.currentState}", staticCheckStatus="${task.staticCheckStatus ?? "none"}").`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+
+    const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(input.taskId);
+    if (
+      latestAttempt === undefined ||
+      latestAttempt.id !== input.attemptId ||
+      latestAttempt.taskRunId !== input.taskRunId ||
+      latestAttempt.state !== "Static Check"
+    ) {
+      throw new WorktreeError(
+        "WT_STATIC_CHECK_REQUIRED",
+        `Attempt "${input.attemptId}" is not the latest attempt in "Static Check" for task "${input.taskKey}".`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+
+    const headCheck = await this.#inspectHeadCommitForAttempt({
+      taskId: input.taskId,
+      taskKey: input.taskKey,
+      attemptId: input.attemptId,
+      specRevision: input.specRevision,
+      beforeTaskRef: latestAttempt.beforeTaskRef
+    });
+    if (!headCheck.matches || headCheck.headSha === null) {
+      throw new WorktreeError(
+        "WT_INVALID_INPUT",
+        `Git HEAD (${headCheck.headSha ?? "unknown"}) does not contain verified trailers matching Task-Id "${input.taskId}", Attempt-Id "${input.attemptId}", and Spec-Revision "${input.specRevision}".`,
+        {
+          slotId: this.slotId,
+          worktreePath: this.worktreePath,
+          taskId: input.taskId,
+          attemptId: input.attemptId
+        }
+      );
+    }
+
+    if (input.expectedCommitSha !== undefined) {
+      const expected = assertValidCommitSha(input.expectedCommitSha, "expected_commit_sha");
+      if (headCheck.headSha !== expected) {
+        throw new WorktreeError(
+          "WT_INVALID_INPUT",
+          `Git HEAD (${headCheck.headSha}) does not match expected commit SHA (${expected}).`,
+          {
+            slotId: this.slotId,
+            taskId: input.taskId,
+            attemptId: input.attemptId,
+            commitSha: headCheck.headSha
+          }
+        );
+      }
+    }
+
+    const branchRes = await this.#gitOrThrow(
+      ["rev-parse", "--abbrev-ref", "HEAD"],
+      this.worktreePath
+    );
+    const branchName = branchRes.stdout.trim();
+
+    if (latestAttempt.commitSha !== null) {
+      if (latestAttempt.commitSha.toLowerCase() === headCheck.headSha) {
+        return {
+          commitSha: headCheck.headSha,
+          branchName,
+          stagedPaths: [],
+          taskId: input.taskId,
+          attemptId: input.attemptId
+        };
+      }
+      throw new WorktreeError(
+        "WT_DUPLICATE_COMMIT",
+        `Attempt "${input.attemptId}" already has persisted commit SHA "${latestAttempt.commitSha}", conflicting with HEAD "${headCheck.headSha}".`,
+        {
+          slotId: this.slotId,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          commitSha: headCheck.headSha
+        }
+      );
+    }
+
     await this.#db.withTransaction(async (tx) => {
       await tx.query(
         "UPDATE tasks SET latest_commit_sha = $1, updated_at = NOW() WHERE id = $2",
-        [commitSha, input.taskId]
+        [headCheck.headSha, input.taskId]
       );
       await tx.query(
         "UPDATE task_runs SET commit_sha = $1, updated_at = NOW() WHERE id = $2 AND task_id = $3",
-        [commitSha, input.taskRunId, input.taskId]
+        [headCheck.headSha, input.taskRunId, input.taskId]
       );
       await tx.query(
         "UPDATE task_attempts SET commit_sha = $1, updated_at = NOW() WHERE id = $2 AND task_id = $3",
-        [commitSha, input.attemptId, input.taskId]
+        [headCheck.headSha, input.attemptId, input.taskId]
       );
       await this.#repos.telemetryLeases.appendAuditEvent(
         {
@@ -706,13 +1202,12 @@ export class FixedWorktreeManager {
           specRevisionId: input.specRevisionId,
           taskId: input.taskId,
           attemptId: input.attemptId,
-          eventType: "worktree.task_committed",
+          eventType: "worktree.task_commit_reconciled",
           actor: input.actor,
           payload: {
             slot_id: this.slotId,
             branch: branchName,
-            commit_sha: commitSha,
-            staged_count: stagedPaths.length,
+            commit_sha: headCheck.headSha,
             fencing_token: validLease.fencingToken
           }
         },
@@ -721,9 +1216,9 @@ export class FixedWorktreeManager {
     });
 
     return {
-      commitSha,
+      commitSha: headCheck.headSha,
       branchName,
-      stagedPaths,
+      stagedPaths: [],
       taskId: input.taskId,
       attemptId: input.attemptId
     };

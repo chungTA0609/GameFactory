@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import type { CsprojCoverageAnalysis } from "./types.js";
+import type { CsprojCoverageAnalysis, CsprojProjectCoverage } from "./types.js";
 
 const COMPILE_INCLUDE_PATTERN = /<Compile\b[^>]*\bInclude\s*=\s*"([^"]+)"[^>]*\/?>/gi;
 const ENABLE_DEFAULT_COMPILE_FALSE_PATTERN =
@@ -81,12 +81,25 @@ export function analyzeUnityCsprojCoverage(input: {
 
   const coverageReasons: string[] = [];
   const csprojFilesScanned: string[] = [];
-  const explicitIncludedKeySet = new Set<string>();
   const unresolvedHintPaths: string[] = [];
   const defineConstants = new Set<string>();
 
+  interface MutableProjectInfo {
+    readonly csprojFile: string;
+    readonly readable: boolean;
+    readonly usesExplicitCompileIncludes: boolean;
+    readonly hasWildcardCompileIncludes: boolean;
+    readonly hasUnityEngineRef: boolean;
+    readonly unresolvedHintPaths: string[];
+    readonly explicitIncludedKeySet: Set<string>;
+    readonly matchedCsFiles: string[];
+    readonly buildable: boolean;
+    readonly issues: string[];
+  }
+
+  const scannedProjects: MutableProjectInfo[] = [];
   let usesExplicitCompileIncludes = false;
-  let hasUnityEngineRef = false;
+  let anyUnityEngineRef = false;
 
   let rootEntries: string[] = [];
   try {
@@ -105,29 +118,52 @@ export function analyzeUnityCsprojCoverage(input: {
     try {
       xml = readFileSync(absCsproj, "utf8");
     } catch {
-      coverageReasons.push(`Unable to read ${filename}.`);
+      const msg = `Unable to read ${filename}.`;
+      coverageReasons.push(msg);
+      scannedProjects.push({
+        csprojFile: filename,
+        readable: false,
+        usesExplicitCompileIncludes: false,
+        hasWildcardCompileIncludes: false,
+        hasUnityEngineRef: false,
+        unresolvedHintPaths: [],
+        explicitIncludedKeySet: new Set(),
+        matchedCsFiles: [],
+        buildable: false,
+        issues: [msg]
+      });
       continue;
     }
 
     const csprojDir = dirname(absCsproj);
     const hasDisableDefault = ENABLE_DEFAULT_COMPILE_FALSE_PATTERN.test(xml);
+    const projectExplicitSet = new Set<string>();
+    const projectUnresolvedHints: string[] = [];
+    const projectIssues: string[] = [];
+    let hasWildcardCompileIncludes = false;
+    let projectHasUnityRef = false;
 
     COMPILE_INCLUDE_PATTERN.lastIndex = 0;
     let compileMatch: RegExpExecArray | null;
     let explicitCountInFile = 0;
     while ((compileMatch = COMPILE_INCLUDE_PATTERN.exec(xml)) !== null) {
       const includeTarget = compileMatch[1]!.trim();
-      if (includeTarget.length === 0 || includeTarget.includes("*")) {
+      if (includeTarget.length === 0) {
+        continue;
+      }
+      if (includeTarget.includes("*") || includeTarget.includes("?")) {
+        hasWildcardCompileIncludes = true;
         continue;
       }
       explicitCountInFile += 1;
       const absTarget = resolve(csprojDir, includeTarget.replaceAll("\\", "/"));
       const relFromUnityRoot = normalizePath(relative(root, absTarget));
-      explicitIncludedKeySet.add(pathKey(relFromUnityRoot));
-      explicitIncludedKeySet.add(pathKey(includeTarget));
+      projectExplicitSet.add(pathKey(relFromUnityRoot));
+      projectExplicitSet.add(pathKey(includeTarget));
     }
 
-    if (hasDisableDefault || explicitCountInFile > 0) {
+    const projectUsesExplicit = hasDisableDefault || explicitCountInFile > 0;
+    if (projectUsesExplicit) {
       usesExplicitCompileIncludes = true;
     }
 
@@ -135,8 +171,8 @@ export function analyzeUnityCsprojCoverage(input: {
     let refMatch: RegExpExecArray | null;
     while ((refMatch = REFERENCE_INCLUDE_PATTERN.exec(xml)) !== null) {
       const refName = refMatch[1]!.trim();
-      if (/^UnityEngine(?:\.|$)/i.test(refName)) {
-        hasUnityEngineRef = true;
+      if (/^Unity(?:Engine|Editor)(?:\.|$)/i.test(refName)) {
+        projectHasUnityRef = true;
       }
     }
 
@@ -145,11 +181,13 @@ export function analyzeUnityCsprojCoverage(input: {
     while ((hintMatch = HINT_PATH_PATTERN.exec(xml)) !== null) {
       const rawHint = hintMatch[1]!.trim();
       const absHint = resolve(csprojDir, rawHint.replaceAll("\\", "/"));
-      if (/UnityEngine/i.test(rawHint) && existsSync(absHint)) {
-        hasUnityEngineRef = true;
+      if (/Unity(?:Engine|Editor)/i.test(rawHint) && existsSync(absHint)) {
+        projectHasUnityRef = true;
       }
       if (!existsSync(absHint)) {
-        unresolvedHintPaths.push(`${filename}:${rawHint}`);
+        const entry = `${filename}:${rawHint}`;
+        projectUnresolvedHints.push(entry);
+        unresolvedHintPaths.push(entry);
       }
     }
 
@@ -163,13 +201,37 @@ export function analyzeUnityCsprojCoverage(input: {
         }
       }
     }
+
+    if (projectHasUnityRef) {
+      anyUnityEngineRef = true;
+    } else {
+      projectIssues.push(`${filename} lacks a valid UnityEngine/UnityEditor assembly reference.`);
+    }
+    if (projectUnresolvedHints.length > 0) {
+      projectIssues.push(
+        `${filename} has ${projectUnresolvedHints.length} unresolved <HintPath> reference(s).`
+      );
+    }
+
+    scannedProjects.push({
+      csprojFile: filename,
+      readable: true,
+      usesExplicitCompileIncludes: projectUsesExplicit,
+      hasWildcardCompileIncludes,
+      hasUnityEngineRef: projectHasUnityRef,
+      unresolvedHintPaths: projectUnresolvedHints,
+      explicitIncludedKeySet: projectExplicitSet,
+      matchedCsFiles: [],
+      buildable: projectHasUnityRef && projectUnresolvedHints.length === 0,
+      issues: projectIssues
+    });
   }
 
   const asmdefFilesDetected = findAsmdefFiles(root);
   const missingUnityReferences: string[] = [];
   if (csprojFilesScanned.length === 0) {
     coverageReasons.push("No Unity-generated .csproj files found in Unity project root.");
-  } else if (!hasUnityEngineRef) {
+  } else if (!anyUnityEngineRef) {
     missingUnityReferences.push("UnityEngine");
     coverageReasons.push(
       "No valid UnityEngine assembly reference found in scanned .csproj files; standalone dotnet build cannot validate Unity APIs."
@@ -184,24 +246,73 @@ export function analyzeUnityCsprojCoverage(input: {
 
   const coveredCsFiles: string[] = [];
   const missingFromCompileInclude: string[] = [];
+  const uncoveredOrAmbiguousCsFiles: string[] = [];
 
   if (csprojFilesScanned.length === 0) {
     missingFromCompileInclude.push(...checkedCsFiles);
-  } else if (usesExplicitCompileIncludes) {
+    uncoveredOrAmbiguousCsFiles.push(...checkedCsFiles);
+  } else {
+    const explicitProjects = scannedProjects.filter(
+      (p) => p.readable && p.usesExplicitCompileIncludes
+    );
+    const implicitSingleProject =
+      scannedProjects.length === 1 &&
+      scannedProjects[0]!.readable &&
+      !scannedProjects[0]!.usesExplicitCompileIncludes &&
+      !scannedProjects[0]!.hasWildcardCompileIncludes
+        ? scannedProjects[0]!
+        : undefined;
+
     for (const csFile of checkedCsFiles) {
-      if (explicitIncludedKeySet.has(pathKey(csFile))) {
-        coveredCsFiles.push(csFile);
-      } else {
+      const key = pathKey(csFile);
+      const explicitOwners = explicitProjects.filter((p) => p.explicitIncludedKeySet.has(key));
+
+      if (explicitOwners.length > 0) {
+        for (const owner of explicitOwners) {
+          owner.matchedCsFiles.push(csFile);
+        }
+        const hasBuildableOwner = explicitOwners.some((owner) => owner.buildable);
+        if (hasBuildableOwner) {
+          coveredCsFiles.push(csFile);
+        } else {
+          uncoveredOrAmbiguousCsFiles.push(csFile);
+          coverageReasons.push(
+            `Owning .csproj (${explicitOwners.map((o) => o.csprojFile).join(", ")}) for "${csFile}" is not buildable due to missing Unity references or broken HintPaths.`
+          );
+        }
+        continue;
+      }
+
+      if (implicitSingleProject !== undefined) {
+        implicitSingleProject.matchedCsFiles.push(csFile);
+        if (implicitSingleProject.buildable) {
+          coveredCsFiles.push(csFile);
+        } else {
+          uncoveredOrAmbiguousCsFiles.push(csFile);
+          coverageReasons.push(
+            `Project "${implicitSingleProject.csprojFile}" for "${csFile}" is not buildable due to missing Unity references or broken HintPaths.`
+          );
+        }
+        continue;
+      }
+
+      // Either explicit <Compile Include> lists omitted this .cs file, OR multiple non-explicit
+      // .csproj files make project ownership ambiguous -> fail closed, never fabricate PASS.
+      if (usesExplicitCompileIncludes) {
         missingFromCompileInclude.push(csFile);
       }
+      uncoveredOrAmbiguousCsFiles.push(csFile);
     }
+
     if (missingFromCompileInclude.length > 0) {
       coverageReasons.push(
         `Explicit <Compile Include> list(s) omit ${missingFromCompileInclude.length} changed/new .cs file(s): ${missingFromCompileInclude.join(", ")}. Roslyn precheck cannot claim full PASS; Unity batchmode compilation is decisive.`
       );
+    } else if (uncoveredOrAmbiguousCsFiles.length > 0) {
+      coverageReasons.push(
+        `Cannot unambiguously map ${uncoveredOrAmbiguousCsFiles.length} changed .cs file(s) to a buildable .csproj: ${uncoveredOrAmbiguousCsFiles.join(", ")}. Unity batchmode compilation is decisive.`
+      );
     }
-  } else {
-    coveredCsFiles.push(...checkedCsFiles);
   }
 
   if (asmdefFilesDetected.length > 0) {
@@ -210,19 +321,45 @@ export function analyzeUnityCsprojCoverage(input: {
     );
   }
 
+  const projectCoverages: CsprojProjectCoverage[] = scannedProjects.map((p) => ({
+    csprojFile: p.csprojFile,
+    readable: p.readable,
+    usesExplicitCompileIncludes: p.usesExplicitCompileIncludes,
+    hasWildcardCompileIncludes: p.hasWildcardCompileIncludes,
+    hasUnityEngineRef: p.hasUnityEngineRef,
+    unresolvedHintPaths: [...p.unresolvedHintPaths],
+    matchedCsFiles: [...p.matchedCsFiles],
+    buildable: p.buildable,
+    issues: [...p.issues]
+  }));
+
+  const owningProjects = projectCoverages.filter((p) => p.matchedCsFiles.length > 0);
+  const owningCsprojFiles = owningProjects.map((p) => p.csprojFile);
+
+  const allCheckedOwnedAndBuildable =
+    checkedCsFiles.length === 0 ||
+    (owningProjects.length > 0 &&
+      coveredCsFiles.length === checkedCsFiles.length &&
+      uncoveredOrAmbiguousCsFiles.length === 0 &&
+      owningProjects.every((p) => p.buildable));
+
   const canProduceCompleteRoslynCoverage =
     csprojFilesScanned.length > 0 &&
     missingUnityReferences.length === 0 &&
     unresolvedHintPaths.length === 0 &&
-    missingFromCompileInclude.length === 0;
+    missingFromCompileInclude.length === 0 &&
+    allCheckedOwnedAndBuildable;
 
   return {
     unityProjectRoot: root,
     csprojFilesScanned,
+    projectCoverages,
+    owningCsprojFiles,
     usesExplicitCompileIncludes,
     checkedCsFiles,
     coveredCsFiles,
     missingFromCompileInclude,
+    uncoveredOrAmbiguousCsFiles,
     missingUnityReferences,
     unresolvedHintPaths,
     asmdefFilesDetected,

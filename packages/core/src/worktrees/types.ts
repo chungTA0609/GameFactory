@@ -112,6 +112,8 @@ export interface PrepareTaskWorktreeInput {
 export interface PrepareTaskWorktreeResult {
   readonly slotId: string;
   readonly worktreePath: string;
+  /** Resolved Unity project root inside this worktree (equals worktreePath for root-level Unity projects). */
+  readonly unityProjectPath: string;
   readonly unityLibraryPath: string;
   readonly branchName: string;
   /** Exact Git HEAD SHA captured BEFORE the task runs; used for safe failure rollback. */
@@ -166,6 +168,23 @@ export interface CommitTaskChangesResult {
   readonly stagedPaths: readonly string[];
   readonly taskId: string;
   readonly attemptId: string;
+}
+
+/**
+ * Explicit partial-failure recovery input when a Git commit succeeded on the feature
+ * branch (with exact Task-Id / Task-Key / Attempt-Id / Spec-Revision trailers) but
+ * PostgreSQL SHA persistence failed before transitioning to Human Review.
+ */
+export interface ReconcileCommittedTaskShaInput {
+  readonly slot: WorktreeSlotBinding;
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly taskRunId: string;
+  readonly attemptId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly expectedCommitSha?: string;
+  readonly actor: string;
 }
 
 export interface RollbackFailedTaskInput {

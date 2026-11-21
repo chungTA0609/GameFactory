@@ -155,5 +155,7 @@ export interface BuildTaskPacketInput {
   readonly maxDefaultSliceFiles?: number;
   readonly maxLinesPerSlice?: number;
   readonly maxTotalSliceBytes?: number;
+  /** Optional max UTF-8 bytes allowed for compile_retry errorSlice (defaults to 8192). */
+  readonly errorSliceMaxBytes?: number;
   readonly knownSecrets?: readonly string[];
 }

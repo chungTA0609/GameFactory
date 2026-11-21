@@ -13,6 +13,7 @@ export type GuardrailErrorCode =
   | "GRD_PATCH_REJECTED"
   | "GRD_DIFF_VIOLATION"
   | "GRD_STATIC_CHECK_REQUIRED"
+  | "GRD_DUPLICATE_COMMIT"
   | "GRD_UNRELATED_STAGED_FILES";
 
 export interface GuardrailErrorDetails {

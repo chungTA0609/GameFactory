@@ -14,11 +14,13 @@ import type {
   CanonicalPathCheckResult,
   CompiledScopeRule,
   GuardrailPolicyConfig,
-  GuardrailViolation
+  GuardrailViolation,
+  ScopeRuleMatchKind
 } from "./types.js";
 
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const EXACT_FILE_LEAF_PATTERN = /^[^.].*\.[^.]+$/;
 
 function normalizeForFsCompare(absPath: string): string {
   const cleaned = resolve(absPath).replaceAll("/", "\\").replace(/\\+$/, "");
@@ -98,19 +100,32 @@ function matchSegmentsRecursive(
   return matched;
 }
 
+function segmentsEqualForPlatform(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 export function matchScopeRule(rule: CompiledScopeRule, normalizedPath: string): boolean {
   const targetSegments = normalizedPath.split("/");
-  if (!rule.hasWildcard) {
-    // Concrete rule matches exact file or any file inside that directory prefix.
+  if (rule.matchKind === "exact_file") {
+    // Exact-file rule matches ONLY that concrete path, never descendants beneath it.
+    if (targetSegments.length !== rule.segments.length) {
+      return false;
+    }
+    for (let i = 0; i < rule.segments.length; i += 1) {
+      if (!segmentsEqualForPlatform(rule.segments[i]!, targetSegments[i]!)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (rule.matchKind === "directory_prefix") {
+    // Directory-prefix rule matches the directory itself (for companion .meta) or descendants.
     if (targetSegments.length < rule.segments.length) {
       return false;
     }
     for (let i = 0; i < rule.segments.length; i += 1) {
-      const ruleSeg =
-        process.platform === "win32" ? rule.segments[i]!.toLowerCase() : rule.segments[i]!;
-      const targetSeg =
-        process.platform === "win32" ? targetSegments[i]!.toLowerCase() : targetSegments[i]!;
-      if (ruleSeg !== targetSeg) {
+      if (!segmentsEqualForPlatform(rule.segments[i]!, targetSegments[i]!)) {
         return false;
       }
     }
@@ -211,15 +226,39 @@ function validateLexicalRelativePath(
   return { normalized: withoutTrailingSlash, violations };
 }
 
+function classifyScopeMatchKind(
+  trimmedRaw: string,
+  segments: readonly string[],
+  hasWildcard: boolean
+): ScopeRuleMatchKind {
+  if (hasWildcard) {
+    return "glob";
+  }
+  const hasTrailingSlash = trimmedRaw.endsWith("/") || trimmedRaw.endsWith("\\");
+  if (hasTrailingSlash) {
+    return "directory_prefix";
+  }
+  const leaf = segments[segments.length - 1] ?? "";
+  return EXACT_FILE_LEAF_PATTERN.test(leaf) ? "exact_file" : "directory_prefix";
+}
+
 /**
  * Compiles task-scoped or policy allowlist patterns and rejects path traversal,
- * absolute paths, and uncontrolled/overbroad wildcards (e.g. `*`, `**`, `Assets/**`).
+ * absolute paths, uncontrolled wildcards (`*`, `**`, `Assets/**`), AND overbroad
+ * bare directory roots (`Assets`, `Assets/`) that authorize a subtree below the
+ * configured `minWildcardPrefixSegments` depth.
  */
 export function compileScopeAllowlist(
   patterns: readonly string[],
   options: { readonly minWildcardPrefixSegments?: number; readonly label?: string } = {}
 ): readonly CompiledScopeRule[] {
   const minPrefix = options.minWildcardPrefixSegments ?? DEFAULT_GUARDRAIL_POLICY.minWildcardPrefixSegments;
+  if (!Number.isInteger(minPrefix) || minPrefix < 1) {
+    throw new GuardrailError(
+      "GRD_INVALID_POLICY",
+      `minWildcardPrefixSegments must be an integer >= 1 (received ${String(minPrefix)}).`
+    );
+  }
   const label = options.label ?? "allowlist";
   const compiled: CompiledScopeRule[] = [];
 
@@ -244,7 +283,9 @@ export function compileScopeAllowlist(
       staticPrefixSegments.push(seg);
     }
 
-    if (hasWildcard) {
+    const matchKind = classifyScopeMatchKind(trimmed, segments, hasWildcard);
+
+    if (matchKind === "glob") {
       if (staticPrefixSegments.length === 0 || staticPrefixSegments.length < minPrefix) {
         throw new GuardrailError(
           "GRD_OVERBROAD_WILDCARD",
@@ -259,11 +300,20 @@ export function compileScopeAllowlist(
           { rejectedPaths: [raw] }
         );
       }
+    } else if (matchKind === "directory_prefix") {
+      if (segments.length < minPrefix) {
+        throw new GuardrailError(
+          "GRD_OVERBROAD_WILDCARD",
+          `Overbroad directory scope "${raw}" in ${label} is forbidden: directory prefix rules must anchor at least ${minPrefix} explicit directory segment(s) (equivalent to "${lexical.normalized}/**").`,
+          { rejectedPaths: [raw] }
+        );
+      }
     }
 
     compiled.push({
       raw,
       normalized: lexical.normalized,
+      matchKind,
       hasWildcard,
       staticPrefixSegments,
       segments
@@ -274,7 +324,7 @@ export function compileScopeAllowlist(
 }
 
 /**
- * Compiles denylist patterns (allows narrow root patterns such as `.env.*`
+ * Compiles denylist patterns (allows narrow root patterns such as `.env` or `.env.*`
  * because denylists only restrict access rather than grant access).
  */
 export function compileDenylistPatterns(patterns: readonly string[]): readonly CompiledScopeRule[] {
@@ -301,9 +351,11 @@ export function compileDenylistPatterns(patterns: readonly string[]): readonly C
       }
       staticPrefixSegments.push(seg);
     }
+    const matchKind = classifyScopeMatchKind(trimmed, segments, hasWildcard);
     compiled.push({
       raw,
       normalized: lexical.normalized,
+      matchKind,
       hasWildcard,
       staticPrefixSegments,
       segments

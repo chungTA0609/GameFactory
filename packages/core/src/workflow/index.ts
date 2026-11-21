@@ -19,6 +19,7 @@ export {
   type HumanReviewDecisionResult,
   type MarkTaskReadyInput,
   type MarkTaskReadyResult,
+  type RecordStaticCheckPassInput,
   type RecordTaskFailureInput,
   type RejectTaskForReworkInput,
   type RejectTaskForReworkResult,

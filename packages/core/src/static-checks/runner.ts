@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { extractBoundedDiagnostics } from "../diagnostics/slicer.js";
 import type { ScopeDiffGuardrails } from "../guardrails/diff-guardrails.js";
@@ -27,19 +27,83 @@ const DEFAULT_DOTNET_TIMEOUT_MS = 3 * 60 * 1000;
 const DEFAULT_ERROR_SLICE_MAX_BYTES = 8 * 1024;
 const MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
+function isAbortFailure(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) {
+    return true;
+  }
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const errObj = error as { code?: unknown; name?: unknown };
+  return errObj.code === "ABORT_ERR" || errObj.name === "AbortError";
+}
+
+function abortReasonMessage(signal?: AbortSignal): string {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    return reason.message;
+  }
+  if (typeof reason === "string" && reason.trim().length > 0) {
+    return reason.trim();
+  }
+  return "Execution aborted via AbortSignal (lease fencing/heartbeat lost).";
+}
+
+function mapChangedCsFilesToUnityRoot(
+  worktreePath: string,
+  unityProjectPath: string,
+  repoRelativeChangedPaths: readonly string[]
+): readonly string[] {
+  const relUnity = relative(resolve(worktreePath), resolve(unityProjectPath))
+    .replaceAll("\\", "/")
+    .replace(/\/+$/, "");
+  const hasSubdirPrefix =
+    relUnity.length > 0 && relUnity !== "." && !relUnity.startsWith("..") && !isAbsolute(relUnity);
+  const prefixWithSlash = hasSubdirPrefix ? `${relUnity}/` : "";
+  const prefixCompare =
+    process.platform === "win32" ? prefixWithSlash.toLowerCase() : prefixWithSlash;
+
+  return repoRelativeChangedPaths
+    .filter((p) => p.toLowerCase().endsWith(".cs"))
+    .map((raw) => {
+      const normalized = raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+      if (!hasSubdirPrefix) {
+        return normalized;
+      }
+      const candidateCompare = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+      if (candidateCompare.startsWith(prefixCompare)) {
+        return normalized.slice(prefixWithSlash.length);
+      }
+      return normalized;
+    });
+}
+
 export class ChildProcessCommandRunner implements CommandProcessRunner {
   public async run(
     executable: string,
     args: readonly string[],
-    options: { readonly cwd: string; readonly timeoutMs: number }
+    options: { readonly cwd: string; readonly timeoutMs: number; readonly abortSignal?: AbortSignal }
   ): Promise<ProcessExecutionOutput> {
+    if (options.abortSignal?.aborted === true) {
+      return {
+        executed: false,
+        exitCode: null,
+        stdout: "",
+        stderr: "",
+        durationMs: 0,
+        aborted: true,
+        spawnError: abortReasonMessage(options.abortSignal)
+      };
+    }
+
     const start = Date.now();
     try {
       const { stdout, stderr } = await execFileAsync(executable, [...args], {
         cwd: options.cwd,
         timeout: options.timeoutMs,
         windowsHide: true,
-        maxBuffer: MAX_BUFFER_BYTES
+        maxBuffer: MAX_BUFFER_BYTES,
+        ...(options.abortSignal !== undefined ? { signal: options.abortSignal } : {})
       });
       return {
         executed: true,
@@ -55,6 +119,17 @@ export class ChildProcessCommandRunner implements CommandProcessRunner {
         stderr?: unknown;
         message?: unknown;
       };
+      if (isAbortFailure(error, options.abortSignal)) {
+        return {
+          executed: false,
+          exitCode: null,
+          stdout: typeof errObj.stdout === "string" ? errObj.stdout : "",
+          stderr: typeof errObj.stderr === "string" ? errObj.stderr : "",
+          durationMs: Date.now() - start,
+          aborted: true,
+          spawnError: abortReasonMessage(options.abortSignal)
+        };
+      }
       if (typeof errObj.code === "number") {
         return {
           executed: true,
@@ -94,6 +169,19 @@ export class UnityBatchmodeCliHook implements UnityBatchmodeCompileHook {
   public async runUnityCompile(
     context: UnityBatchmodeCompileContext
   ): Promise<StaticCheckStageResult> {
+    if (context.abortSignal?.aborted === true) {
+      return {
+        stage: "unity_batchmode_compile",
+        outcome: "BLOCKED",
+        executed: false,
+        exitCode: null,
+        durationMs: 0,
+        reason: `Unity batchmode compilation aborted before launch: ${abortReasonMessage(context.abortSignal)}`,
+        nonExecutionReason: "EXECUTION_ABORTED_LEASE_LOST",
+        diagnostics: null
+      };
+    }
+
     if (
       context.unityExecutablePath === undefined ||
       context.unityExecutablePath.trim().length === 0
@@ -147,7 +235,11 @@ export class UnityBatchmodeCliHook implements UnityBatchmodeCompileHook {
     const proc = await this.#runner.run(
       unityExe,
       ["-batchmode", "-quit", "-projectPath", projectRoot, "-logFile", tempLogPath],
-      { cwd: projectRoot, timeoutMs: context.timeoutMs }
+      {
+        cwd: projectRoot,
+        timeoutMs: context.timeoutMs,
+        ...(context.abortSignal !== undefined ? { abortSignal: context.abortSignal } : {})
+      }
     );
 
     let logText = "";
@@ -165,6 +257,19 @@ export class UnityBatchmodeCliHook implements UnityBatchmodeCompileHook {
     }
 
     const combinedOutput = [proc.stderr, proc.stdout, logText].filter((s) => s.length > 0).join("\n");
+
+    if (proc.aborted === true) {
+      return {
+        stage: "unity_batchmode_compile",
+        outcome: "BLOCKED",
+        executed: false,
+        exitCode: null,
+        durationMs: proc.durationMs,
+        reason: `Unity batchmode compilation aborted to prevent unsafe concurrent writes: ${proc.spawnError ?? abortReasonMessage(context.abortSignal)}`,
+        nonExecutionReason: "EXECUTION_ABORTED_LEASE_LOST",
+        diagnostics: null
+      };
+    }
 
     if (!proc.executed) {
       return {
@@ -309,19 +414,53 @@ export class StaticCheckRunner {
       };
     }
 
+    if (input.abortSignal?.aborted === true) {
+      const reason = `Static Check BLOCKED before Roslyn precheck: ${abortReasonMessage(input.abortSignal)}`;
+      return {
+        schemaVersion: STATIC_CHECK_RESULT_SCHEMA_VERSION,
+        overallOutcome: "BLOCKED",
+        persistedStatus: "blocked",
+        authoritativeStage: "scope_diff_guardrails",
+        canCommit: false,
+        summary: reason,
+        guardrailEvaluation,
+        stages,
+        diagnostics: null
+      };
+    }
+
     // Stage 2: Roslyn / dotnet build precheck (fast precheck; NEVER replaces Unity compile).
     const changedCsFiles =
       input.changedCsFiles ??
-      guardrailEvaluation.diff.allChangedPaths.filter((p) => p.toLowerCase().endsWith(".cs"));
+      mapChangedCsFilesToUnityRoot(
+        input.worktreePath,
+        unityProjectPath,
+        guardrailEvaluation.diff.allChangedPaths
+      );
 
     const roslynStage = await this.#runRoslynPrecheckStage({
       unityProjectPath,
       changedCsFiles,
       dotnetExecutablePath: input.dotnetExecutablePath ?? "dotnet",
       errorSliceMaxBytes,
-      taskScope: input.taskScope
+      taskScope: input.taskScope,
+      ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
     });
     stages.push(roslynStage);
+
+    if (roslynStage.outcome === "BLOCKED") {
+      return {
+        schemaVersion: STATIC_CHECK_RESULT_SCHEMA_VERSION,
+        overallOutcome: "BLOCKED",
+        persistedStatus: "blocked",
+        authoritativeStage: "roslyn_precheck",
+        canCommit: false,
+        summary: `Static Check BLOCKED at roslyn_precheck: ${roslynStage.reason}`,
+        guardrailEvaluation,
+        stages,
+        diagnostics: roslynStage.diagnostics
+      };
+    }
 
     if (roslynStage.outcome === "FAIL") {
       return {
@@ -352,13 +491,7 @@ export class StaticCheckRunner {
       stages.push(skippedUnity);
 
       // Even when Unity is not required, incomplete Roslyn coverage on .cs files cannot yield PASS.
-      if (
-        changedCsFiles.length > 0 &&
-        (roslynStage.outcome === "PARTIAL" ||
-          roslynStage.outcome === "NOT_APPLICABLE" ||
-          roslynStage.outcome === "NOT_VERIFIED" ||
-          roslynStage.outcome === "BLOCKED")
-      ) {
+      if (changedCsFiles.length > 0 && roslynStage.outcome !== "PASS") {
         return {
           schemaVersion: STATIC_CHECK_RESULT_SCHEMA_VERSION,
           overallOutcome: "NOT_VERIFIED",
@@ -392,7 +525,8 @@ export class StaticCheckRunner {
       timeoutMs: input.unityBatchmodeTimeoutMs ?? DEFAULT_BATCHMODE_TIMEOUT_MS,
       ...(input.unityLogDirectory !== undefined ? { logDirectory: input.unityLogDirectory } : {}),
       errorSliceMaxBytes,
-      taskScope: input.taskScope
+      taskScope: input.taskScope,
+      ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
     });
     stages.push(unityStage);
 
@@ -431,6 +565,7 @@ export class StaticCheckRunner {
     readonly dotnetExecutablePath: string;
     readonly errorSliceMaxBytes: number;
     readonly taskScope: readonly string[];
+    readonly abortSignal?: AbortSignal;
   }): Promise<StaticCheckStageResult> {
     if (input.changedCsFiles.length === 0) {
       return {
@@ -452,8 +587,7 @@ export class StaticCheckRunner {
 
     if (
       coverage.csprojFilesScanned.length === 0 ||
-      coverage.missingUnityReferences.length > 0 ||
-      coverage.unresolvedHintPaths.length > 0
+      coverage.missingUnityReferences.length > 0
     ) {
       return {
         stage: "roslyn_precheck",
@@ -470,7 +604,11 @@ export class StaticCheckRunner {
 
     // If explicit <Compile Include> lists omit EVERY changed .cs file, running dotnet build
     // cannot check any of them -> mark NOT_APPLICABLE immediately (never false PASS).
-    if (coverage.usesExplicitCompileIncludes && coverage.coveredCsFiles.length === 0) {
+    if (
+      coverage.usesExplicitCompileIncludes &&
+      coverage.coveredCsFiles.length === 0 &&
+      coverage.missingFromCompileInclude.length > 0
+    ) {
       return {
         stage: "roslyn_precheck",
         outcome: "NOT_APPLICABLE",
@@ -484,64 +622,140 @@ export class StaticCheckRunner {
       };
     }
 
-    const targetCsproj =
-      coverage.csprojFilesScanned.find((f) => f.toLowerCase() === "assembly-csharp.csproj") ??
-      coverage.csprojFilesScanned[0]!;
-
-    const proc = await this.#processRunner.run(
-      input.dotnetExecutablePath,
-      ["build", targetCsproj, "--no-restore", "-nologo", "-v", "minimal"],
-      { cwd: coverage.unityProjectRoot, timeoutMs: DEFAULT_DOTNET_TIMEOUT_MS }
+    // Build EVERY buildable .csproj that owns one or more changed .cs files (e.g., both
+    // Assembly-CSharp.csproj and Assembly-CSharp-Editor.csproj when both are touched).
+    const buildableOwningProjects = coverage.projectCoverages.filter(
+      (project) => project.matchedCsFiles.length > 0 && project.buildable
     );
 
-    if (!proc.executed) {
+    if (buildableOwningProjects.length === 0) {
       return {
         stage: "roslyn_precheck",
-        outcome: "NOT_VERIFIED",
+        outcome: "NOT_APPLICABLE",
         executed: false,
         exitCode: null,
-        durationMs: proc.durationMs,
-        reason: `dotnet CLI unavailable (${proc.spawnError ?? "failed to spawn"}); deferring to authoritative Unity compilation.`,
-        nonExecutionReason: "DOTNET_UNAVAILABLE",
+        durationMs: 0,
+        reason: `No buildable owning .csproj found for changed .cs file(s): ${coverage.coverageReasons.join(" ")}`,
+        nonExecutionReason: "INVALID_OR_MISSING_CSPROJ_REFERENCES",
         coverage,
         diagnostics: null
       };
     }
 
-    if (proc.exitCode !== 0) {
-      const diagnostics = extractBoundedDiagnostics({
-        rawOutput: `${proc.stdout}\n${proc.stderr}`,
-        sourceKind: "roslyn",
-        maxBytes: input.errorSliceMaxBytes,
-        taskScopePrefixes: input.taskScope
-      });
-      return {
-        stage: "roslyn_precheck",
-        outcome: "FAIL",
-        executed: true,
-        exitCode: proc.exitCode,
-        durationMs: proc.durationMs,
-        reason: `dotnet build ${targetCsproj} failed with exit code ${String(proc.exitCode)}.`,
-        coverage,
-        diagnostics
-      };
+    const builtProjects: string[] = [];
+    const compiledCsFiles = new Set<string>();
+    let totalDurationMs = 0;
+
+    for (const project of buildableOwningProjects) {
+      if (input.abortSignal?.aborted === true) {
+        return {
+          stage: "roslyn_precheck",
+          outcome: "BLOCKED",
+          executed: builtProjects.length > 0,
+          exitCode: null,
+          durationMs: totalDurationMs,
+          reason: `Roslyn precheck aborted before building ${project.csprojFile}: ${abortReasonMessage(input.abortSignal)}`,
+          nonExecutionReason: "EXECUTION_ABORTED_LEASE_LOST",
+          ...(builtProjects.length > 0 ? { builtProjects } : {}),
+          coverage,
+          diagnostics: null
+        };
+      }
+
+      const proc = await this.#processRunner.run(
+        input.dotnetExecutablePath,
+        ["build", project.csprojFile, "--no-restore", "-nologo", "-v", "minimal"],
+        {
+          cwd: coverage.unityProjectRoot,
+          timeoutMs: DEFAULT_DOTNET_TIMEOUT_MS,
+          ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
+        }
+      );
+      totalDurationMs += proc.durationMs;
+
+      if (proc.aborted === true) {
+        return {
+          stage: "roslyn_precheck",
+          outcome: "BLOCKED",
+          executed: builtProjects.length > 0,
+          exitCode: null,
+          durationMs: totalDurationMs,
+          reason: `Roslyn precheck aborted while building ${project.csprojFile}: ${proc.spawnError ?? abortReasonMessage(input.abortSignal)}`,
+          nonExecutionReason: "EXECUTION_ABORTED_LEASE_LOST",
+          ...(builtProjects.length > 0 ? { builtProjects } : {}),
+          coverage,
+          diagnostics: null
+        };
+      }
+
+      if (!proc.executed) {
+        return {
+          stage: "roslyn_precheck",
+          outcome: "NOT_VERIFIED",
+          executed: builtProjects.length > 0,
+          exitCode: null,
+          durationMs: totalDurationMs,
+          reason: `dotnet CLI unavailable while building ${project.csprojFile} (${proc.spawnError ?? "failed to spawn"}); deferring to authoritative Unity compilation.`,
+          nonExecutionReason: "DOTNET_UNAVAILABLE",
+          ...(builtProjects.length > 0 ? { builtProjects } : {}),
+          coverage,
+          diagnostics: null
+        };
+      }
+
+      builtProjects.push(project.csprojFile);
+
+      if (proc.exitCode !== 0) {
+        const diagnostics = extractBoundedDiagnostics({
+          rawOutput: `${proc.stdout}\n${proc.stderr}`,
+          sourceKind: "roslyn",
+          maxBytes: input.errorSliceMaxBytes,
+          taskScopePrefixes: input.taskScope
+        });
+        return {
+          stage: "roslyn_precheck",
+          outcome: "FAIL",
+          executed: true,
+          exitCode: proc.exitCode,
+          durationMs: totalDurationMs,
+          reason: `dotnet build ${project.csprojFile} failed with exit code ${String(proc.exitCode)}.`,
+          builtProjects,
+          coverage,
+          diagnostics
+        };
+      }
+
+      for (const csFile of project.matchedCsFiles) {
+        compiledCsFiles.add(csFile);
+      }
     }
 
+    const uncompiledChangedCsFiles = coverage.checkedCsFiles.filter(
+      (csFile) => !compiledCsFiles.has(csFile)
+    );
+
     // CRITICAL FCT-P0-12 INVARIANT:
-    // If ANY new/changed .cs file was omitted from explicit <Compile Include> lists,
-    // or asmdef coverage is partial, NEVER report full PASS — report PARTIAL so Unity decides.
+    // NEVER report full Roslyn PASS unless EVERY changed .cs file was compiled by an executed
+    // owning .csproj that exited 0 with complete coverage and zero asmdef uncertainty.
     if (
+      uncompiledChangedCsFiles.length > 0 ||
       !coverage.canProduceCompleteRoslynCoverage ||
       coverage.missingFromCompileInclude.length > 0 ||
+      coverage.uncoveredOrAmbiguousCsFiles.length > 0 ||
       coverage.asmdefFilesDetected.length > 0
     ) {
+      const partialDetail =
+        uncompiledChangedCsFiles.length > 0
+          ? `Uncompiled changed .cs file(s): ${uncompiledChangedCsFiles.join(", ")}. ${coverage.coverageReasons.join(" ")}`
+          : coverage.coverageReasons.join(" ");
       return {
         stage: "roslyn_precheck",
         outcome: "PARTIAL",
         executed: true,
         exitCode: 0,
-        durationMs: proc.durationMs,
-        reason: `dotnet build ${targetCsproj} exited 0, but Roslyn coverage is PARTIAL (not a full project compile PASS): ${coverage.coverageReasons.join(" ")}`,
+        durationMs: totalDurationMs,
+        reason: `dotnet build [${builtProjects.join(", ")}] exited 0, but Roslyn coverage is PARTIAL (not a full project compile PASS): ${partialDetail}`,
+        builtProjects,
         coverage,
         diagnostics: null
       };
@@ -552,8 +766,9 @@ export class StaticCheckRunner {
       outcome: "PASS",
       executed: true,
       exitCode: 0,
-      durationMs: proc.durationMs,
-      reason: `dotnet build ${targetCsproj} precheck exited 0 across all ${coverage.coveredCsFiles.length} changed .cs file(s); proceeding to authoritative Unity compile.`,
+      durationMs: totalDurationMs,
+      reason: `dotnet build [${builtProjects.join(", ")}] precheck exited 0 across all ${compiledCsFiles.size} changed .cs file(s); proceeding to authoritative Unity compile.`,
+      builtProjects,
       coverage,
       diagnostics: null
     };

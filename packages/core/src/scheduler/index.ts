@@ -13,6 +13,7 @@ export {
   type EvaluateDagScheduleInput,
   type LeaseClaimToken,
   type LeaseFencingGuard,
+  type LeaseHeartbeatHandle,
   type LeaseRecoveryResult,
   type PromoteEligibleTasksResult,
   type ScheduleCycleResult,
@@ -25,6 +26,7 @@ export {
   type SlotLivenessVerifier,
   type StartClaimedTaskInput,
   type StartClaimedTaskResult,
+  type StartLeaseHeartbeatOptions,
   type TaskScheduleStatus,
   type WorktreeSlotBinding
 } from "./types.js";
@@ -32,6 +34,7 @@ export {
 export { evaluateDagSchedule } from "./dag-evaluator.js";
 
 export {
+  computeSafeLeaseHeartbeatIntervalMs,
   ResourceLeaseManager,
   toLeaseClaimToken,
   type AcquireSlotLeaseInput

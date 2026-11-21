@@ -1,4 +1,8 @@
 import { validateTaskBudgetForReady } from "../config/policy.js";
+import {
+  boundDiagnosticErrorSlice,
+  DEFAULT_ERROR_SLICE_MAX_BYTES
+} from "../diagnostics/slicer.js";
 import type {
   AuditEventRecord,
   FactoryRepositories,
@@ -34,6 +38,7 @@ import type {
   HumanReviewDecisionResult,
   MarkTaskReadyInput,
   MarkTaskReadyResult,
+  RecordStaticCheckPassInput,
   RecordTaskFailureInput,
   RejectTaskForReworkInput,
   RejectTaskForReworkResult,
@@ -482,9 +487,105 @@ export class WorkflowEngine {
   }
 
   /**
+   * Records persisted Static Check PASS (`static_check_status = 'pass'`) while keeping
+   * the task and latest attempt in `"Static Check"` (NOT yet in `"Human Review"` and NOT
+   * releasing downstream dependencies under `milestone_only`).
+   *
+   * This allows guarded Git commit (`GuardedCommitPolicy` / `FixedWorktreeManager`) to
+   * execute strictly after verified Static Check PASS and strictly before transitioning
+   * into `"Human Review"` via `completeStaticCheckPass`.
+   */
+  public async recordStaticCheckPass(
+    input: RecordStaticCheckPassInput
+  ): Promise<TransitionAttemptResult> {
+    if (!isStaticCheckPass(input.staticCheckStatus)) {
+      throw new WorkflowError(
+        "WF_STATIC_CHECK_NOT_PASSED",
+        `recordStaticCheckPass requires staticCheckStatus="pass" (received "${input.staticCheckStatus}").`,
+        {
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          fromState: "Static Check",
+          toState: "Static Check"
+        }
+      );
+    }
+
+    return this.#db.withTransaction(async (tx) => {
+      const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+      if (task.currentState !== "Static Check") {
+        throw new WorkflowError(
+          "WF_STALE_STATE",
+          `recordStaticCheckPass requires task in state "Static Check" (found "${task.currentState}").`,
+          {
+            taskId: task.id,
+            attemptId: input.attemptId,
+            fromState: task.currentState,
+            toState: "Static Check"
+          }
+        );
+      }
+
+      if (task.staticCheckStatus === "fail" || task.staticCheckStatus === "blocked") {
+        throw new WorkflowError(
+          "WF_STALE_STATE",
+          `Task "${task.id}" already has non-passing staticCheckStatus="${task.staticCheckStatus}"; cannot overwrite with "pass" on the same attempt.`,
+          {
+            taskId: task.id,
+            attemptId: input.attemptId,
+            fromState: task.currentState,
+            toState: "Static Check"
+          }
+        );
+      }
+
+      const attempt = await this.#assertLatestAttemptInState(
+        task.id,
+        input.attemptId,
+        "Static Check",
+        tx
+      );
+
+      const updated = await this.#updateTaskAndAttemptStates(
+        {
+          taskId: task.id,
+          attemptId: attempt.id,
+          taskRunId: attempt.taskRunId,
+          nextTaskState: "Static Check",
+          nextRunStatus: "static_check",
+          staticCheckStatus: "pass"
+        },
+        tx
+      );
+
+      const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+        {
+          projectId: task.projectId,
+          featureRecordId: task.featureRecordId,
+          specRevisionId: task.specRevisionId,
+          taskId: task.id,
+          attemptId: attempt.id,
+          eventType: "task.static_check.passed",
+          actor: input.actor,
+          payload: {
+            state: "Static Check",
+            static_check_status: "pass",
+            summary: input.summary ?? null
+          }
+        },
+        tx
+      );
+
+      return { ...updated, auditEvent };
+    });
+  }
+
+  /**
    * Static Check -> Human Review:
    * Requires staticCheckStatus === "pass". Never fabricates a human approval event.
-   * Returns derived dependencyEligibility according to the feature's review_gate_mode.
+   * When `requireCommittedSha` is true (or when commit SHA was already persisted on the
+   * attempt), ensures commit SHA consistency before entering Human Review and releasing
+   * non-milestone dependencies under `milestone_only`.
    */
   public async completeStaticCheckPass(
     input: CompleteStaticCheckPassInput
@@ -504,12 +605,46 @@ export class WorkflowEngine {
         attemptId: input.attemptId
       });
 
+      if (task.staticCheckStatus === "fail" || task.staticCheckStatus === "blocked") {
+        throw new WorkflowError(
+          "WF_STATIC_CHECK_NOT_PASSED",
+          `Task "${task.id}" has staticCheckStatus="${task.staticCheckStatus}"; cannot transition to Human Review.`,
+          { taskId: task.id, attemptId: input.attemptId, fromState: task.currentState, toState: "Human Review" }
+        );
+      }
+
       const attempt = await this.#assertLatestAttemptInState(
         task.id,
         input.attemptId,
         "Static Check",
         tx
       );
+
+      const providedCommitSha =
+        input.commitSha !== undefined && input.commitSha !== null && input.commitSha.trim().length > 0
+          ? input.commitSha.trim()
+          : null;
+
+      if (
+        providedCommitSha !== null &&
+        attempt.commitSha !== null &&
+        attempt.commitSha.toLowerCase() !== providedCommitSha.toLowerCase()
+      ) {
+        throw new WorkflowError(
+          "WF_STALE_STATE",
+          `Provided commitSha "${providedCommitSha}" does not match persisted attempt commit_sha "${attempt.commitSha}".`,
+          { taskId: task.id, attemptId: attempt.id, fromState: "Static Check", toState: "Human Review" }
+        );
+      }
+
+      const effectiveCommitSha = providedCommitSha ?? attempt.commitSha ?? null;
+      if (input.requireCommittedSha === true && effectiveCommitSha === null) {
+        throw new WorkflowError(
+          "WF_COMMIT_REQUIRED",
+          `Cannot transition task "${task.id}" to Human Review without a persisted Git commit SHA.`,
+          { taskId: task.id, attemptId: attempt.id, fromState: "Static Check", toState: "Human Review" }
+        );
+      }
 
       const feature = await this.#repos.projects.getFeatureById(task.featureRecordId, tx);
       if (feature === undefined) {
@@ -530,7 +665,7 @@ export class WorkflowEngine {
           nextTaskState: "Human Review",
           nextRunStatus: "human_review",
           staticCheckStatus: "pass",
-          commitSha: input.commitSha ?? null,
+          commitSha: effectiveCommitSha,
           markFinished: true
         },
         tx
@@ -551,7 +686,7 @@ export class WorkflowEngine {
             from_state: "Static Check",
             to_state: "Human Review",
             static_check_status: "pass",
-            commit_sha: input.commitSha ?? null,
+            commit_sha: effectiveCommitSha,
             review_gate_mode: mode,
             dependency_releasable: dependencyEligibility.dependencyReleasable,
             requires_individual_human_review: dependencyEligibility.requiresIndividualHumanReview
@@ -577,6 +712,39 @@ export class WorkflowEngine {
         { taskId: input.taskId, attemptId: input.attemptId, toState: "Failed" }
       );
     }
+
+    if (
+      input.staticCheckStatus !== undefined &&
+      input.staticCheckStatus !== "fail" &&
+      input.staticCheckStatus !== "blocked"
+    ) {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        `recordFailure accepts staticCheckStatus "fail" or "blocked" only (received ${JSON.stringify(input.staticCheckStatus)}).`,
+        { taskId: input.taskId, attemptId: input.attemptId, toState: "Failed" }
+      );
+    }
+
+    if (input.expectedFromState === "Running" && input.staticCheckStatus === "fail") {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        'Cannot persist staticCheckStatus="fail" when failing from "Running" before Static Check.',
+        { taskId: input.taskId, attemptId: input.attemptId, fromState: "Running", toState: "Failed" }
+      );
+    }
+
+    const persistedStaticCheckStatus: Extract<StaticCheckStatus, "fail" | "blocked"> | undefined =
+      input.expectedFromState === "Static Check"
+        ? (input.staticCheckStatus ?? "fail")
+        : input.staticCheckStatus;
+
+    const rawErrorSlice =
+      input.errorSlice !== undefined && input.errorSlice !== null && input.errorSlice.trim().length > 0
+        ? input.errorSlice
+        : reason;
+    const boundedErrorSlice = boundDiagnosticErrorSlice(rawErrorSlice, {
+      maxBytes: input.errorSliceMaxBytes ?? DEFAULT_ERROR_SLICE_MAX_BYTES
+    });
 
     return this.#db.withTransaction(async (tx) => {
       const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
@@ -607,8 +775,10 @@ export class WorkflowEngine {
           taskRunId: attempt.taskRunId,
           nextTaskState: "Failed",
           nextRunStatus: "failed",
-          ...(input.expectedFromState === "Static Check" ? { staticCheckStatus: "fail" as const } : {}),
-          errorSlice: input.errorSlice ?? reason,
+          ...(persistedStaticCheckStatus !== undefined
+            ? { staticCheckStatus: persistedStaticCheckStatus }
+            : {}),
+          errorSlice: boundedErrorSlice,
           markFinished: true
         },
         tx
@@ -626,6 +796,7 @@ export class WorkflowEngine {
           payload: {
             from_state: input.expectedFromState,
             to_state: "Failed",
+            static_check_status: persistedStaticCheckStatus ?? null,
             failure_reason: reason
           }
         },
@@ -657,6 +828,17 @@ export class WorkflowEngine {
           "Failed",
           tx
         );
+        if (failedAttempt.specRevisionId !== task.specRevisionId) {
+          throw new WorkflowError(
+            "WF_STALE_SPEC_REVISION",
+            `Failed attempt "${failedAttempt.id}" belongs to spec revision "${failedAttempt.specRevisionId}", not "${task.specRevisionId}".`,
+            {
+              taskId: task.id,
+              attemptId: failedAttempt.id,
+              specRevisionId: task.specRevisionId
+            }
+          );
+        }
 
         let decision: RetryPolicyDecision;
         if (input.forceBlockReason !== undefined && input.forceBlockReason.trim().length > 0) {
@@ -692,6 +874,7 @@ export class WorkflowEngine {
             maxCompileRetries: task.compileRetries,
             maxTokens: task.maxTokens,
             maxTurns: task.maxTurns,
+            staticCheckStatus: task.staticCheckStatus,
             ...(input.tokensUsed !== undefined ? { tokensUsed: input.tokensUsed } : {}),
             ...(input.turnsUsed !== undefined ? { turnsUsed: input.turnsUsed } : {}),
             ...(input.recoverable !== undefined ? { recoverable: input.recoverable } : {})
@@ -722,6 +905,15 @@ export class WorkflowEngine {
             );
           }
 
+          // Copy ONLY the bounded, secret-redacted diagnostic slice from the immediately
+          // preceding failed attempt on this same task & spec revision (H-02).
+          const inheritedErrorSlice =
+            failedAttempt.errorSlice !== null && failedAttempt.errorSlice.trim().length > 0
+              ? boundDiagnosticErrorSlice(failedAttempt.errorSlice, {
+                  maxBytes: input.errorSliceMaxBytes ?? DEFAULT_ERROR_SLICE_MAX_BYTES
+                })
+              : null;
+
           const newAttempt = await this.#repos.tasks.createTaskAttempt(
             {
               taskRunId: failedAttempt.taskRunId,
@@ -730,6 +922,7 @@ export class WorkflowEngine {
               attemptKind: "compile_retry",
               state: "Ready",
               idempotencyKey: input.retryAttemptIdempotencyKey,
+              errorSlice: inheritedErrorSlice,
               beforeTaskRef: input.beforeTaskRef ?? failedAttempt.beforeTaskRef
             },
             tx
@@ -765,6 +958,7 @@ export class WorkflowEngine {
                 to_state: "Ready",
                 previous_attempt_id: failedAttempt.id,
                 new_attempt_id: newAttempt.id,
+                has_error_slice: inheritedErrorSlice !== null,
                 reason: decision.reason
               }
             },
@@ -803,6 +997,7 @@ export class WorkflowEngine {
               from_state: "Failed",
               to_state: "Blocked",
               failed_attempt_id: failedAttempt.id,
+              static_check_status: task.staticCheckStatus,
               reason: decision.reason
             }
           },

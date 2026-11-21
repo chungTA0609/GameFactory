@@ -20,6 +20,7 @@ export type {
   MergeFeatureBranchResult,
   PrepareTaskWorktreeInput,
   PrepareTaskWorktreeResult,
+  ReconcileCommittedTaskShaInput,
   RemoveSlotWorktreeInput,
   RollbackFailedTaskInput,
   RollbackFailedTaskResult,
@@ -49,4 +50,7 @@ export {
   WindowsWorktreeLivenessVerifier
 } from "./process-guard.js";
 
-export { FixedWorktreeManager } from "./manager.js";
+export {
+  FixedWorktreeManager,
+  resolveUnityProjectRelativePath
+} from "./manager.js";

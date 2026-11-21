@@ -42,6 +42,8 @@ export interface RetryBudgetSnapshot {
   readonly turnsUsed?: number;
   readonly maxTurns: number;
   readonly recoverable?: boolean;
+  /** When "blocked" (environment/verification/lease blocker), automatic compile retries are forbidden. */
+  readonly staticCheckStatus?: StaticCheckStatus | null;
 }
 
 export interface RetryPolicyDecision {
@@ -125,6 +127,15 @@ export interface EnterStaticCheckInput {
   readonly actor: string;
 }
 
+export interface RecordStaticCheckPassInput {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly expectedSpecRevisionId: string;
+  readonly actor: string;
+  readonly staticCheckStatus: StaticCheckStatus;
+  readonly summary?: string;
+}
+
 export interface CompleteStaticCheckPassInput {
   readonly taskId: string;
   readonly attemptId: string;
@@ -132,6 +143,11 @@ export interface CompleteStaticCheckPassInput {
   readonly actor: string;
   readonly staticCheckStatus: StaticCheckStatus;
   readonly commitSha?: string | null;
+  /**
+   * When true, refuses transitioning from Static Check to Human Review unless a
+   * non-empty Git commit SHA is supplied or already persisted on the attempt.
+   */
+  readonly requireCommittedSha?: boolean;
 }
 
 export interface CompleteStaticCheckPassResult extends TransitionAttemptResult {
@@ -146,6 +162,15 @@ export interface RecordTaskFailureInput {
   readonly actor: string;
   readonly failureReason: string;
   readonly errorSlice?: string | null;
+  /** Optional max UTF-8 bytes for persisted bounded error_slice (defaults to 8192). */
+  readonly errorSliceMaxBytes?: number;
+  /**
+   * Optional persisted Static Check status when recording failure:
+   * - Defaults to "fail" when expectedFromState === "Static Check".
+   * - Use "blocked" for environment/verification/lease blockers so they are never
+   *   misclassified as compiler errors or auto-retried.
+   */
+  readonly staticCheckStatus?: Extract<StaticCheckStatus, "fail" | "blocked">;
 }
 
 export interface ResolveFailedTaskInput {
@@ -161,6 +186,8 @@ export interface ResolveFailedTaskInput {
   readonly recoverable?: boolean;
   readonly forceBlockReason?: string;
   readonly beforeTaskRef?: string | null;
+  /** Optional max UTF-8 bytes for copied compile_retry error_slice (defaults to 8192). */
+  readonly errorSliceMaxBytes?: number;
 }
 
 export interface ResolveFailedTaskResult {

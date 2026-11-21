@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { validateTaskBudgetForReady } from "../config/policy.js";
 import { assertNoSecretsInPromptPayload } from "../config/secrets.js";
+import {
+  boundDiagnosticErrorSlice,
+  DEFAULT_ERROR_SLICE_MAX_BYTES
+} from "../diagnostics/slicer.js";
 import type { FactoryRepositories } from "../repositories/index.js";
 import type { WorkflowEngine } from "../workflow/engine.js";
 import { ContextError } from "./errors.js";
@@ -126,6 +130,37 @@ export class StatelessTaskPacketBuilder {
       );
     }
 
+    // Require the requested attempt to be the latest attempt for this task in an executable state.
+    const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(task.id);
+    if (latestAttempt === undefined || latestAttempt.id !== attempt.id) {
+      throw new ContextError(
+        attempt.attemptKind === "rework" ? "CTX_INVALID_REWORK_LINKAGE" : "CTX_STALE_ATTEMPT",
+        `Attempt "${attempt.id}" (#${attempt.attemptNumber}) is stale for task "${task.taskKey}"; latest attempt is "${latestAttempt?.id ?? "none"}" (#${latestAttempt?.attemptNumber ?? 0}).`,
+        {
+          taskId: task.id,
+          taskKey: task.taskKey,
+          attemptId: attempt.id,
+          sourceReviewActionId: attempt.sourceReviewActionId
+        }
+      );
+    }
+
+    if (
+      (attempt.state !== "Ready" && attempt.state !== "Running") ||
+      (task.currentState !== "Ready" && task.currentState !== "Running")
+    ) {
+      throw new ContextError(
+        attempt.attemptKind === "rework" ? "CTX_INVALID_REWORK_LINKAGE" : "CTX_STALE_ATTEMPT",
+        `Cannot build executable worker packet for "${task.taskKey}": attempt "${attempt.id}" is in state "${attempt.state}" and task is in state "${task.currentState}" (expected "Ready" or "Running").`,
+        {
+          taskId: task.id,
+          taskKey: task.taskKey,
+          attemptId: attempt.id,
+          sourceReviewActionId: attempt.sourceReviewActionId
+        }
+      );
+    }
+
     // 3. Enforce handler budget policy before building any packet.
     const budgetIssues = validateTaskBudgetForReady({
       handler: task.handler,
@@ -143,6 +178,19 @@ export class StatelessTaskPacketBuilder {
 
     // 4. Rework feedback isolation: load ONLY the latest linked review_actions.human_feedback.
     let reworkFeedback: ReworkFeedbackContext | null = null;
+    if (attempt.attemptKind !== "rework" && attempt.sourceReviewActionId !== null) {
+      throw new ContextError(
+        "CTX_INVALID_REWORK_LINKAGE",
+        `Blocked task packet for "${task.taskKey}": non-rework attempt "${attempt.id}" (${attempt.attemptKind}) unexpectedly carries source_review_action_id "${attempt.sourceReviewActionId}".`,
+        {
+          taskId: task.id,
+          taskKey: task.taskKey,
+          attemptId: attempt.id,
+          sourceReviewActionId: attempt.sourceReviewActionId
+        }
+      );
+    }
+
     if (attempt.attemptKind === "rework") {
       if (attempt.sourceReviewActionId === null || attempt.sourceReviewActionId.trim().length === 0) {
         throw new ContextError(
@@ -182,6 +230,39 @@ export class StatelessTaskPacketBuilder {
         throw new ContextError(
           "CTX_INVALID_REWORK_LINKAGE",
           `Blocked rework packet for "${task.taskKey}": review action "${reviewAction.id}" does not match decision="rework", task, and approved spec revision "${input.expectedSpecRevision}".`,
+          {
+            taskId: task.id,
+            taskKey: task.taskKey,
+            attemptId: attempt.id,
+            sourceReviewActionId: reviewAction.id
+          }
+        );
+      }
+
+      const reviewedAttempt = await this.#repos.tasks.getAttemptById(reviewAction.attemptId);
+      if (
+        reviewedAttempt === undefined ||
+        reviewedAttempt.taskId !== task.id ||
+        reviewedAttempt.specRevisionId !== task.specRevisionId ||
+        reviewedAttempt.attemptNumber >= attempt.attemptNumber
+      ) {
+        throw new ContextError(
+          "CTX_INVALID_REWORK_LINKAGE",
+          `Blocked rework packet for "${task.taskKey}": review action "${reviewAction.id}" does not reference a valid preceding attempt for this task and spec revision.`,
+          {
+            taskId: task.id,
+            taskKey: task.taskKey,
+            attemptId: attempt.id,
+            sourceReviewActionId: reviewAction.id
+          }
+        );
+      }
+
+      const latestReviewAction = await this.#repos.tasks.getLatestReviewActionForTask(task.id);
+      if (latestReviewAction === undefined || latestReviewAction.id !== reviewAction.id) {
+        throw new ContextError(
+          "CTX_INVALID_REWORK_LINKAGE",
+          `Blocked rework packet for "${task.taskKey}": originating review action "${reviewAction.id}" has been superseded by newer review action "${latestReviewAction?.id ?? "none"}".`,
           {
             taskId: task.id,
             taskKey: task.taskKey,
@@ -252,6 +333,16 @@ export class StatelessTaskPacketBuilder {
       unityEditorVersion: input.unityEditorVersion
     });
 
+    const boundedErrorSlice =
+      attempt.attemptKind === "compile_retry" &&
+      attempt.errorSlice !== null &&
+      attempt.errorSlice.trim().length > 0
+        ? boundDiagnosticErrorSlice(attempt.errorSlice, {
+            maxBytes: input.errorSliceMaxBytes ?? DEFAULT_ERROR_SLICE_MAX_BYTES,
+            redactSecrets: false
+          })
+        : null;
+
     const unsignedPacket: Omit<StatelessTaskPacket, "packetHash"> = {
       packetSchemaVersion: TASK_PACKET_SCHEMA_VERSION,
       sessionMode: "fresh_stateless_session",
@@ -287,7 +378,7 @@ export class StatelessTaskPacketBuilder {
         })),
       fileSlices,
       reworkFeedback,
-      errorSlice: attempt.attemptKind === "compile_retry" ? attempt.errorSlice : null,
+      errorSlice: boundedErrorSlice,
       outputContract: {
         editFormat: "localized_diff_or_unity_editor_builder",
         forbidDirectUnityYamlEdits: true,

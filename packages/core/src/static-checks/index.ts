@@ -8,6 +8,7 @@ export {
   STATIC_CHECK_RESULT_SCHEMA_VERSION,
   type CommandProcessRunner,
   type CsprojCoverageAnalysis,
+  type CsprojProjectCoverage,
   type OverallStaticCheckOutcome,
   type ProcessExecutionOutput,
   type StaticCheckRunInput,

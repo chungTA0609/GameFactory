@@ -20,6 +20,7 @@ export type {
   PatchPolicyThresholds,
   PatchValidationInput,
   PatchValidationResult,
+  ScopeRuleMatchKind,
   TextPatchFileInput,
   TrustedUnityOperationKind,
   TrustedUnityOperationReceipt,

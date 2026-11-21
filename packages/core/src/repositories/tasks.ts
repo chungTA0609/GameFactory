@@ -361,6 +361,17 @@ export class TaskPersistenceRepository {
     executor?: SqlExecutor
   ): Promise<TaskAttemptRecord> {
     const attemptId = input.id ?? randomUUID();
+    const normalizedErrorSlice =
+      input.errorSlice !== undefined && input.errorSlice !== null && input.errorSlice.trim().length > 0
+        ? input.errorSlice
+        : null;
+
+    if (input.attemptKind !== "compile_retry" && normalizedErrorSlice !== null) {
+      throw new RepositoryError(
+        "DB_INVALID_INPUT",
+        `errorSlice can only be seeded when creating a "compile_retry" attempt (received attemptKind="${input.attemptKind}").`
+      );
+    }
 
     return this.#runInTx(executor, async (tx) => {
       const taskCheck = await tx.query<{ id: string }>(
@@ -382,9 +393,9 @@ export class TaskPersistenceRepository {
         INSERT INTO task_attempts (
           id, task_run_id, task_id, spec_revision_id, attempt_number,
           attempt_kind, state, idempotency_key, human_feedback,
-          source_review_action_id, before_task_ref
+          source_review_action_id, error_slice, before_task_ref
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         RETURNING *
         `,
         [
@@ -398,6 +409,7 @@ export class TaskPersistenceRepository {
           input.idempotencyKey,
           input.humanFeedback ?? null,
           input.sourceReviewActionId ?? null,
+          normalizedErrorSlice,
           input.beforeTaskRef ?? null
         ]
       );
@@ -717,5 +729,29 @@ export class TaskPersistenceRepository {
       [taskId]
     );
     return result.rows.map(mapReviewActionRow);
+  }
+
+  /**
+   * Returns only the single latest review action for a task, ordered deterministically
+   * by reviewed attempt_number DESC, created_at DESC, id DESC so callers can verify
+   * that a rework attempt's source_review_action_id has not been superseded without
+   * loading historical review threads.
+   */
+  public async getLatestReviewActionForTask(
+    taskId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<ReviewActionRecord | undefined> {
+    const result = await executor.query<ReviewActionRow>(
+      `
+      SELECT ra.*
+      FROM review_actions ra
+      JOIN task_attempts ta ON ta.id = ra.attempt_id
+      WHERE ra.task_id = $1
+      ORDER BY ta.attempt_number DESC, ra.created_at DESC, ra.id DESC
+      LIMIT 1
+      `,
+      [taskId]
+    );
+    return result.rows[0] !== undefined ? mapReviewActionRow(result.rows[0]) : undefined;
   }
 }

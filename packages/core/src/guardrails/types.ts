@@ -66,9 +66,12 @@ export interface GuardrailPolicyConfig {
   readonly patchPolicy: PatchPolicyThresholds;
 }
 
+export type ScopeRuleMatchKind = "exact_file" | "directory_prefix" | "glob";
+
 export interface CompiledScopeRule {
   readonly raw: string;
   readonly normalized: string;
+  readonly matchKind: ScopeRuleMatchKind;
   readonly hasWildcard: boolean;
   readonly staticPrefixSegments: readonly string[];
   readonly segments: readonly string[];

@@ -12,9 +12,27 @@ import {
   DEFAULT_SLOT_RESOURCE_TYPE,
   type LeaseClaimToken,
   type LeaseFencingGuard,
+  type LeaseHeartbeatHandle,
   type LeaseRecoveryResult,
-  type SlotLivenessVerifier
+  type SlotLivenessVerifier,
+  type StartLeaseHeartbeatOptions
 } from "./types.js";
+
+/**
+ * Computes a deterministic renewal interval strictly shorter than `ttlMs`
+ * (one-third of TTL capped at 60 seconds, giving multiple renewals before expiry).
+ */
+export function computeSafeLeaseHeartbeatIntervalMs(ttlMs: number): number {
+  if (!Number.isInteger(ttlMs) || ttlMs < 2) {
+    throw new SchedulerError(
+      "SCH_INVALID_INPUT",
+      `Lease ttlMs must be an integer >= 2 ms to compute a safe heartbeat interval (received ${String(ttlMs)}).`
+    );
+  }
+  const third = Math.floor(ttlMs / 3);
+  const bounded = Math.min(Math.max(third, 1), 60_000);
+  return Math.min(bounded, ttlMs - 1);
+}
 
 export interface AcquireSlotLeaseInput {
   readonly projectId: string;
@@ -213,13 +231,50 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
       leaseId: claim.leaseId,
       holderId: claim.holderId,
       fencingToken: claim.fencingToken,
+      slotId: claim.slotId,
+      taskId: claim.taskId,
+      attemptId: claim.attemptId,
       ttlMs
     });
 
     if (renewed === undefined) {
+      const current = await this.#repos.telemetryLeases.getLeaseById(claim.leaseId);
+      if (current !== undefined && (current.status === "recovery_blocked" || current.status === "expired")) {
+        throw new SchedulerError(
+          "SCH_LEASE_EXPIRED",
+          `Cannot renew lease "${claim.leaseId}" (holder=${claim.holderId}, slot=${claim.slotId}, token=${claim.fencingToken}): lease status is "${current.status}".`,
+          {
+            leaseId: claim.leaseId,
+            slotId: claim.slotId,
+            fencingToken: claim.fencingToken,
+            taskId: claim.taskId,
+            attemptId: claim.attemptId
+          }
+        );
+      }
       throw new SchedulerError(
         "SCH_STALE_LEASE_FENCING",
-        `Cannot renew lease "${claim.leaseId}" (holder=${claim.holderId}, token=${claim.fencingToken}): lease expired, released, or fenced out.`,
+        `Cannot renew lease "${claim.leaseId}" (holder=${claim.holderId}, slot=${claim.slotId}, token=${claim.fencingToken}): lease expired, released, or ownership/fencing mismatch.`,
+        {
+          leaseId: claim.leaseId,
+          slotId: claim.slotId,
+          fencingToken: claim.fencingToken,
+          taskId: claim.taskId,
+          attemptId: claim.attemptId
+        }
+      );
+    }
+
+    if (
+      renewed.holderId !== claim.holderId ||
+      renewed.slotId !== claim.slotId ||
+      renewed.taskId !== claim.taskId ||
+      renewed.attemptId !== claim.attemptId ||
+      renewed.fencingToken !== claim.fencingToken
+    ) {
+      throw new SchedulerError(
+        "SCH_STALE_LEASE_FENCING",
+        `Renewed lease "${claim.leaseId}" ownership metadata diverged from claimed token; aborting execution.`,
         {
           leaseId: claim.leaseId,
           slotId: claim.slotId,
@@ -231,6 +286,160 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
     }
 
     return renewed;
+  }
+
+  /**
+   * Starts a non-overlapping deterministic lease renewal heartbeat for a claimed slot.
+   * - Validates holder, slot, task, attempt, and fencing token on every renewal.
+   * - Stops cleanly via `await handle.stop()` (awaiting any in-flight renewal so release never races).
+   * - On renewal failure, aborts `handle.signal` immediately and stops scheduling renewals.
+   */
+  public startLeaseHeartbeat(
+    claim: LeaseClaimToken,
+    options: StartLeaseHeartbeatOptions
+  ): LeaseHeartbeatHandle {
+    if (!Number.isInteger(options.ttlMs) || options.ttlMs < 2) {
+      throw new SchedulerError(
+        "SCH_INVALID_INPUT",
+        `Heartbeat ttlMs must be an integer >= 2 ms (received ${String(options.ttlMs)}).`,
+        {
+          leaseId: claim.leaseId,
+          slotId: claim.slotId,
+          taskId: claim.taskId,
+          attemptId: claim.attemptId
+        }
+      );
+    }
+
+    const intervalMs =
+      options.intervalMs ?? computeSafeLeaseHeartbeatIntervalMs(options.ttlMs);
+    if (!Number.isInteger(intervalMs) || intervalMs <= 0 || intervalMs >= options.ttlMs) {
+      throw new SchedulerError(
+        "SCH_INVALID_INPUT",
+        `Heartbeat intervalMs (${String(intervalMs)}) must be a positive integer strictly less than ttlMs (${String(options.ttlMs)}).`,
+        {
+          leaseId: claim.leaseId,
+          slotId: claim.slotId,
+          taskId: claim.taskId,
+          attemptId: claim.attemptId
+        }
+      );
+    }
+
+    const abortController = new AbortController();
+    let currentClaim: LeaseClaimToken = claim;
+    let renewalCount = 0;
+    let stopped = false;
+    let failed = false;
+    let failureError: Error | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight: Promise<void> | null = null;
+
+    const scheduleNext = (): void => {
+      if (stopped || failed) {
+        return;
+      }
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (stopped || failed) {
+          return;
+        }
+        inFlight = runTick();
+      }, intervalMs);
+      timer.unref?.();
+    };
+
+    const runTick = async (): Promise<void> => {
+      try {
+        const renewed = await this.renewClaimedLease(currentClaim, options.ttlMs);
+        currentClaim = {
+          ...currentClaim,
+          expiresAt: renewed.expiresAt
+        };
+        renewalCount += 1;
+        if (!stopped && !failed) {
+          scheduleNext();
+        }
+      } catch (error) {
+        if (stopped) {
+          return;
+        }
+        const err =
+          error instanceof Error
+            ? error
+            : new SchedulerError(
+                "SCH_STALE_LEASE_FENCING",
+                `Lease heartbeat renewal failed: ${String(error)}`,
+                {
+                  leaseId: currentClaim.leaseId,
+                  slotId: currentClaim.slotId,
+                  fencingToken: currentClaim.fencingToken,
+                  taskId: currentClaim.taskId,
+                  attemptId: currentClaim.attemptId
+                }
+              );
+        failed = true;
+        failureError = err;
+        if (!abortController.signal.aborted) {
+          abortController.abort(err);
+        }
+        try {
+          options.onRenewalFailure?.(err, currentClaim);
+        } catch {
+          // Never allow observer errors to leave heartbeat state inconsistent.
+        }
+      } finally {
+        inFlight = null;
+      }
+    };
+
+    scheduleNext();
+
+    return {
+      signal: abortController.signal,
+      ttlMs: options.ttlMs,
+      intervalMs,
+      get currentClaim(): LeaseClaimToken {
+        return currentClaim;
+      },
+      get renewalCount(): number {
+        return renewalCount;
+      },
+      get failed(): boolean {
+        return failed;
+      },
+      get failureError(): Error | null {
+        return failureError;
+      },
+      assertHealthy(): void {
+        if (failed) {
+          throw (
+            failureError ??
+            new SchedulerError(
+              "SCH_STALE_LEASE_FENCING",
+              `Lease "${currentClaim.leaseId}" heartbeat failed; refusing further execution.`,
+              {
+                leaseId: currentClaim.leaseId,
+                slotId: currentClaim.slotId,
+                fencingToken: currentClaim.fencingToken,
+                taskId: currentClaim.taskId,
+                attemptId: currentClaim.attemptId
+              }
+            )
+          );
+        }
+      },
+      async stop(): Promise<void> {
+        stopped = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (inFlight !== null) {
+          await inFlight;
+        }
+      }
+    };
   }
 
   /**

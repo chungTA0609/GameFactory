@@ -6,4 +6,9 @@ export type {
   ExtractedDiagnostic
 } from "./types.js";
 
-export { extractBoundedDiagnostics } from "./slicer.js";
+export {
+  boundDiagnosticErrorSlice,
+  DEFAULT_ERROR_SLICE_MAX_BYTES,
+  extractBoundedDiagnostics,
+  truncateUtf8ToMaxBytes
+} from "./slicer.js";

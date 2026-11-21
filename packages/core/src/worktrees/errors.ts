@@ -11,6 +11,8 @@ export type WorktreeErrorCode =
   | "WT_BEFORE_REF_MISSING"
   | "WT_ROLLBACK_PRECONDITION_FAILED"
   | "WT_STATIC_CHECK_REQUIRED"
+  | "WT_DUPLICATE_COMMIT"
+  | "WT_COMMIT_PERSISTENCE_FAILED"
   | "WT_EXCLUDED_CACHE_PATH"
   | "WT_GUARDRAIL_REJECTED"
   | "WT_MERGE_APPROVAL_REQUIRED"
@@ -25,6 +27,7 @@ export interface WorktreeErrorDetails {
   readonly taskId?: string;
   readonly attemptId?: string;
   readonly beforeTaskRef?: string;
+  readonly commitSha?: string;
   readonly exitCode?: number | null;
   readonly conflictedFiles?: readonly string[];
   readonly blockedPaths?: readonly string[];

@@ -106,6 +106,10 @@ export class DagScheduler {
     return this.#slotIds;
   }
 
+  public get defaultLeaseTtlMs(): number {
+    return this.#defaultLeaseTtlMs;
+  }
+
   async #loadAndValidateApprovedRevision(input: {
     readonly projectId: string;
     readonly featureRecordId: string;

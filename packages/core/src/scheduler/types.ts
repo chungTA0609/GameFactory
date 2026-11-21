@@ -54,6 +54,30 @@ export interface LeaseFencingGuard {
   ): Promise<{ readonly lease: ResourceLeaseRecord; readonly alreadyReleased: boolean }>;
 }
 
+export interface StartLeaseHeartbeatOptions {
+  /** Lease TTL in milliseconds requested on each renewal (must be positive integer). */
+  readonly ttlMs: number;
+  /** Optional renewal interval in milliseconds (must be strictly less than ttlMs). */
+  readonly intervalMs?: number;
+  /** Optional callback invoked immediately if renewal fails or fencing is lost. */
+  readonly onRenewalFailure?: (error: Error, claim: LeaseClaimToken) => void;
+}
+
+export interface LeaseHeartbeatHandle {
+  /** Aborts immediately when lease renewal fails or fencing is lost so active work (e.g. Unity) can stop/isolate. */
+  readonly signal: AbortSignal;
+  readonly ttlMs: number;
+  readonly intervalMs: number;
+  readonly currentClaim: LeaseClaimToken;
+  readonly renewalCount: number;
+  readonly failed: boolean;
+  readonly failureError: Error | null;
+  /** Throws `failureError` if lease renewal has failed; no-op while healthy. */
+  assertHealthy(): void;
+  /** Stops future renewals and awaits any in-flight renewal so release never races renewal. */
+  stop(): Promise<void>;
+}
+
 /**
  * Pluggable safety probe used by FCT-P0-07 / FCT-P1-03 to prove that an expired
  * lease's previous owner process and Unity.exe are no longer alive before clearing
