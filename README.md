@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-07` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, PostgreSQL schema/migrations/repositories, deterministic state machine & human approval guards, DAG scheduler with fenced resource leases, and fixed Git worktree manager with Unity `Library/` cache guards). Operational runtime commands (`doctor`, guardrails, context packets, budget/diagnostics, static-check runner, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-01` through `FCT-P0-12` (Phase P0 Foundation codebase complete pending human review/commit of `FCT-P0-08`–`FCT-P0-12` and live target-machine `factory doctor`/PostgreSQL verification: monorepo boundaries, configuration/policy loader, runtime JSON Schemas/validators, PostgreSQL migrations `0001`–`0003` & repositories, state machine & human approval guards, DAG scheduler & fenced leases, fixed Git worktree manager, scope/diff guardrails & Unity provenance, minimal context indexing & stateless task packets, LLM budgets/retries & diagnostic slicing, Static Check runner contract, and zero-LLM operational CLI with real `factory doctor`). LLM worker adapters and Unity C# Editor Builders begin in Phase P1.
 
 ## Source of Truth Documents
 
@@ -135,6 +135,41 @@ MVP single-slot worktree lifecycle management lives in `packages/core/src/worktr
 - **Option A feature branch (`FixedWorktreeManager`):** Manages one persistent secondary worktree (`slot-1`) and one `feat/<feature-id>` branch per feature; records `before_task_ref = HEAD` before each task, inherits prior Static-Check-PASS commits sequentially with no per-task branch/merge, and preserves Unity's gitignored `Library/` cache across branch switches and rollbacks.
 - **Process, lease & diff safety guards:** Uses `WindowsUnityProcessDetector` / `WindowsWorktreeLivenessVerifier` (implementing P0-06 `SlotLivenessVerifier`) plus P0-06 `LeaseFencingGuard` to refuse `checkout`/`switch`/`reset`/remove/merge whenever the tree is dirty, `Unity.exe` is active (or probe is unreliable), or a lease is active/recovery-blocked.
 - **Commit, rollback & feature merge gates:** Exposes `commitVerifiedTaskChanges` (requiring persisted Static Check PASS, excluding `Library/`/secrets while allowing Unity `.meta`/source, and accepting an `FCT-P0-08` `CommitGuardrailHook`), non-destructive `rollbackFailedTaskToBeforeRef` (preserving diff/status to `.recovery-diffs/` before resetting without `-x`), and approval-gated `mergeFeatureBranchIntoBase` (yielding `status: "blocked"` on conflict).
+
+## Scope Allowlists, Diff Guardrails & Commit Policy (`FCT-P0-08`)
+
+Deterministic path canonicalization, Git diff/untracked inspection, localized text patch validation, Unity provenance verification, and guarded commit coordination live in `packages/core/src/guardrails/` (exported from `@game-factory/core`) with policy template [`guardrails.policy.example.yaml`](guardrails.policy.example.yaml):
+
+- **Canonical path & symlink/reparse guards (`compileScopeAllowlist`, `verifyCandidatePathInWorktree`):** Rejects path traversal, absolute/UNC/drive paths, overbroad wildcards (`*`, `**`, `Assets/**`), symlinks/NTFS junctions/reparse points via `lstatSync` + `realpathSync.native` ancestor walking, secrets, and Unity/build/IDE caches (`Library/`, `Temp/`, `Obj/`, `Logs/`, `UserSettings/`, `Build/`, `Builds/`, `node_modules/`, `.git/`).
+- **Verifiable Unity provenance (`TrustedUnityProvenanceAuthority`, ADR-08):** Unconditionally blocks direct text/YAML edits to `.unity`, `.prefab`, and `.meta` files; accepts Unity-generated serialized outputs only when backed by a Control-Plane HMAC-SHA256 signed `TrustedUnityOperationReceipt` (`unityExitCode === 0`) whose recorded SHA-256 matches the live bytes on disk.
+- **Localized text/C# patch validation & guarded commits (`validateTextPatch`, `ScopeDiffGuardrails`, `GuardrailCommitHook`, `GuardedCommitPolicy`):** Rejects diff header spoofing, binary/secret patch content, and unnecessary full-file rewrites on existing C#/text files (ADR-10); inspects NUL-delimited Git status/diff including untracked files and pre-staged index isolation (`-z`, `--no-renames`); persists rejection/pass evidence to `audit_events`; and coordinates verified runtime commits with `FixedWorktreeManager` only after persisted Static Check PASS.
+
+## Context Indexing & Stateless Task Packets (`FCT-P0-09`)
+
+Scoped file/signature indexing and stateless task packet construction live in `packages/core/src/context/`:
+
+- **Scoped indexing & hash invalidation (`ScopedContextIndexer`, `extractInterfaceSignatures`):** Reads only files allowed by `task.scope`, computes SHA-256 content hashes and C#/`.asmdef` signatures, and invalidates cached indexes automatically on any file hash, policy version, Unity version, or spec revision change.
+- **Stateless task packets & rework isolation (`StatelessTaskPacketBuilder`):** Verifies immutable spec approval before building, specifies `sessionMode: "fresh_stateless_session"`, attaches stable prompt-prefix metadata (`buildStablePromptPrefixMetadata`), blocks secret leakage, and for rework attempts loads **only** the single latest linked `human_feedback` via `source_review_action_id` (blocking on missing or mismatched linkage).
+
+## LLM Budgets, Bounded Retries & Diagnostic Slicing (`FCT-P0-10`)
+
+Hard budget policy accounting, bounded 1–2 compile retries, and byte-capped error slicing live in `packages/core/src/budget/`, `packages/core/src/diagnostics/`, and forward migration [`migrations/0003_nullable_usage_metrics.sql`](migrations/0003_nullable_usage_metrics.sql):
+
+- **Budgets & unknown provider metrics (`evaluatePreCallBudget`, `BudgetRetryCoordinator`):** Enforces positive `max_tokens`/`max_turns` for LLM handlers and 0 LLM turns for deterministic handlers, preserves known vs `unknown` (`NULL`) provider token metrics, documents post-call provider usage nuance, and delegates retry/block transitions strictly through `WorkflowEngine.resolveFailedTask`.
+- **Bounded diagnostic slicing (`extractBoundedDiagnostics`):** Extracts structured C#/MSBuild/Unity error diagnostics and narrow stack traces capped by UTF-8 bytes and redacted for secrets, never forwarding full `Editor.log` or raw stdout/stderr to LLM workers.
+
+## Static Check Runner Contract (`FCT-P0-12`)
+
+Zero-LLM static check orchestration lives in `packages/core/src/static-checks/`:
+
+- **Ordered deterministic stages (`StaticCheckRunner`, `analyzeUnityCsprojCoverage`, `UnityBatchmodeCliHook`):** Executes `scope_diff_guardrails` → `roslyn_precheck` → decisive `unity_batchmode_compile`. Detects Unity-generated `.csproj` explicit `<Compile Include="..." />` omissions and missing Unity references/asmdefs so Roslyn marks `PARTIAL` or `NOT_APPLICABLE` (never a false full `PASS`), and reports `BLOCKED`/`NOT_VERIFIED` if authoritative Unity compilation is unavailable.
+
+## Zero-LLM Control Plane CLI & `factory doctor` (`FCT-P0-11`)
+
+Operational CLI commands live in `apps/cli/` and are documented in [`docs/cli-usage.md`](docs/cli-usage.md):
+
+- **Commands:** `factory help`, `version`, `boundaries`, `doctor`, `db migrate`, `project init`, `tasks import`, `tasks list`, `status`, `spec approve`, `run deterministic`, and minimal `review --decision approve|rework|block`.
+- **Truthful target diagnostics (`factory doctor`):** Invokes real `Unity.exe -batchmode -quit -projectPath <path> -logFile <temp-log>` and performs a real JSON-RPC 2.0 Antigravity MCP `initialize` handshake (plus PostgreSQL, Git, dotnet, and Android checks), surfacing missing dependencies as `BLOCKED` or `NOT_VERIFIED`.
 
 ## Line-Ending Policy (`.gitattributes`)
 

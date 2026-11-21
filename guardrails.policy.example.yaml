@@ -1,0 +1,61 @@
+# Mobile Game Agent Factory — Scope & Diff Guardrails Policy Example (FCT-P0-08)
+#
+# Copy to `guardrails.policy.yaml` if customizing project-level path boundaries.
+# Mandatory safety invariants remain non-overridable in code:
+# - No path traversal, symlinks, Windows junctions, or reparse points
+# - No secrets (.env*, *.keystore, *.jks, *.p12, *.pem, *.key, credentials.*)
+# - No Unity/build/IDE caches (Library/, Temp/, Obj/, Logs/, UserSettings/, Build/, Builds/, node_modules/, .git/)
+# - No direct text/YAML patches to .unity, .prefab, or .meta files (ADR-08)
+# - No uncontrolled root wildcards (*, **, Assets/**)
+
+schemaVersion: "1.0"
+
+# Minimum explicit directory segments required before any wildcard (* or **).
+minWildcardPrefixSegments: 2
+
+# Global repository allowlist bounding every task's scope allowlist.
+# Note: .unity, .prefab, and .meta outputs inside Assets/Scenes/** or Assets/Prefabs/**
+# still require a Control-Plane signed TrustedUnityOperationReceipt (never worker YAML edits).
+globalAllowlist:
+  - "Assets/Scripts/**"
+  - "Assets/Editor/**"
+  - "Assets/Art/**"
+  - "Assets/Audio/**"
+  - "Assets/UI/**"
+  - "Assets/Shaders/**"
+  - "Assets/Resources/**"
+  - "Assets/Prefabs/**"
+  - "Assets/Scenes/**"
+  - "Packages/manifest.json"
+  - "Packages/packages-lock.json"
+
+# Additional project-specific denied paths layered above mandatory cache/secret denylists.
+additionalDenylist:
+  - "ProjectSettings/ProjectVersion.txt"
+  - "factory.config.yaml"
+  - ".env"
+  - ".env.*"
+
+# Localized text/C# patch constraints (ADR-10: prefer narrow diffs over full-file rewrites).
+patchPolicy:
+  maxPatchBytes: 262144
+  maxFilesPerPatch: 50
+  maxChangedLinesPerFile: 400
+  fullFileRewriteMinLines: 40
+  maxDeletedLineRatioForExistingFile: 0.9
+  allowedTextPatchExtensions:
+    - ".cs"
+    - ".asmdef"
+    - ".asmref"
+    - ".shader"
+    - ".compute"
+    - ".hlsl"
+    - ".cginc"
+    - ".uss"
+    - ".uxml"
+    - ".json"
+    - ".txt"
+    - ".md"
+    - ".xml"
+    - ".yaml"
+    - ".yml"

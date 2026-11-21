@@ -9,6 +9,12 @@ const FORBIDDEN_SEGMENT_NAMES = new Set([
   "library",
   "temp",
   "obj",
+  "logs",
+  "usersettings",
+  "memorycaptures",
+  "recordings",
+  "build",
+  "builds",
   "node_modules"
 ]);
 

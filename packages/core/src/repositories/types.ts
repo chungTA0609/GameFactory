@@ -367,9 +367,12 @@ export interface ToolUsageRecord {
   readonly provider: string | null;
   readonly model: string | null;
   readonly toolName: string | null;
-  readonly inputTokens: number;
-  readonly cachedInputTokens: number;
-  readonly outputTokens: number;
+  /** Measured input tokens when exposed by provider, or null when unknown/unavailable. */
+  readonly inputTokens: number | null;
+  /** Measured cached input tokens when exposed by provider, or null when unknown/unavailable. */
+  readonly cachedInputTokens: number | null;
+  /** Measured output tokens when exposed by provider, or null when unknown/unavailable. */
+  readonly outputTokens: number | null;
   readonly turnsUsed: number;
   readonly estimatedCostUsd: string | null;
   readonly executionStatus: ToolExecutionStatus;
@@ -390,9 +393,12 @@ export interface RecordToolUsageInput {
   readonly provider?: string | null;
   readonly model?: string | null;
   readonly toolName?: string | null;
-  readonly inputTokens?: number;
-  readonly cachedInputTokens?: number;
-  readonly outputTokens?: number;
+  /** Pass null (or omit for costCategory="llm") when provider does not report input tokens. */
+  readonly inputTokens?: number | null;
+  /** Pass null (or omit for costCategory="llm") when provider does not report cached input tokens. */
+  readonly cachedInputTokens?: number | null;
+  /** Pass null (or omit for costCategory="llm") when provider does not report output tokens. */
+  readonly outputTokens?: number | null;
   readonly turnsUsed?: number;
   readonly estimatedCostUsd?: number | null;
   readonly executionStatus: ToolExecutionStatus;

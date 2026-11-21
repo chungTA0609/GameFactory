@@ -1,0 +1,60 @@
+export {
+  GuardrailError,
+  type GuardrailErrorCode,
+  type GuardrailErrorDetails
+} from "./errors.js";
+
+export type {
+  CanonicalPathCheckResult,
+  CompiledScopeRule,
+  GuardedCommitInput,
+  GuardedCommitResult,
+  GuardrailEvaluationInput,
+  GuardrailEvaluationResult,
+  GuardrailEvidenceRecord,
+  GuardrailPolicyConfig,
+  GuardrailViolation,
+  GuardrailViolationCode,
+  IssueTrustedUnityReceiptInput,
+  PatchFileStats,
+  PatchPolicyThresholds,
+  PatchValidationInput,
+  PatchValidationResult,
+  TextPatchFileInput,
+  TrustedUnityOperationKind,
+  TrustedUnityOperationReceipt,
+  TrustedUnityOutputEntry,
+  UnityOutputChangeKind,
+  WorktreeDiffInspection
+} from "./types.js";
+
+export {
+  createGuardrailPolicy,
+  DEFAULT_ALLOWED_TEXT_PATCH_EXTENSIONS,
+  DEFAULT_GUARDRAIL_POLICY,
+  DEFAULT_PATCH_POLICY,
+  loadGuardrailPolicyFromYaml,
+  MANDATORY_EXCLUDED_BUILD_OR_IDE_FILE_PATTERNS,
+  MANDATORY_EXCLUDED_DIRECTORY_SEGMENTS,
+  MANDATORY_SECRET_DIRECTORY_SEGMENTS,
+  MANDATORY_SECRET_FILE_PATTERNS,
+  UNITY_META_FILE_PATTERN,
+  UNITY_SERIALIZED_YAML_PATTERN
+} from "./policy.js";
+
+export {
+  compileDenylistPatterns,
+  compileScopeAllowlist,
+  isUnityMetaPath,
+  isUnitySerializedYamlPath,
+  matchScopeRule,
+  verifyCandidatePathInWorktree
+} from "./path-guard.js";
+
+export { TrustedUnityProvenanceAuthority } from "./unity-provenance.js";
+
+export { validateTextPatch } from "./patch-validator.js";
+
+export { ScopeDiffGuardrails } from "./diff-guardrails.js";
+
+export { GuardedCommitPolicy, GuardrailCommitHook } from "./commit-policy.js";

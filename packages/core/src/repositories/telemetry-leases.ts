@@ -44,9 +44,9 @@ interface ToolUsageRow {
   readonly provider: string | null;
   readonly model: string | null;
   readonly tool_name: string | null;
-  readonly input_tokens: number;
-  readonly cached_input_tokens: number;
-  readonly output_tokens: number;
+  readonly input_tokens: number | null;
+  readonly cached_input_tokens: number | null;
+  readonly output_tokens: number | null;
   readonly turns_used: number;
   readonly estimated_cost_usd: string | null;
   readonly execution_status: ToolExecutionStatus;
@@ -226,6 +226,7 @@ export class AuditUsageLeaseRepository {
     executor: SqlExecutor = this.#db
   ): Promise<ToolUsageRecord> {
     const id = input.id ?? randomUUID();
+    const defaultMissingToken = input.costCategory === "llm" ? null : 0;
     const result = await executor.query<ToolUsageRow>(
       `
       INSERT INTO tool_usage_records (
@@ -254,9 +255,9 @@ export class AuditUsageLeaseRepository {
         input.provider ?? null,
         input.model ?? null,
         input.toolName ?? null,
-        input.inputTokens ?? 0,
-        input.cachedInputTokens ?? 0,
-        input.outputTokens ?? 0,
+        input.inputTokens !== undefined ? input.inputTokens : defaultMissingToken,
+        input.cachedInputTokens !== undefined ? input.cachedInputTokens : defaultMissingToken,
+        input.outputTokens !== undefined ? input.outputTokens : defaultMissingToken,
         input.turnsUsed ?? 0,
         input.estimatedCostUsd ?? null,
         input.executionStatus,
@@ -278,6 +279,17 @@ export class AuditUsageLeaseRepository {
     const result = await executor.query<ToolUsageRow>(
       "SELECT * FROM tool_usage_records WHERE feature_record_id = $1 ORDER BY recorded_at ASC",
       [featureRecordId]
+    );
+    return result.rows.map(mapUsageRow);
+  }
+
+  public async listToolUsageByTask(
+    taskId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ToolUsageRecord[]> {
+    const result = await executor.query<ToolUsageRow>(
+      "SELECT * FROM tool_usage_records WHERE task_id = $1 ORDER BY recorded_at ASC",
+      [taskId]
     );
     return result.rows.map(mapUsageRow);
   }
