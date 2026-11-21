@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -745,6 +745,72 @@ export async function handleTasksListOrStatusCommand(
       expectedSnapshotHash: revision.snapshotHash
     });
 
+    let usageSummary: {
+      readonly llmRecords: number;
+      readonly llmKnownTotalTokens: number;
+      readonly llmHasUnknownTokens: boolean;
+      readonly llmKnownCostUsd: number | null;
+      readonly assetApiRecords: number;
+      readonly assetApiKnownCostUsd: number | null;
+      readonly buildInfraRecords: number;
+      readonly buildInfraKnownCostUsd: number | null;
+    } | null = null;
+    let buildsCount = 0;
+    let artifactsCount = 0;
+    let releaseApprovalsCount = 0;
+
+    if (detailed) {
+      const [usageRecords, builds, artifacts, releaseApprovals] = await Promise.all([
+        ctx.repos.telemetryLeases.listToolUsageByFeature(feature.id),
+        ctx.repos.artifactsRelease.listBuildsByFeature(feature.id).catch(() => []),
+        ctx.repos.artifactsRelease.listArtifactsByFeature(feature.id).catch(() => []),
+        ctx.repos.artifactsRelease.listReleaseApprovalsByFeature(feature.id).catch(() => [])
+      ]);
+
+      const sumCostNullable = (
+        items: readonly { readonly estimatedCostUsd: string | null }[]
+      ): number | null => {
+        let sum = 0;
+        let hasAny = false;
+        for (const item of items) {
+          if (item.estimatedCostUsd !== null) {
+            const parsed = Number(item.estimatedCostUsd);
+            if (Number.isFinite(parsed)) {
+              sum += parsed;
+              hasAny = true;
+            }
+          }
+        }
+        return hasAny ? Number(sum.toFixed(6)) : null;
+      };
+
+      const llmItems = usageRecords.filter((u) => u.costCategory === "llm");
+      const assetItems = usageRecords.filter((u) => u.costCategory === "asset_api");
+      const infraItems = usageRecords.filter((u) => u.costCategory === "build_infra");
+      let llmKnownTotalTokens = 0;
+      let llmHasUnknownTokens = false;
+      for (const item of llmItems) {
+        if (item.inputTokens === null || item.outputTokens === null) {
+          llmHasUnknownTokens = true;
+        }
+        llmKnownTotalTokens += (item.inputTokens ?? 0) + (item.outputTokens ?? 0);
+      }
+
+      usageSummary = {
+        llmRecords: llmItems.length,
+        llmKnownTotalTokens,
+        llmHasUnknownTokens,
+        llmKnownCostUsd: sumCostNullable(llmItems),
+        assetApiRecords: assetItems.length,
+        assetApiKnownCostUsd: sumCostNullable(assetItems),
+        buildInfraRecords: infraItems.length,
+        buildInfraKnownCostUsd: sumCostNullable(infraItems)
+      };
+      buildsCount = builds.length;
+      artifactsCount = artifacts.length;
+      releaseApprovalsCount = releaseApprovals.length;
+    }
+
     const payload = {
       projectKey: project.projectKey,
       featureId: feature.featureId,
@@ -773,6 +839,15 @@ export async function handleTasksListOrStatusCommand(
       eligibleForCompletion: completion.eligibleForCompletion,
       blockingReasons: completion.blockingReasons,
       holdingLeases: leases,
+      ...(detailed
+        ? {
+            usageSummary,
+            buildsCount,
+            artifactsCount,
+            releaseApprovalsCount,
+            llmCallsExecutedForStatus: 0
+          }
+        : {}),
       tasks: tasks.map((t) => ({
         id: t.id,
         taskKey: t.taskKey,
@@ -814,6 +889,8 @@ export async function handleTasksListOrStatusCommand(
           "",
           `Active Spec Revision: ${inspection.activeSpecRevision ?? "none"} (total revisions: ${inspection.revisionHistory.length})`,
           `Holding Leases: ${leases.length} (${leases.map((l) => `${l.slotId}:${l.status}:token=${l.fencingToken}`).join(", ") || "none"})`,
+          `Builds: ${buildsCount} | Product Artifacts: ${artifactsCount} | Release Approvals: ${releaseApprovalsCount}`,
+          `Usage Telemetry (0 LLM calls to read): llm=${usageSummary?.llmRecords ?? 0} rec(s) (${usageSummary?.llmKnownTotalTokens ?? 0} known tokens${usageSummary?.llmHasUnknownTokens ? " + unknown" : ""}, cost=${usageSummary?.llmKnownCostUsd !== null && usageSummary?.llmKnownCostUsd !== undefined ? `$${usageSummary.llmKnownCostUsd}` : "unknown"}), asset_api=${usageSummary?.assetApiRecords ?? 0} (cost=${usageSummary?.assetApiKnownCostUsd !== null && usageSummary?.assetApiKnownCostUsd !== undefined ? `$${usageSummary.assetApiKnownCostUsd}` : "unknown"}), build_infra=${usageSummary?.buildInfraRecords ?? 0} (cost=${usageSummary?.buildInfraKnownCostUsd !== null && usageSummary?.buildInfraKnownCostUsd !== undefined ? `$${usageSummary.buildInfraKnownCostUsd}` : "unknown"})`,
           `Completion Eligible: ${completion.eligibleForCompletion ? "YES" : "NO"}`
         );
         if (inspection.productionBlockers.length > 0) {
@@ -836,29 +913,42 @@ export async function handleTasksListOrStatusCommand(
 
 export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> {
   const taskId = getStringFlag(args, "task");
-  const decision = getStringFlag(args, "decision");
+  const rawDecision = getStringFlag(args, "decision");
   const actor = getStringFlag(args, "actor");
   const note = getStringFlag(args, "note", "review-note");
+  const expectedAttemptId = getStringFlag(args, "attempt");
+  const expectedSpecRevision = getStringFlag(args, "revision");
+  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
   const asJson = getBooleanFlag(args, "json");
+
+  const normalizedDecision =
+    rawDecision === "reject" ? "rework" : rawDecision;
 
   if (
     taskId === undefined ||
-    decision === undefined ||
+    normalizedDecision === undefined ||
     actor === undefined ||
-    (decision !== "approve" && decision !== "rework" && decision !== "block")
+    (normalizedDecision !== "approve" &&
+      normalizedDecision !== "rework" &&
+      normalizedDecision !== "block")
   ) {
     process.stderr.write(
-      'Usage: factory review --task <task-id> --decision <approve|rework|block> --actor <human-actor> [--note "<reason>"]\n'
+      'Usage: factory review --task <task-id> --decision <approve|rework|reject|block> --actor <human-actor> [--attempt <attempt-id>] [--revision <spec-revision>] [--note "<reason>"] [--idempotency-key <key>]\n'
     );
     return 1;
   }
 
-  if ((decision === "rework" || decision === "block") && (note === undefined || note.trim().length === 0)) {
+  if (
+    (normalizedDecision === "rework" || normalizedDecision === "block") &&
+    (note === undefined || note.trim().length === 0)
+  ) {
     process.stderr.write(
-      `ERROR: --decision ${decision} requires a non-empty --note "<reason>" (canonical human_feedback).\n`
+      `ERROR: --decision ${rawDecision} requires a non-empty --note "<reason>" (canonical human_feedback).\n`
     );
     return 1;
   }
+
+  const identityBoundary = "trusted_local_cli_unauthenticated" as const;
 
   return withControlPlaneDb(args, async ({ repos, workflow }) => {
     const task = await repos.tasks.getTaskById(taskId);
@@ -869,14 +959,30 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
     if (revision === undefined) {
       throw new Error(`Spec revision "${task.specRevisionId}" for task "${taskId}" not found.`);
     }
+    if (
+      expectedSpecRevision !== undefined &&
+      revision.specRevision !== expectedSpecRevision
+    ) {
+      throw new Error(
+        `Spec revision mismatch for task "${task.taskKey}": expected "${expectedSpecRevision}", actual "${revision.specRevision}". Refusing stale review decision.`
+      );
+    }
+
     const latestAttempt = await repos.tasks.getLatestAttemptForTask(task.id);
     if (latestAttempt === undefined) {
       throw new Error(`No attempts found for task "${task.taskKey}" (${task.id}).`);
     }
+    if (expectedAttemptId !== undefined && latestAttempt.id !== expectedAttemptId) {
+      throw new Error(
+        `Attempt mismatch for task "${task.taskKey}": requested "${expectedAttemptId}", latest attempt is "${latestAttempt.id}" (#${latestAttempt.attemptNumber}). Refusing stale review decision.`
+      );
+    }
 
-    const reviewKey = `cli:review:${task.id}:${latestAttempt.id}:${decision}:${randomUUID()}`;
+    const reviewKey =
+      explicitIdempotencyKey ??
+      `cli:review:${task.id}:${latestAttempt.id}:${normalizedDecision}:${randomUUID()}`;
 
-    if (decision === "rework") {
+    if (normalizedDecision === "rework") {
       const result = await workflow.rejectTaskForRework({
         taskId: task.id,
         reviewedAttemptId: latestAttempt.id,
@@ -889,19 +995,27 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
         attemptIdempotencyKey: `cli:rework-attempt:${task.id}:${randomUUID()}`
       });
 
-      writeJsonOrText(asJson, result, () =>
+      const payload = {
+        ...result,
+        identityBoundary,
+        releaseSigningAuthorized: false,
+        manualQaChecklistPath: "docs/ANDROID_MANUAL_QA_CHECKLIST.md"
+      };
+      writeJsonOrText(asJson, payload, () =>
         [
           `Recorded Human Review REWORK for task "${task.taskKey}" (${task.id}).`,
+          `  spec_revision:     ${revision.specRevision}`,
           `  review_action_id:  ${result.reviewAction.id}`,
           `  new_attempt_id:    ${result.reworkAttempt.id} (#${result.reworkAttempt.attemptNumber}, state=${result.reworkAttempt.state})`,
           `  source_review_ref: ${result.reworkAttempt.sourceReviewActionId}`,
-          `  human_feedback:    ${result.reworkAttempt.humanFeedback}`
+          `  human_feedback:    ${result.reworkAttempt.humanFeedback}`,
+          `  identity_boundary: ${identityBoundary} (sufficient for local task review; NOT production release signing)`
         ].join("\n")
       );
       return 0;
     }
 
-    if (decision === "approve") {
+    if (normalizedDecision === "approve") {
       const result = await workflow.approveTaskInHumanReview({
         taskId: task.id,
         attemptId: latestAttempt.id,
@@ -913,11 +1027,22 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
         reviewIdempotencyKey: reviewKey
       });
 
-      writeJsonOrText(asJson, result, () =>
+      const payload = {
+        ...result,
+        identityBoundary,
+        releaseSigningAuthorized: false,
+        noteOnReleaseGate:
+          "Task Human Review approval does NOT authorize production release signing (FCT-P2-03 requires separate explicit release approval)."
+      };
+      writeJsonOrText(asJson, payload, () =>
         [
           `Recorded Human Review APPROVE for task "${task.taskKey}" (${task.id}).`,
-          `  review_action_id: ${result.reviewAction.id}`,
-          `  task_state:       ${result.task.currentState}`
+          `  spec_revision:         ${revision.specRevision}`,
+          `  attempt_id:            ${latestAttempt.id} (#${latestAttempt.attemptNumber})`,
+          `  review_action_id:      ${result.reviewAction.id}`,
+          `  task_state:            ${result.task.currentState}`,
+          `  dependency_releasable: ${String(result.dependencyEligibility.dependencyReleasable)} (${result.dependencyEligibility.reviewGateMode})`,
+          `  identity_boundary:     ${identityBoundary} (NOT production release signing approval)`
         ].join("\n")
       );
       return 0;
@@ -934,13 +1059,288 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
       reviewIdempotencyKey: reviewKey
     });
 
-    writeJsonOrText(asJson, result, () =>
+    const payload = {
+      ...result,
+      identityBoundary,
+      releaseSigningAuthorized: false,
+      previousState: task.currentState,
+      newState: result.task.currentState
+    };
+    writeJsonOrText(asJson, payload, () =>
       [
         `Recorded Human Review BLOCK for task "${task.taskKey}" (${task.id}).`,
-        `  review_action_id: ${result.reviewAction.id}`,
-        `  task_state:       ${result.task.currentState}`
+        `  spec_revision:     ${revision.specRevision}`,
+        `  attempt_id:        ${latestAttempt.id} (#${latestAttempt.attemptNumber})`,
+        `  review_action_id:  ${result.reviewAction.id}`,
+        `  state_transition:  ${task.currentState} -> ${result.task.currentState}`,
+        `  reason:            ${note}`,
+        `  identity_boundary: ${identityBoundary}`
       ].join("\n")
     );
+    return 0;
+  });
+}
+
+export async function handleReviewHistoryCommand(args: ParsedCliArgs): Promise<number> {
+  const taskId = getStringFlag(args, "task");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (taskId === undefined) {
+    process.stderr.write("Usage: factory review history --task <task-id> [--json]\n");
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const task = await repos.tasks.getTaskById(taskId);
+    if (task === undefined) {
+      throw new Error(`Task "${taskId}" not found.`);
+    }
+    const [attempts, reviewActions, auditEvents] = await Promise.all([
+      repos.tasks.listAttemptsByTask(task.id),
+      repos.tasks.listReviewActionsByTask(task.id),
+      repos.telemetryLeases.listAuditEventsByTask(task.id)
+    ]);
+
+    const payload = {
+      taskId: task.id,
+      taskKey: task.taskKey,
+      currentState: task.currentState,
+      attempts,
+      reviewActions,
+      auditEvents
+    };
+
+    writeJsonOrText(asJson, payload, () => {
+      const lines = [
+        `Immutable Review & Attempt History for ${task.taskKey} (${task.id}, state=${task.currentState})`,
+        "",
+        `Attempts (${attempts.length}):`
+      ];
+      for (const a of attempts) {
+        lines.push(
+          `  #${a.attemptNumber} [${a.attemptKind}] state=${a.state} id=${a.id} commit=${a.commitSha ?? "none"} feedback=${a.humanFeedback ? JSON.stringify(a.humanFeedback) : "none"}`
+        );
+      }
+      lines.push("", `Review Actions (${reviewActions.length}):`);
+      for (const r of reviewActions) {
+        lines.push(
+          `  ${r.createdAt} | ${r.decision.toUpperCase()} by ${r.actor} on attempt=${r.attemptId} rev=${r.specRevision} | feedback=${r.humanFeedback ?? "(none)"}`
+        );
+      }
+      lines.push("", `Recent Audit Events (${auditEvents.length}):`);
+      for (const e of auditEvents.slice(0, 20)) {
+        lines.push(`  ${e.createdAt} | ${e.eventType} by ${e.actor}`);
+      }
+      return lines.join("\n");
+    });
+    return 0;
+  });
+}
+
+export async function handleReviewChecklistCommand(args: ParsedCliArgs): Promise<number> {
+  const asJson = getBooleanFlag(args, "json");
+  const checklistPath = resolve(process.cwd(), "docs", "ANDROID_MANUAL_QA_CHECKLIST.md");
+  const exists = existsSync(checklistPath);
+  const payload = {
+    checklistPath,
+    exists,
+    executable: false,
+    automatedEvaluationForbidden: true,
+    note: "Human-readable Android manual QA checklist only (ADR-04). Never execute automatically or auto-mark PASS."
+  };
+  writeJsonOrText(asJson, payload, () =>
+    [
+      "Android Manual QA Checklist (Human-Readable Only — FCT-P2-02 / ADR-04)",
+      `  path: ${checklistPath} (${exists ? "present" : "missing"})`,
+      "  policy: For human device verification only; never executed automatically, never auto-marked PASS."
+    ].join("\n")
+  );
+  return exists ? 0 : 1;
+}
+
+export async function handleArtifactsListCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const artifactType = getStringFlag(args, "type");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined || featureId === undefined) {
+    process.stderr.write(
+      "Usage: factory artifacts list --project <key> --feature <feature-id> [--type <apk|aab|ipa|source_ref|asset_ref|unity_scene|unity_prefab>] [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+
+    const artifacts = await repos.artifactsRelease.listArtifactsByFeature(
+      feature.id,
+      artifactType as Parameters<typeof repos.artifactsRelease.listArtifactsByFeature>[1]
+    );
+    writeJsonOrText(
+      asJson,
+      { projectKey, featureId, count: artifacts.length, artifacts, llmTokensUsed: 0 },
+      () => {
+        if (artifacts.length === 0) {
+          return `No registered product artifacts found for ${projectKey}/${featureId}.`;
+        }
+        const lines = [`Product Artifacts for ${projectKey}/${featureId} (${artifacts.length}):`];
+        for (const a of artifacts) {
+          lines.push(
+            `  ${a.id} | ${a.artifactType} | ${a.fileName} | sha256=${a.sha256.slice(0, 12)}... | signing=${a.signingStatus} | rev=${a.specRevision}`
+          );
+        }
+        return lines.join("\n");
+      }
+    );
+    return 0;
+  });
+}
+
+export async function handleArtifactsShowCommand(args: ParsedCliArgs): Promise<number> {
+  const artifactId = getStringFlag(args, "artifact");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (artifactId === undefined) {
+    process.stderr.write("Usage: factory artifacts show --artifact <artifact-id> [--json]\n");
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const artifact = await repos.artifactsRelease.getArtifactById(artifactId);
+    if (artifact === undefined) {
+      throw new Error(`Artifact "${artifactId}" not found.`);
+    }
+    writeJsonOrText(asJson, { artifact, llmTokensUsed: 0 }, () =>
+      [
+        `Product Artifact: ${artifact.id}`,
+        `  type:         ${artifact.artifactType}`,
+        `  file:         ${artifact.fileName} (${artifact.byteLength ?? "unknown"} bytes)`,
+        `  sha256:       ${artifact.sha256}`,
+        `  storage_ref:  ${artifact.storageBackend}:${artifact.storageRef}`,
+        `  spec_rev:     ${artifact.specRevision} (${artifact.snapshotHash.slice(0, 12)}...)`,
+        `  commit_sha:   ${artifact.gitCommitSha ?? "none"}`,
+        `  signing:      ${artifact.signingStatus}`,
+        `  unity:        ${artifact.unityVersion ?? "n/a"} (${artifact.buildTarget ?? "n/a"})`,
+        `  created:      ${artifact.createdAt} by ${artifact.createdBy}`
+      ].join("\n")
+    );
+    return 0;
+  });
+}
+
+export async function handleBuildsListCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined || featureId === undefined) {
+    process.stderr.write(
+      "Usage: factory builds list --project <key> --feature <feature-id> [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+
+    const builds = await repos.artifactsRelease.listBuildsByFeature(feature.id);
+    writeJsonOrText(
+      asJson,
+      { projectKey, featureId, count: builds.length, builds, llmTokensUsed: 0 },
+      () => {
+        if (builds.length === 0) {
+          return `No build records found for ${projectKey}/${featureId}.`;
+        }
+        const lines = [`Builds for ${projectKey}/${featureId} (${builds.length}):`];
+        for (const b of builds) {
+          lines.push(
+            `  ${b.createdAt} | ${b.buildTarget}/${b.outputFormat} | status=${b.buildStatus} | signing=${b.signingStatus} | rev=${b.specRevision} | ${b.summary}`
+          );
+        }
+        return lines.join("\n");
+      }
+    );
+    return 0;
+  });
+}
+
+export async function handleReleaseStatusCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined || featureId === undefined) {
+    process.stderr.write(
+      "Usage: factory release status --project <key> --feature <feature-id> [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+
+    const [releaseApprovals, signingEvents, publishApprovals] = await Promise.all([
+      repos.artifactsRelease.listReleaseApprovalsByFeature(feature.id),
+      repos.artifactsRelease.listSigningEventsByFeature(feature.id),
+      repos.artifactsRelease.listPublishApprovalsByFeature(feature.id)
+    ]);
+
+    const payload = {
+      projectKey,
+      featureId,
+      releaseApprovals,
+      signingEvents,
+      publishApprovals,
+      readOnly: true,
+      llmTokensUsed: 0
+    };
+    writeJsonOrText(asJson, payload, () => {
+      const lines = [
+        `Release & Signing Status for ${projectKey}/${featureId} (read-only, 0 LLM):`,
+        `  Release Signing Approvals: ${releaseApprovals.length}`,
+        `  Signing Events:            ${signingEvents.length}`,
+        `  Publishing Approvals:      ${publishApprovals.length}`
+      ];
+      for (const a of releaseApprovals.slice(0, 10)) {
+        lines.push(
+          `  [RELEASE ${a.decision.toUpperCase()}] channel=${a.releaseChannel} artifact=${a.artifactId} sha=${a.artifactSha256.slice(0, 12)}... by ${a.actor} (${a.identityAssuranceLevel})`
+        );
+      }
+      for (const s of signingEvents.slice(0, 10)) {
+        lines.push(
+          `  [SIGN ${s.status}] tool=${s.signingTool} channel=${s.releaseChannel} signedSha=${s.signedArtifactSha256?.slice(0, 12) ?? "none"} by ${s.actor}`
+        );
+      }
+      for (const p of publishApprovals.slice(0, 10)) {
+        lines.push(
+          `  [PUBLISH ${p.decision.toUpperCase()}] store=${p.storeTarget}/${p.releaseChannel} by ${p.actor} (${p.identityAssuranceLevel})`
+        );
+      }
+      return lines.join("\n");
+    });
     return 0;
   });
 }

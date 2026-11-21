@@ -1,3 +1,4 @@
+import { ArtifactsReleaseRepository } from "./artifacts-release.js";
 import { ProjectFeatureRepository } from "./projects.js";
 import { SpecRevisionRepository } from "./spec-revisions.js";
 import { TaskPersistenceRepository } from "./tasks.js";
@@ -41,6 +42,7 @@ export {
 export { TaskPersistenceRepository } from "./tasks.js";
 
 export { AuditUsageLeaseRepository } from "./telemetry-leases.js";
+export { ArtifactsReleaseRepository } from "./artifacts-release.js";
 
 export type {
   AcquireLeaseInput,
@@ -93,6 +95,7 @@ export interface FactoryRepositories {
   readonly specRevisions: SpecRevisionRepository;
   readonly tasks: TaskPersistenceRepository;
   readonly telemetryLeases: AuditUsageLeaseRepository;
+  readonly artifactsRelease: ArtifactsReleaseRepository;
 }
 
 export function createFactoryRepositories(db: TransactionalDatabase): FactoryRepositories {
@@ -100,6 +103,7 @@ export function createFactoryRepositories(db: TransactionalDatabase): FactoryRep
     projects: new ProjectFeatureRepository(db),
     specRevisions: new SpecRevisionRepository(db),
     tasks: new TaskPersistenceRepository(db),
-    telemetryLeases: new AuditUsageLeaseRepository(db)
+    telemetryLeases: new AuditUsageLeaseRepository(db),
+    artifactsRelease: new ArtifactsReleaseRepository(db)
   };
 }

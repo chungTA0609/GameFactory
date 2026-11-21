@@ -1,0 +1,50 @@
+# Vendor-Neutral CI Pipeline Template — Internal Android APK/AAB Build (FCT-P2-01)
+# Local-first execution is preferred via scripts/build-android.ps1; adapt steps below to
+# GitHub Actions, GitLab CI, Azure Pipelines, or Jenkins without altering approval gates.
+schema_version: "1.0"
+pipeline_id: "android-internal-build"
+target_platform: "android"
+allows_llm: false
+production_signing_enabled: false
+auto_publish_enabled: false
+
+required_inputs:
+  - name: PROJECT_KEY
+    description: "Registered Factory project key in PostgreSQL"
+  - name: FEATURE_ID
+    description: "Feature slug matching approved specification revision"
+  - name: SPEC_REVISION
+    description: "Immutable approved spec revision (mutable aliases like 'latest' are rejected)"
+  - name: SNAPSHOT_HASH
+    description: "Exact 64-hex SHA-256 four-artifact specification snapshot hash"
+  - name: OUTPUT_FORMAT
+    allowed: ["apk", "aab"]
+    default: "apk"
+
+stages:
+  - id: spec_revision_and_worktree_gate
+    description: "Verify exact human spec approval and clean isolated worktree/lease ownership (0 LLM)."
+    command: "corepack pnpm run factory -- spec inspect --project ${PROJECT_KEY} --feature ${FEATURE_ID} --revision ${SPEC_REVISION} --json"
+    on_failure: "BLOCKED"
+
+  - id: toolchain_doctor
+    description: "Verify Unity Editor, Android SDK/NDK/JDK/ADB availability via real probes."
+    command: "corepack pnpm run factory -- doctor --json"
+    on_failure: "BLOCKED"
+
+  - id: unity_import_and_compile
+    description: "Run deterministic P0-12 Static Check / Unity batchmode compile (no automated gameplay tests)."
+    command: "corepack pnpm run factory -- run deterministic --project ${PROJECT_KEY} --feature ${FEATURE_ID} --revision ${SPEC_REVISION} --hash ${SNAPSHOT_HASH} --actor ci-runner --dry-run --json"
+    on_failure: "FAIL"
+
+  - id: android_internal_build
+    description: "Build internal debug-signed Android APK/AAB via FactoryBuilder.BuildAndroid (production keystore strictly disabled)."
+    command: "pwsh -NoProfile -File scripts/build-android.ps1 -UnityProjectPath ${UNITY_PROJECT_PATH} -SpecRevision ${SPEC_REVISION} -SnapshotHash ${SNAPSHOT_HASH} -Format ${OUTPUT_FORMAT} -OutputDirectory ${ARTIFACTS_DIR}"
+    on_failure: "FAIL"
+
+  - id: artifact_hash_and_metadata
+    description: "Verify generated artifact SHA-256 and register in Artifact Storage + PostgreSQL audit_events (never auto-completes Human Review)."
+    notes:
+      - "Product artifact only (APK or AAB); build logs remain bounded operational diagnostics."
+      - "Human reviewer must inspect build manually using docs/ANDROID_MANUAL_QA_CHECKLIST.md."
+      - "Production signing is isolated to FCT-P2-03 after separate explicit human release approval."

@@ -590,4 +590,22 @@ export class AuditUsageLeaseRepository {
     );
     return result.rows.map(mapLeaseRow);
   }
+
+  public async listAuditEventsByFeature(
+    featureRecordId: string,
+    limit = 100,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly AuditEventRecord[]> {
+    const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 500);
+    const result = await executor.query<AuditEventRow>(
+      `
+      SELECT * FROM audit_events
+      WHERE feature_record_id = $1
+      ORDER BY created_at DESC
+      LIMIT $2
+      `,
+      [featureRecordId, safeLimit]
+    );
+    return result.rows.map(mapAuditRow);
+  }
 }

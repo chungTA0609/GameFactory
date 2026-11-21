@@ -11,8 +11,10 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {
   UNITY_BUILDER_EXECUTE_METHODS,
+  type BuildAndroidJobInput,
   type BuildPrefabsJobInput,
   type BuildSceneJobInput,
+  type ExportIosJobInput,
   type FactoryBuilderJobDescriptor,
   type FactoryBuilderResultPayload,
   type ImportAssetsJobInput,
@@ -42,6 +44,8 @@ import {
 } from "./environment.js";
 import { UnityRunnerError, type UnityRunnerErrorCode } from "./errors.js";
 import {
+  buildAndroidJobDescriptor,
+  buildExportIosJobDescriptor,
   buildImportAssetsJobDescriptor,
   buildPrefabsJobDescriptor,
   buildSceneJobDescriptor,
@@ -289,6 +293,58 @@ export class UnityCliAdapter {
           canonicalProjectRoot: projectMetadata.canonicalProjectRoot,
           projectRelativePath: projectMetadata.projectRelativePath,
           ...(taskScope !== undefined ? { taskScope } : {}),
+          payload: input.payload
+        })
+    });
+  }
+
+  public async buildAndroid(input: {
+    readonly worktreePath: string;
+    readonly unityProjectPath?: string | undefined;
+    readonly unityExecutablePath?: string | undefined;
+    readonly expectedEditorVersion?: string | undefined;
+    readonly authorization: UnityExecutionAuthorization;
+    readonly payload: BuildAndroidJobInput;
+    readonly timeoutMs?: number;
+  }): Promise<UnityOperationExecutionResult> {
+    return this.#executeBuilderOperation({
+      operation: "build_android",
+      worktreePath: input.worktreePath,
+      unityProjectPath: input.unityProjectPath,
+      unityExecutablePath: input.unityExecutablePath,
+      expectedEditorVersion: input.expectedEditorVersion,
+      authorization: input.authorization,
+      timeoutMs: input.timeoutMs,
+      buildDescriptor: ({ invocationId, expectedVersion }) =>
+        buildAndroidJobDescriptor({
+          invocationId,
+          expectedProjectVersion: expectedVersion,
+          payload: input.payload
+        })
+    });
+  }
+
+  public async exportIos(input: {
+    readonly worktreePath: string;
+    readonly unityProjectPath?: string | undefined;
+    readonly unityExecutablePath?: string | undefined;
+    readonly expectedEditorVersion?: string | undefined;
+    readonly authorization: UnityExecutionAuthorization;
+    readonly payload: ExportIosJobInput;
+    readonly timeoutMs?: number;
+  }): Promise<UnityOperationExecutionResult> {
+    return this.#executeBuilderOperation({
+      operation: "export_ios",
+      worktreePath: input.worktreePath,
+      unityProjectPath: input.unityProjectPath,
+      unityExecutablePath: input.unityExecutablePath,
+      expectedEditorVersion: input.expectedEditorVersion,
+      authorization: input.authorization,
+      timeoutMs: input.timeoutMs,
+      buildDescriptor: ({ invocationId, expectedVersion }) =>
+        buildExportIosJobDescriptor({
+          invocationId,
+          expectedProjectVersion: expectedVersion,
           payload: input.payload
         })
     });

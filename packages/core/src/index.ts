@@ -37,3 +37,5 @@ export * from "./budget/index.js";
 export * from "./diagnostics/index.js";
 export * from "./static-checks/index.js";
 export * from "./dispatcher/index.js";
+export * from "./release/index.js";
+export * from "./artifacts/index.js";

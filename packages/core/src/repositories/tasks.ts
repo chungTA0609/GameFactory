@@ -731,6 +731,17 @@ export class TaskPersistenceRepository {
     return result.rows.map(mapReviewActionRow);
   }
 
+  public async listReviewActionsByFeature(
+    featureRecordId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ReviewActionRecord[]> {
+    const result = await executor.query<ReviewActionRow>(
+      "SELECT * FROM review_actions WHERE feature_record_id = $1 ORDER BY created_at DESC",
+      [featureRecordId]
+    );
+    return result.rows.map(mapReviewActionRow);
+  }
+
   /**
    * Returns only the single latest review action for a task, ordered deterministically
    * by reviewed attempt_number DESC, created_at DESC, id DESC so callers can verify

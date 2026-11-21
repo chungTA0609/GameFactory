@@ -66,7 +66,12 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "note",
   "review-note",
   "idempotency-key",
-  "task"
+  "task",
+  "attempt",
+  "artifact",
+  "type",
+  "channel",
+  "format"
 ]);
 
 export const SHORT_BOOLEAN_CLI_ALIASES: ReadonlyMap<string, string> = new Map([

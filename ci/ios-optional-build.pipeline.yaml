@@ -1,0 +1,38 @@
+# Vendor-Neutral Optional macOS/iOS IPA Build Pipeline Template (FCT-P2-05)
+# Strictly OPTIONAL & CONDITIONAL: never blocks Android MVP when macOS/Xcode/provisioning is absent.
+schema_version: "1.0"
+pipeline_id: "ios-optional-ipa-build"
+optional: true
+blocks_android_mvp: false
+required_runner_os: "macos"
+allows_llm: false
+auto_publish_enabled: false
+
+condition:
+  when_unavailable_status: "DEFERRED_PLATFORM_UNAVAILABLE"
+  required_capabilities:
+    - "macos_runner"
+    - "unity_editor_macos"
+    - "unity_ios_build_support"
+    - "xcode_and_clt"
+    - "apple_codesign_identity"
+    - "apple_provisioning_profile"
+    - "export_options_plist"
+
+stages:
+  - id: verify_macos_and_toolchain
+    description: "Check macOS runner, Unity iOS module, Xcode, and Apple provisioning; defer cleanly if unavailable."
+    on_unavailable: "DEFERRED_PLATFORM_UNAVAILABLE"
+
+  - id: unity_ios_xcode_export
+    description: "Export Unity iOS Xcode project via FactoryBuilder.ExportIos (approved spec + worktree lease required)."
+    command: "bash scripts/export-ios-unity.sh ${UNITY_PROJECT_PATH} ${SPEC_REVISION} ${SNAPSHOT_HASH} ${XCODE_EXPORT_DIR}"
+
+  - id: xcode_archive_and_gated_ipa_export
+    description: "Archive unsigned first, then enforce FCT-P2-03 Human Release Approval before signed IPA export."
+    command: "bash scripts/archive-export-ios.sh ${XCODE_EXPORT_DIR} ${ARCHIVE_PATH} ${IPA_OUT_DIR} ${EXPORT_OPTIONS_PLIST} ${RELEASE_APPROVAL_JSON}"
+
+  - id: register_ipa_artifact
+    description: "Store IPA + SHA-256 in Artifact Storage + PostgreSQL audit_events; App Store Connect upload remains separately gated."
+    notes:
+      - "App Store Connect publishing requires a separate explicit PublishApprovalRecord (store_target='app_store_connect')."

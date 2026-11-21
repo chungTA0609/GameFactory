@@ -24,6 +24,8 @@ export {
 } from "./environment.js";
 
 export {
+  buildAndroidJobDescriptor,
+  buildExportIosJobDescriptor,
   buildImportAssetsJobDescriptor,
   buildPrefabsJobDescriptor,
   buildSceneJobDescriptor,
@@ -32,6 +34,36 @@ export {
   toRepoRelativeUnityPath,
   validateUnityAssetRelativePath
 } from "./job-descriptor.js";
+
+export {
+  AndroidBuildPipeline,
+  computeFileSha256,
+  inspectAndroidToolchain,
+  type AndroidBuildArtifactInfo,
+  type AndroidBuildMetadataPort,
+  type AndroidBuildResult,
+  type AndroidToolchainReport,
+  type InspectAndroidToolchainInput,
+  type InternalAndroidBuildRequest,
+  type ToolchainComponentCheck,
+  type ToolchainComponentStatus
+} from "./android-build.js";
+
+export {
+  inspectIosToolchain,
+  IosBuildPipeline,
+  type InspectIosToolchainInput,
+  type IosBuildArtifactInfo,
+  type IosBuildMetadataPort,
+  type IosBuildResult,
+  type IosBuildStatus,
+  type IosExportMethod,
+  type IosProvisioningConfig,
+  type IosReleaseSigningGatePort,
+  type IosToolchainComponentCheck,
+  type IosToolchainReport,
+  type OptionalIosBuildRequest
+} from "./ios-build.js";
 
 export {
   DefaultUnityProcessRunner,

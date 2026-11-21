@@ -19,10 +19,16 @@ import {
 } from "./args.js";
 import {
   formatCliError,
+  handleArtifactsListCommand,
+  handleArtifactsShowCommand,
+  handleBuildsListCommand,
   handleDbMigrateCommand,
   handleDoctorCommand,
   handleProjectInitCommand,
+  handleReleaseStatusCommand,
+  handleReviewChecklistCommand,
   handleReviewCommand,
+  handleReviewHistoryCommand,
   handleRunDeterministicCommand,
   handleSpecApproveCommand,
   handleSpecInspectCommand,
@@ -62,12 +68,12 @@ export const CLI_BOUNDARY: ModuleBoundary = {
   allowsLlm: false,
   llmInvocationEnabled: false,
   responsibility:
-    "Deterministic Control Plane CLI (FCT-P0-11): real environment doctor, DB migrations, project init, runtime TASKS.json import, spec approval, deterministic run via guardrails/static-checks, and minimal Human Review decisions.",
+    "Deterministic Control Plane CLI (FCT-P0-11, FCT-P2-02, FCT-P2-04): real environment doctor, DB migrations, project init, runtime TASKS.json import, spec governance, deterministic run, complete Human Review/Rework/Block & audit history, and read-only artifact/build/release status views.",
   constraints: [
     "ADR-01: Control Plane CLI consumes 0 LLM tokens.",
-    "ADR-04: No automated QA or test runner commands.",
+    "ADR-04: No automated QA or test runner commands; Android manual QA checklist is human-readable only.",
     "ADR-08: Never directly patches .unity or .prefab YAML.",
-    "Full review/audit UI and Android manual QA checklist remain deferred to FCT-P2-02."
+    "FCT-P2-03: Reading status/artifacts never grants release signing or publishing approval."
   ]
 };
 
@@ -104,7 +110,13 @@ function formatHelp(): string {
     "  factory spec approve [options]      Record mandatory human approval bound to exact revision & snapshot hash",
     "  factory spec reject [options]       Record explicit human rejection with mandatory reason (blocks production, 0 LLM)",
     "  factory run deterministic [options] Run a 0-LLM deterministic task through P0-08 guardrails & P0-12 static checks",
-    "  factory review [options]            Record minimal P0 human review decision (approve | rework --note | block --note)",
+    "  factory review [options]            Record Human Review decision (approve | rework/reject --note | block --note)",
+    "  factory review history [options]    Inspect immutable review, attempt, and audit history for a task",
+    "  factory review checklist [options]  Show path/policy for human-readable Android manual QA checklist",
+    "  factory artifacts list [options]    List registered product artifacts (APK/AAB/IPA/source/asset/scene/prefab)",
+    "  factory artifacts show [options]    Show full metadata & SHA-256 for a registered product artifact",
+    "  factory builds list [options]       List internal/release build records for a feature",
+    "  factory release status [options]    Read-only view of release signing & publishing approval status",
     "",
     "See docs/cli-usage.md for full command flags and Windows PowerShell examples."
   ].join("\n");
@@ -260,11 +272,20 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "json",
     "config",
     "task",
+    "attempt",
+    "revision",
     "decision",
     "actor",
     "note",
-    "review-note"
-  ])
+    "review-note",
+    "idempotency-key"
+  ]),
+  "review history": new Set(["help", "json", "config", "task"]),
+  "review checklist": new Set(["help", "json"]),
+  "artifacts list": new Set(["help", "json", "config", "project", "feature", "type"]),
+  "artifacts show": new Set(["help", "json", "config", "artifact"]),
+  "builds list": new Set(["help", "json", "config", "project", "feature"]),
+  "release status": new Set(["help", "json", "config", "project", "feature"])
 };
 
 function assertExactPositionalCount(
@@ -372,10 +393,66 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return await handleRunDeterministicCommand(parsed);
     }
 
+    if (cmd === "review" && subcmd === "history") {
+      assertExactPositionalCount(parsed, 2, "review history");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "review history",
+        COMMAND_ALLOWED_FLAGS["review history"]!
+      );
+      return await handleReviewHistoryCommand(parsed);
+    }
+
+    if (cmd === "review" && subcmd === "checklist") {
+      assertExactPositionalCount(parsed, 2, "review checklist");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "review checklist",
+        COMMAND_ALLOWED_FLAGS["review checklist"]!
+      );
+      return await handleReviewChecklistCommand(parsed);
+    }
+
     if (cmd === "review") {
       assertExactPositionalCount(parsed, 1, "review");
       assertAllowedFlagsForCommand(parsed, "review", COMMAND_ALLOWED_FLAGS["review"]!);
       return await handleReviewCommand(parsed);
+    }
+
+    if (cmd === "artifacts" && subcmd === "list") {
+      assertExactPositionalCount(parsed, 2, "artifacts list");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "artifacts list",
+        COMMAND_ALLOWED_FLAGS["artifacts list"]!
+      );
+      return await handleArtifactsListCommand(parsed);
+    }
+
+    if (cmd === "artifacts" && subcmd === "show") {
+      assertExactPositionalCount(parsed, 2, "artifacts show");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "artifacts show",
+        COMMAND_ALLOWED_FLAGS["artifacts show"]!
+      );
+      return await handleArtifactsShowCommand(parsed);
+    }
+
+    if (cmd === "builds" && subcmd === "list") {
+      assertExactPositionalCount(parsed, 2, "builds list");
+      assertAllowedFlagsForCommand(parsed, "builds list", COMMAND_ALLOWED_FLAGS["builds list"]!);
+      return await handleBuildsListCommand(parsed);
+    }
+
+    if (cmd === "release" && subcmd === "status") {
+      assertExactPositionalCount(parsed, 2, "release status");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "release status",
+        COMMAND_ALLOWED_FLAGS["release status"]!
+      );
+      return await handleReleaseStatusCommand(parsed);
     }
 
     process.stderr.write(

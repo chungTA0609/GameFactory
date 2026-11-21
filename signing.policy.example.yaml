@@ -1,0 +1,43 @@
+# Production Release Signing & Publishing Policy (FCT-P2-03)
+# Copy to signing.policy.yaml and enable ONLY inside an isolated, human-approved release environment.
+schema_version: "1.0"
+
+# Safe default: signing is DISABLED unless explicitly turned on for an approved release workflow.
+signing_enabled: false
+
+# Hard governance invariants (must remain true / false as shown):
+require_explicit_release_approval: true
+require_verified_approver_identity: true
+allow_auto_publish: false
+
+allowed_release_channels:
+  - "internal-qa"
+  - "closed-beta"
+  - "production"
+
+android:
+  # APK and AAB use distinct signing procedures (never conflated):
+  apk_signing_tool: "apksigner"
+  aab_signing_tool: "jarsigner"
+  require_signature_verification: true
+  # Secret references ONLY (resolved from env/vault via P0-02 SecretStoreRegistry — never plaintext!):
+  keystore_path_secret_ref: "env:FACTORY_ANDROID_KEYSTORE_PATH"
+  keystore_password_secret_ref: "env:FACTORY_ANDROID_KEYSTORE_PASSWORD"
+  key_alias_secret_ref: "env:FACTORY_ANDROID_KEY_ALIAS"
+  key_password_secret_ref: "env:FACTORY_ANDROID_KEY_PASSWORD"
+
+ios:
+  # Optional macOS-only signing policy (FCT-P2-05 — never blocks Android MVP)
+  signing_tool: "codesign_xcode"
+  require_macos_runner: true
+  allow_auto_app_store_upload: false
+  signing_identity_secret_ref: "env:FACTORY_IOS_SIGNING_IDENTITY"
+  provisioning_profile_secret_ref: "env:FACTORY_IOS_PROVISIONING_PROFILE_PATH"
+
+publishing:
+  # Publishing ALWAYS requires a separate explicit human PublishApprovalRecord bound to the signed artifact SHA-256.
+  require_separate_publish_approval: true
+  allowed_store_targets:
+    - "internal_distribution"
+    - "google_play"
+    - "app_store_connect"

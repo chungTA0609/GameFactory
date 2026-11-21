@@ -1,4 +1,5 @@
 import {
+  UNITY_ANDROID_OUTPUT_FORMATS,
   UNITY_AUDIO_LOAD_TYPES,
   UNITY_BUILD_TARGETS,
   UNITY_BUILDER_JOB_SCHEMA_VERSION,
@@ -10,8 +11,10 @@ import {
   UNITY_TEXTURE_COMPRESSIONS,
   UNITY_TEXTURE_FILTER_MODES,
   UNITY_TEXTURE_TYPES,
+  type BuildAndroidJobInput,
   type BuildPrefabsJobInput,
   type BuildSceneJobInput,
+  type ExportIosJobInput,
   type FactoryBuilderBuildTargetReport,
   type FactoryBuilderJobDescriptor,
   type FactoryBuilderOutputAction,
@@ -54,7 +57,8 @@ const VALID_ACTIONS = new Set<FactoryBuilderOutputAction>([
   "imported",
   "created",
   "updated",
-  "verified"
+  "verified",
+  "built"
 ]);
 
 function normalizePathKey(p: string): string {
@@ -732,6 +736,95 @@ export function buildPrefabsJobDescriptor(input: {
     expectedProjectVersion: input.expectedProjectVersion,
     buildPrefabs: {
       prefabs: serializedPrefabs
+    }
+  };
+}
+
+function validateBuildOutputPath(rawPath: string, expectedExt?: ".apk" | ".aab"): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_PATTERN.test(trimmed)) {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      `Build output path "${rawPath}" must be non-empty and free of control characters.`,
+      { invalidPaths: [rawPath] }
+    );
+  }
+  const normalized = trimmed.replaceAll("\\", "/");
+  if (normalized.split("/").some((seg) => seg === "..")) {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      `Build output path "${rawPath}" must not contain parent traversal segments ("..").`,
+      { invalidPaths: [rawPath] }
+    );
+  }
+  if (expectedExt !== undefined && !normalized.toLowerCase().endsWith(expectedExt)) {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      `Android build output path "${rawPath}" must end with "${expectedExt}".`,
+      { invalidPaths: [rawPath] }
+    );
+  }
+  return trimmed;
+}
+
+export function buildAndroidJobDescriptor(input: {
+  readonly invocationId: string;
+  readonly expectedProjectVersion: string;
+  readonly payload: BuildAndroidJobInput;
+}): FactoryBuilderJobDescriptor {
+  if (!(UNITY_ANDROID_OUTPUT_FORMATS as readonly string[]).includes(input.payload.outputFormat)) {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      `Unsupported Android build outputFormat "${String(input.payload.outputFormat)}" (expected "apk" or "aab").`
+    );
+  }
+  const expectedExt = input.payload.outputFormat === "aab" ? ".aab" : ".apk";
+  const outputPath = validateBuildOutputPath(input.payload.outputPath, expectedExt);
+  const scenes = (input.payload.scenes ?? []).map((scene) =>
+    validateUnityAssetRelativePath(scene, { requiredExtension: ".unity" })
+  );
+
+  return {
+    schemaVersion: UNITY_BUILDER_JOB_SCHEMA_VERSION,
+    invocationId: input.invocationId,
+    operation: "build_android",
+    expectedProjectVersion: input.expectedProjectVersion,
+    buildAndroid: {
+      outputPath,
+      outputFormat: input.payload.outputFormat,
+      scenes,
+      development: input.payload.development ?? true,
+      allowDebugging: input.payload.allowDebugging ?? false,
+      allowOverwrite: input.payload.allowOverwrite ?? false,
+      forceDebugSigningOnly: true
+    }
+  };
+}
+
+export function buildExportIosJobDescriptor(input: {
+  readonly invocationId: string;
+  readonly expectedProjectVersion: string;
+  readonly payload: ExportIosJobInput;
+}): FactoryBuilderJobDescriptor {
+  const outputDirectory = validateBuildOutputPath(input.payload.outputDirectory);
+  const scenes = (input.payload.scenes ?? []).map((scene) =>
+    validateUnityAssetRelativePath(scene, { requiredExtension: ".unity" })
+  );
+
+  return {
+    schemaVersion: UNITY_BUILDER_JOB_SCHEMA_VERSION,
+    invocationId: input.invocationId,
+    operation: "export_ios",
+    expectedProjectVersion: input.expectedProjectVersion,
+    exportIos: {
+      outputDirectory,
+      scenes,
+      development: input.payload.development ?? true,
+      allowOverwrite: input.payload.allowOverwrite ?? false
     }
   };
 }

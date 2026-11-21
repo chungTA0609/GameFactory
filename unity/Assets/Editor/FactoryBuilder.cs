@@ -2,7 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using UnityEditor;
+using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 
@@ -505,6 +507,278 @@ public static class FactoryBuilder
                 builtCount
             );
         });
+    }
+
+    /// <summary>
+    /// Internal Android APK/AAB player build via official Unity BuildPipeline APIs (FCT-P2-01).
+    /// Always enforces debug-only internal signing (`PlayerSettings.Android.useCustomKeystore = false`);
+    /// production release signing is strictly isolated to FCT-P2-03 after explicit human release approval.
+    /// Invoked via: -executeMethod FactoryBuilder.BuildAndroid
+    /// </summary>
+    public static void BuildAndroid()
+    {
+        ExecuteEntryPoint("build_android", (ctx, result) =>
+        {
+            if (ctx.Job == null || ctx.Job.buildAndroid == null)
+            {
+                result.Fail("BuildAndroid requires a valid -factoryJobFile with a buildAndroid payload.");
+                return;
+            }
+
+            if (!BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Android, BuildTarget.Android))
+            {
+                result.Block("Android Build Support module is not installed or unsupported by this Unity Editor.");
+                return;
+            }
+
+            var payload = ctx.Job.buildAndroid;
+            if (string.IsNullOrWhiteSpace(payload.outputPath))
+            {
+                result.Fail("buildAndroid.outputPath must be a non-empty file path.");
+                return;
+            }
+
+            var format = (payload.outputFormat ?? string.Empty).Trim().ToLowerInvariant();
+            if (format != "apk" && format != "aab")
+            {
+                result.Fail("buildAndroid.outputFormat must be \"apk\" or \"aab\".");
+                return;
+            }
+
+            var expectedExt = format == "aab" ? ".aab" : ".apk";
+            var fullOutputPath = Path.GetFullPath(payload.outputPath.Trim());
+            if (!fullOutputPath.EndsWith(expectedExt, StringComparison.OrdinalIgnoreCase))
+            {
+                result.Fail("buildAndroid.outputPath must end with " + expectedExt + ": " + fullOutputPath);
+                return;
+            }
+
+            var existedBefore = File.Exists(fullOutputPath);
+            if (existedBefore && !payload.allowOverwrite)
+            {
+                result.Block("Refusing to overwrite existing Android artifact without allowOverwrite=true: " + fullOutputPath);
+                return;
+            }
+
+            var outputDir = Path.GetDirectoryName(fullOutputPath);
+            if (!string.IsNullOrEmpty(outputDir) && !Directory.Exists(outputDir))
+            {
+                Directory.CreateDirectory(outputDir);
+            }
+
+            var scenes = ResolveBuildScenes(payload.scenes, result);
+            if (scenes == null)
+            {
+                return;
+            }
+
+            // Preserve debug-only internal signing invariant (FCT-P2-01 vs FCT-P2-03).
+            var previousUseCustomKeystore = PlayerSettings.Android.useCustomKeystore;
+            var previousBuildAppBundle = EditorUserBuildSettings.buildAppBundle;
+            try
+            {
+                PlayerSettings.Android.useCustomKeystore = false;
+                EditorUserBuildSettings.buildAppBundle = (format == "aab");
+
+                var options = BuildOptions.None;
+                if (payload.development)
+                {
+                    options |= BuildOptions.Development;
+                }
+                if (payload.allowDebugging)
+                {
+                    options |= BuildOptions.AllowDebugging;
+                }
+
+                var buildPlayerOptions = new BuildPlayerOptions
+                {
+                    scenes = scenes,
+                    locationPathName = fullOutputPath,
+                    target = BuildTarget.Android,
+                    targetGroup = BuildTargetGroup.Android,
+                    options = options
+                };
+
+                var report = BuildPipeline.BuildPlayer(buildPlayerOptions);
+                var summary = report.summary;
+                if (summary.result != BuildResult.Succeeded)
+                {
+                    result.Fail(string.Format(
+                        "Unity Android {0} build ended with result={1} (errors={2}, warnings={3}).",
+                        format.ToUpperInvariant(),
+                        summary.result,
+                        summary.totalErrors,
+                        summary.totalWarnings
+                    ));
+                    return;
+                }
+
+                if (!File.Exists(fullOutputPath))
+                {
+                    result.Fail("Unity BuildPipeline reported Succeeded, but output artifact is missing on disk: " + fullOutputPath);
+                    return;
+                }
+
+                result.buildTargetSupport = new[]
+                {
+                    new BuildTargetReportDto
+                    {
+                        target = "android",
+                        supported = true,
+                        detail = "BuildPipeline.BuildPlayer(Android) completed."
+                    }
+                };
+                result.AddOutput(new OutputArtifactDto
+                {
+                    path = fullOutputPath,
+                    assetGuid = string.Empty,
+                    action = "built",
+                    metaPath = string.Empty
+                });
+                result.status = "PASS";
+                result.succeeded = true;
+                result.summary = string.Format(
+                    "Built internal Android {0} artifact at \"{1}\" ({2} bytes, debug signing only).",
+                    format.ToUpperInvariant(),
+                    fullOutputPath,
+                    new FileInfo(fullOutputPath).Length
+                );
+            }
+            finally
+            {
+                PlayerSettings.Android.useCustomKeystore = previousUseCustomKeystore;
+                EditorUserBuildSettings.buildAppBundle = previousBuildAppBundle;
+            }
+        });
+    }
+
+    /// <summary>
+    /// Optional Unity iOS Xcode project export via official BuildPipeline APIs (FCT-P2-05).
+    /// Xcode archive, signing, and IPA export remain strictly on an authorized macOS runner.
+    /// Invoked via: -executeMethod FactoryBuilder.ExportIos
+    /// </summary>
+    public static void ExportIos()
+    {
+        ExecuteEntryPoint("export_ios", (ctx, result) =>
+        {
+            if (ctx.Job == null || ctx.Job.exportIos == null)
+            {
+                result.Fail("ExportIos requires a valid -factoryJobFile with an exportIos payload.");
+                return;
+            }
+
+            if (!BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.iOS, BuildTarget.iOS))
+            {
+                result.Block("iOS Build Support module is not installed or unsupported by this Unity Editor.");
+                return;
+            }
+
+            var payload = ctx.Job.exportIos;
+            if (string.IsNullOrWhiteSpace(payload.outputDirectory))
+            {
+                result.Fail("exportIos.outputDirectory must be a non-empty directory path.");
+                return;
+            }
+
+            var fullOutputDir = Path.GetFullPath(payload.outputDirectory.Trim());
+            if (Directory.Exists(fullOutputDir) && Directory.EnumerateFileSystemEntries(fullOutputDir).Any() && !payload.allowOverwrite)
+            {
+                result.Block("Refusing to overwrite non-empty iOS Xcode export directory without allowOverwrite=true: " + fullOutputDir);
+                return;
+            }
+
+            Directory.CreateDirectory(fullOutputDir);
+
+            var scenes = ResolveBuildScenes(payload.scenes, result);
+            if (scenes == null)
+            {
+                return;
+            }
+
+            var options = payload.development ? BuildOptions.Development : BuildOptions.None;
+            var buildPlayerOptions = new BuildPlayerOptions
+            {
+                scenes = scenes,
+                locationPathName = fullOutputDir,
+                target = BuildTarget.iOS,
+                targetGroup = BuildTargetGroup.iOS,
+                options = options
+            };
+
+            var report = BuildPipeline.BuildPlayer(buildPlayerOptions);
+            var summary = report.summary;
+            if (summary.result != BuildResult.Succeeded)
+            {
+                result.Fail(string.Format(
+                    "Unity iOS Xcode export ended with result={0} (errors={1}, warnings={2}).",
+                    summary.result,
+                    summary.totalErrors,
+                    summary.totalWarnings
+                ));
+                return;
+            }
+
+            var xcodeProjPath = Path.Combine(fullOutputDir, "Unity-iPhone.xcodeproj");
+            if (!Directory.Exists(xcodeProjPath))
+            {
+                result.Fail("Unity iOS export reported Succeeded, but Unity-iPhone.xcodeproj was not found at: " + xcodeProjPath);
+                return;
+            }
+
+            result.buildTargetSupport = new[]
+            {
+                new BuildTargetReportDto
+                {
+                    target = "ios",
+                    supported = true,
+                    detail = "BuildPipeline.BuildPlayer(iOS) exported Xcode project."
+                }
+            };
+            result.AddOutput(new OutputArtifactDto
+            {
+                path = fullOutputDir,
+                assetGuid = string.Empty,
+                action = "built",
+                metaPath = string.Empty
+            });
+            result.status = "PASS";
+            result.succeeded = true;
+            result.summary = string.Format(
+                "Exported Unity iOS Xcode project to \"{0}\" (archive/signing deferred to authorized macOS runner).",
+                fullOutputDir
+            );
+        });
+    }
+
+    private static string[] ResolveBuildScenes(string[] requestedScenes, ResultBuilder result)
+    {
+        if (requestedScenes != null && requestedScenes.Length > 0)
+        {
+            var validated = new List<string>();
+            foreach (var rawScene in requestedScenes)
+            {
+                string scenePath;
+                string err;
+                if (!TryValidateUnityAssetPath(rawScene, ".unity", out scenePath, out err))
+                {
+                    result.Fail(err);
+                    return null;
+                }
+                validated.Add(scenePath);
+            }
+            return validated.ToArray();
+        }
+
+        var enabledScenes = EditorBuildSettings.scenes
+            .Where(s => s != null && s.enabled && !string.IsNullOrWhiteSpace(s.path))
+            .Select(s => s.path)
+            .ToArray();
+        if (enabledScenes.Length == 0)
+        {
+            result.Block("No scenes specified in build payload and EditorBuildSettings.scenes has no enabled scenes.");
+            return null;
+        }
+        return enabledScenes;
     }
 
     // -------------------------------------------------------------------------
@@ -1407,6 +1681,29 @@ public static class FactoryBuilder
         public ImportAssetsPayloadDto importAssets;
         public BuildScenePayloadDto buildScene;
         public BuildPrefabsPayloadDto buildPrefabs;
+        public BuildAndroidPayloadDto buildAndroid;
+        public ExportIosPayloadDto exportIos;
+    }
+
+    [Serializable]
+    private sealed class BuildAndroidPayloadDto
+    {
+        public string outputPath;
+        public string outputFormat;
+        public string[] scenes;
+        public bool development;
+        public bool allowDebugging;
+        public bool allowOverwrite;
+        public bool forceDebugSigningOnly;
+    }
+
+    [Serializable]
+    private sealed class ExportIosPayloadDto
+    {
+        public string outputDirectory;
+        public string[] scenes;
+        public bool development;
+        public bool allowOverwrite;
     }
 
     [Serializable]

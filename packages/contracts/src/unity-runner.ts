@@ -34,7 +34,9 @@ export const UNITY_BUILDER_OPERATIONS = [
   "verify_environment",
   "import_assets",
   "build_scene",
-  "build_prefabs"
+  "build_prefabs",
+  "build_android",
+  "export_ios"
 ] as const;
 
 export type UnityBuilderOperation = (typeof UNITY_BUILDER_OPERATIONS)[number];
@@ -47,7 +49,9 @@ export const UNITY_BUILDER_EXECUTE_METHODS: Readonly<Record<UnityBuilderOperatio
   verify_environment: "FactoryBuilder.VerifyEnvironment",
   import_assets: "FactoryBuilder.ImportAssets",
   build_scene: "FactoryBuilder.BuildScene",
-  build_prefabs: "FactoryBuilder.BuildPrefabs"
+  build_prefabs: "FactoryBuilder.BuildPrefabs",
+  build_android: "FactoryBuilder.BuildAndroid",
+  export_ios: "FactoryBuilder.ExportIos"
 };
 
 export const UNITY_BUILD_TARGETS = ["android", "ios"] as const;
@@ -283,6 +287,47 @@ export interface SerializedBuildPrefabsPayload {
   readonly prefabs: readonly SerializedBuildPrefabItem[];
 }
 
+export const UNITY_ANDROID_OUTPUT_FORMATS = ["apk", "aab"] as const;
+export type UnityAndroidOutputFormat = (typeof UNITY_ANDROID_OUTPUT_FORMATS)[number];
+
+export interface BuildAndroidJobInput {
+  /** Absolute or worktree-external output path ending in `.apk` or `.aab`. */
+  readonly outputPath: string;
+  readonly outputFormat: UnityAndroidOutputFormat;
+  /** Optional explicit list of `Assets/.../*.unity` scene paths (defaults to EditorBuildSettings enabled scenes). */
+  readonly scenes?: readonly string[];
+  /** Internal build defaults to development=true; NEVER triggers production keystore signing (FCT-P2-03). */
+  readonly development?: boolean;
+  readonly allowDebugging?: boolean;
+  readonly allowOverwrite?: boolean;
+}
+
+export interface SerializedBuildAndroidPayload {
+  readonly outputPath: string;
+  readonly outputFormat: UnityAndroidOutputFormat;
+  readonly scenes: readonly string[];
+  readonly development: boolean;
+  readonly allowDebugging: boolean;
+  readonly allowOverwrite: boolean;
+  /** Hard safety flag: internal builds ALWAYS keep production keystore disabled. */
+  readonly forceDebugSigningOnly: true;
+}
+
+export interface ExportIosJobInput {
+  /** Output directory path where Unity exports the generated Xcode project. */
+  readonly outputDirectory: string;
+  readonly scenes?: readonly string[];
+  readonly development?: boolean;
+  readonly allowOverwrite?: boolean;
+}
+
+export interface SerializedExportIosPayload {
+  readonly outputDirectory: string;
+  readonly scenes: readonly string[];
+  readonly development: boolean;
+  readonly allowOverwrite: boolean;
+}
+
 /**
  * Versioned JSON job descriptor passed to `FactoryBuilder.cs` via `-factoryJobFile`.
  */
@@ -295,9 +340,11 @@ export interface FactoryBuilderJobDescriptor {
   readonly importAssets?: SerializedImportAssetsPayload;
   readonly buildScene?: SerializedBuildScenePayload;
   readonly buildPrefabs?: SerializedBuildPrefabsPayload;
+  readonly buildAndroid?: SerializedBuildAndroidPayload;
+  readonly exportIos?: SerializedExportIosPayload;
 }
 
-export type FactoryBuilderOutputAction = "imported" | "created" | "updated" | "verified";
+export type FactoryBuilderOutputAction = "imported" | "created" | "updated" | "verified" | "built";
 
 export interface FactoryBuilderOutputArtifact {
   readonly path: string;

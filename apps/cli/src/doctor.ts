@@ -83,7 +83,8 @@ const MANDATORY_SCHEMA_MIGRATIONS = [
   "0001_initial_factory_schema",
   "0002_lease_fencing_and_recovery",
   "0003_nullable_usage_metrics",
-  "0004_spec_revision_governance"
+  "0004_spec_revision_governance",
+  "0005_artifacts_and_release_gates"
 ] as const;
 
 const MCP_SUPPORTED_PROTOCOL_VERSION = "2024-11-05";
@@ -2682,42 +2683,84 @@ export async function runFactoryDoctor(options: RunDoctorOptions = {}): Promise<
     });
   }
 
-  // 6. Android toolchain readiness (Android-first target per backlog working defaults)
+  // 6. Android toolchain readiness (FCT-P2-01: SDK, NDK, JDK, ADB, apksigner, jarsigner, Unity Android module)
   const androidSdk = env["ANDROID_HOME"] ?? env["ANDROID_SDK_ROOT"];
+  const androidSdkExists = Boolean(androidSdk && existsSync(androidSdk));
+  const androidNdk =
+    env["ANDROID_NDK_HOME"] ??
+    env["ANDROID_NDK_ROOT"] ??
+    (androidSdkExists && existsSync(resolve(androidSdk!, "ndk"))
+      ? resolve(androidSdk!, "ndk")
+      : undefined);
+  const androidNdkExists = Boolean(androidNdk && existsSync(androidNdk));
   const javaHome = env["JAVA_HOME"];
   const adbExe =
-    androidSdk && existsSync(resolve(androidSdk, "platform-tools", "adb.exe"))
-      ? resolve(androidSdk, "platform-tools", "adb.exe")
+    androidSdkExists && existsSync(resolve(androidSdk!, "platform-tools", "adb.exe"))
+      ? resolve(androidSdk!, "platform-tools", "adb.exe")
       : "adb";
   const adbProbe = await runner.run(adbExe, ["version"], { cwd: process.cwd(), timeoutMs: 10_000 });
   const javaProbe = await runner.run("java", ["-version"], { cwd: process.cwd(), timeoutMs: 10_000 });
+  const jarsignerProbe = await runner.run("jarsigner", ["-help"], {
+    cwd: process.cwd(),
+    timeoutMs: 10_000
+  });
+  const unityAndroidModulePath =
+    unityExe && existsSync(resolve(unityExe, "..", "Data", "PlaybackEngines", "AndroidPlayer"))
+      ? resolve(unityExe, "..", "Data", "PlaybackEngines", "AndroidPlayer")
+      : null;
+
+  const unityBatchmodeCheck = checks.find((c) => c.id === "unity_batchmode");
+  const androidComponentStates = {
+    unityEditor:
+      unityBatchmodeCheck?.status === "PASS"
+        ? "AVAILABLE"
+        : unityExe && existsSync(unityExe)
+          ? "NOT_VERIFIED"
+          : "MISSING",
+    unityAndroidModule:
+      unityAndroidModulePath !== null
+        ? unityBatchmodeCheck?.status === "PASS"
+          ? "NOT_VERIFIED"
+          : "NOT_VERIFIED"
+        : "MISSING",
+    androidSdk: androidSdkExists ? "AVAILABLE" : "MISSING",
+    androidNdk: androidNdkExists ? "AVAILABLE" : "MISSING",
+    jdk: javaProbe.executed && javaProbe.exitCode === 0 ? "AVAILABLE" : "MISSING",
+    adb: adbProbe.executed && adbProbe.exitCode === 0 ? "AVAILABLE" : "MISSING",
+    jarsigner: jarsignerProbe.executed && jarsignerProbe.exitCode === 0 ? "AVAILABLE" : "MISSING"
+  } as const;
+
   const androidReady =
-    Boolean(androidSdk && existsSync(androidSdk)) &&
-    adbProbe.executed &&
-    adbProbe.exitCode === 0 &&
-    javaProbe.executed &&
-    javaProbe.exitCode === 0;
+    androidComponentStates.androidSdk === "AVAILABLE" &&
+    androidComponentStates.androidNdk === "AVAILABLE" &&
+    androidComponentStates.jdk === "AVAILABLE" &&
+    androidComponentStates.adb === "AVAILABLE" &&
+    androidComponentStates.unityEditor === "AVAILABLE";
 
   checks.push({
     id: "android_toolchain",
-    name: "Android Build Toolchain (SDK / ADB / JDK)",
+    name: "Android Build Toolchain (Unity Android / SDK / NDK / JDK / ADB)",
     required: false,
     status: androidReady ? "PASS" : "BLOCKED",
-    executed: adbProbe.executed || javaProbe.executed,
+    executed: adbProbe.executed || javaProbe.executed || jarsignerProbe.executed,
     exitCode: androidReady ? 0 : (adbProbe.exitCode ?? javaProbe.exitCode ?? null),
     summary: androidReady
-      ? `Android SDK (${androidSdk}), adb, and JDK verified.`
-      : `Android toolchain incomplete (ANDROID_HOME/SDK=${androidSdk ?? "unset"}, JAVA_HOME=${javaHome ?? "unset"}, adbExit=${String(adbProbe.exitCode)}, javaExit=${String(javaProbe.exitCode)}).`,
+      ? `Android toolchain verified (SDK=${androidSdk}, NDK=${androidNdk}, JDK, ADB); Unity Android build target still verified at build time via BuildPipeline.IsBuildTargetSupported.`
+      : `Android toolchain incomplete (unityEditor=${androidComponentStates.unityEditor}, unityAndroidModule=${androidComponentStates.unityAndroidModule}, sdk=${androidComponentStates.androidSdk}, ndk=${androidComponentStates.androidNdk}, jdk=${androidComponentStates.jdk}, adb=${androidComponentStates.adb}).`,
     evidence: {
+      componentStatuses: androidComponentStates,
       androidSdkRoot: androidSdk ?? null,
+      androidNdkRoot: androidNdk ?? null,
+      unityAndroidModulePath,
       javaHome: javaHome ?? null,
       adbExitCode: adbProbe.exitCode,
-      javaExitCode: javaProbe.exitCode
+      javaExitCode: javaProbe.exitCode,
+      jarsignerExitCode: jarsignerProbe.exitCode
     },
     ...(!androidReady
       ? {
           remediation:
-            "Install Unity Android Build Support (SDK/NDK/OpenJDK) or configure ANDROID_HOME, JAVA_HOME, and adb on PATH before Android APK/AAB builds (P2-01)."
+            "Install Unity Editor + Android Build Support (SDK/NDK/OpenJDK) or configure UNITY_EXECUTABLE_PATH, ANDROID_HOME, ANDROID_NDK_HOME, JAVA_HOME, and adb before running internal Android APK/AAB builds (FCT-P2-01)."
         }
       : {})
   });
