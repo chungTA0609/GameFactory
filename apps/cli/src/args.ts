@@ -36,7 +36,7 @@ export const BOOLEAN_CLI_FLAGS: ReadonlySet<string> = new Set([
   "commit"
 ]);
 
-/** Known value-taking CLI options across all P0 commands (including documented aliases). */
+/** Known value-taking CLI options across P0/P1 commands (including documented aliases). */
 export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "config",
   "unity-project",
@@ -51,6 +51,7 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "review-gate-mode",
   "feature",
   "title",
+  "spec-dir",
   "gdd",
   "tech-spec",
   "assets",
@@ -61,8 +62,10 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "revision",
   "hash",
   "decision",
+  "reason",
   "note",
   "review-note",
+  "idempotency-key",
   "task"
 ]);
 

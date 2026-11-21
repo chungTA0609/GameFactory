@@ -58,4 +58,5 @@ export const CONTRACTS_BOUNDARY: ModuleBoundary = {
 };
 
 export * from "./shared.js";
+export * from "./unity-runner.js";
 export * from "./validators/index.js";

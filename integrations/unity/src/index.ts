@@ -7,12 +7,12 @@ export const UNITY_INTEGRATION_BOUNDARY: ModuleBoundary = {
   allowsLlm: false,
   llmInvocationEnabled: false,
   responsibility:
-    "Unity-first toolchain integration boundary reserved for Unity.exe -batchmode execution and C# Editor Builder templates.",
+    "Unity-first CLI batchmode adapter, environment/version inspector, and C# Editor Builder integration (FCT-P1-03).",
   constraints: [
-    "ADR-02: Unity is the only game engine in the initial phases.",
-    "ADR-08: Never edit .unity or .prefab YAML directly; use Unity Editor API / C# Builder / Unity MCP.",
-    "Unity Editor generates and manages .meta files during import.",
-    "Unity CLI runner and C# Editor Builder templates are implemented in FCT-P1-03."
+    "Zero LLM dependencies; strictly deterministic Unity CLI/API integration (ADR-01).",
+    "Unity-first only; no alternative game engine adapters.",
+    "Never directly writes .unity, .prefab, or .meta YAML outside Unity Editor APIs (ADR-08).",
+    "Never launches concurrent Unity processes against the same project or worktree."
   ]
 };
 
@@ -25,3 +25,5 @@ export function getUnityIntegrationBoundaryInfo(): UnityIntegrationBoundaryInfo 
     unityManagedMetaOnly: true
   };
 }
+
+export * from "./runner/index.js";

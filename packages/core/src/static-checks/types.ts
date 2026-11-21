@@ -1,6 +1,9 @@
+import type { ProcessTerminationKind } from "@game-factory/contracts";
 import type { DiagnosticSliceResult } from "../diagnostics/types.js";
 import type { GuardrailEvaluationResult, TrustedUnityOperationReceipt } from "../guardrails/types.js";
 import type { StaticCheckStatus } from "../repositories/types.js";
+
+export type { ProcessTerminationKind };
 
 export const STATIC_CHECK_RESULT_SCHEMA_VERSION = "1.0" as const;
 
@@ -18,14 +21,6 @@ export type StaticCheckStageOutcome =
   | "NOT_VERIFIED";
 
 export type OverallStaticCheckOutcome = "PASS" | "FAIL" | "BLOCKED" | "NOT_VERIFIED";
-
-export type ProcessTerminationKind =
-  | "succeeded"
-  | "non_zero_exit"
-  | "timed_out"
-  | "aborted"
-  | "spawn_failed"
-  | "signal_terminated";
 
 export interface CsprojProjectCoverage {
   readonly csprojFile: string;

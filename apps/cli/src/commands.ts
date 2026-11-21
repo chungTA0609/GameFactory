@@ -2,37 +2,47 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import type { ReviewGateMode, RuntimeTaskHandler } from "@game-factory/contracts";
+import {
+  ContractValidationError,
+  type ReviewGateMode,
+  type RuntimeTaskHandler
+} from "@game-factory/contracts";
 import {
   applyMigrations,
   createFactoryRepositories,
   createPostgresDatabaseFromConfig,
   DagScheduler,
   DEFAULT_GUARDRAIL_POLICY,
+  FactoryConfigError,
   FixedWorktreeManager,
   GuardedCommitPolicy,
   loadFactoryConfig,
   loadGuardrailPolicyFromYaml,
   redactSecretsFromText,
+  RepositoryError,
   resolveDefaultMigrationsDir,
   resolveFeatureBranchName,
   resolveUnityProjectRelativePath,
   SchedulerError,
   ScopeDiffGuardrails,
   SecretStoreRegistry,
+  SpecRevisionGovernanceService,
   StaticCheckRunner,
   WorkflowEngine,
+  WorkflowError,
   WorktreeError,
+  type DiskSpecArtifactPaths,
   type FactoryConfig,
   type FactoryRepositories,
   type LeaseHeartbeatHandle,
   type PostgresDatabase,
-  type SpecRevisionRecord,
+  type ProjectRecord,
+  type SpecRevisionGovernanceStatus,
   type StaticCheckStatus,
   type TaskAttemptRecord,
   type TaskRecord
 } from "@game-factory/core";
-import { getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
+import { CliArgError, getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
 import { runFactoryDoctor } from "./doctor.js";
 
 interface RuntimeContext {
@@ -40,6 +50,7 @@ interface RuntimeContext {
   readonly db: PostgresDatabase;
   readonly repos: FactoryRepositories;
   readonly workflow: WorkflowEngine;
+  readonly governance: SpecRevisionGovernanceService;
   readonly scheduler: DagScheduler;
 }
 
@@ -57,31 +68,98 @@ async function withControlPlaneDb<T>(
   });
   const repos = createFactoryRepositories(db);
   const workflow = new WorkflowEngine(db, repos);
+  const governance = new SpecRevisionGovernanceService(db, repos);
   const scheduler = new DagScheduler(db, repos, workflow, {
     maxConcurrency: loaded.config.paths.mvpConcurrency
   });
 
   try {
-    return await fn({ config: loaded.config, db, repos, workflow, scheduler });
+    return await fn({ config: loaded.config, db, repos, workflow, governance, scheduler });
   } finally {
     await db.close();
   }
 }
 
-async function resolveSpecRevisionForDisplay(
-  ctx: RuntimeContext,
-  featureRecordId: string,
-  explicitRevision?: string
-): Promise<SpecRevisionRecord | undefined> {
-  if (explicitRevision !== undefined) {
-    return ctx.repos.specRevisions.getSpecRevisionByKey(featureRecordId, explicitRevision);
+function extractDiskSpecArtifactPaths(args: ParsedCliArgs): DiskSpecArtifactPaths | undefined {
+  const specDir = getStringFlag(args, "spec-dir");
+  const gddPath = getStringFlag(args, "gdd");
+  const techSpecPath = getStringFlag(args, "tech-spec");
+  const assetManifestPath = getStringFlag(args, "assets");
+  const tasksPath = getStringFlag(args, "tasks");
+
+  if (
+    specDir === undefined &&
+    gddPath === undefined &&
+    techSpecPath === undefined &&
+    assetManifestPath === undefined &&
+    tasksPath === undefined
+  ) {
+    return undefined;
   }
-  const latest = await ctx.db.query<{ id: string }>(
-    "SELECT id FROM spec_revisions WHERE feature_record_id = $1 ORDER BY created_at DESC LIMIT 1",
-    [featureRecordId]
-  );
-  const id = latest.rows[0]?.id;
-  return id !== undefined ? ctx.repos.specRevisions.getSpecRevisionById(id) : undefined;
+
+  return {
+    ...(specDir !== undefined ? { specDir } : {}),
+    ...(gddPath !== undefined ? { gddPath } : {}),
+    ...(techSpecPath !== undefined ? { techSpecPath } : {}),
+    ...(assetManifestPath !== undefined ? { assetManifestPath } : {}),
+    ...(tasksPath !== undefined ? { tasksPath } : {})
+  };
+}
+
+function resolveProjectSpecScopePrefixes(
+  project: ProjectRecord,
+  guardrailPolicyPath: string | undefined
+): {
+  readonly allowedScopePrefixes?: readonly string[];
+  readonly deniedScopePrefixes: readonly string[];
+} {
+  const explicitGuardrailPolicy =
+    guardrailPolicyPath !== undefined
+      ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
+      : undefined;
+
+  let unityRelPath = "";
+  try {
+    unityRelPath = resolveUnityProjectRelativePath(project.repoRoot, project.unityProjectPath);
+  } catch {
+    unityRelPath = "";
+  }
+
+  const allowedScopePrefixes = explicitGuardrailPolicy?.globalAllowlist;
+  const deniedScopePrefixes =
+    explicitGuardrailPolicy !== undefined
+      ? explicitGuardrailPolicy.additionalDenylist
+      : unityRelPath.length > 0
+        ? [
+            ...DEFAULT_GUARDRAIL_POLICY.additionalDenylist,
+            `${unityRelPath}/ProjectSettings/ProjectVersion.txt`
+          ]
+        : DEFAULT_GUARDRAIL_POLICY.additionalDenylist;
+
+  return {
+    ...(allowedScopePrefixes !== undefined ? { allowedScopePrefixes } : {}),
+    deniedScopePrefixes
+  };
+}
+
+function formatGovernanceStatusLabel(
+  status: SpecRevisionGovernanceStatus,
+  decisionActor: string | null,
+  decisionNote: string | null,
+  activeSpecRevision: string | null
+): string {
+  switch (status) {
+    case "approved_active":
+      return `APPROVED (active) by ${decisionActor ?? "human"}`;
+    case "approved_superseded":
+      return `SUPERSEDED (previously approved by ${decisionActor ?? "human"}; active revision is ${activeSpecRevision ?? "newer revision"}) — BLOCKED`;
+    case "rejected":
+      return `REJECTED by ${decisionActor ?? "human"}${decisionNote ? ` (reason: ${decisionNote})` : ""} — BLOCKED`;
+    case "conflicting_blocked":
+      return "CONFLICTING DECISIONS — BLOCKED (fail-closed)";
+    case "draft_pending_approval":
+      return "DRAFT — BLOCKED pending human spec approval";
+  }
 }
 
 function parseReviewGateModeFlag(raw: string | undefined): ReviewGateMode | undefined {
@@ -353,6 +431,89 @@ export async function handleTasksImportCommand(args: ParsedCliArgs): Promise<num
   });
 }
 
+export async function handleSpecInspectCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const explicitRevision = getStringFlag(args, "revision");
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
+  const diskArtifacts = extractDiskSpecArtifactPaths(args);
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined || featureId === undefined) {
+    process.stderr.write(
+      "Usage: factory spec inspect --project <key> --feature <feature-id> [--revision <spec-revision>] [--spec-dir <dir> | --gdd <GDD.md> --tech-spec <TECH_SPEC.md> --assets <ASSET_MANIFEST.json> --tasks <TASKS.json>] [--guardrails-policy <yaml>] [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos, governance }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
+    }
+
+    const scopePrefixes = resolveProjectSpecScopePrefixes(project, guardrailPolicyPath);
+    const inspection = await governance.inspectSpecRevision({
+      projectId: project.id,
+      featureId,
+      ...(explicitRevision !== undefined ? { specRevision: explicitRevision } : {}),
+      ...(diskArtifacts !== undefined ? { diskArtifacts } : {}),
+      ...(scopePrefixes.allowedScopePrefixes !== undefined
+        ? { allowedScopePrefixes: scopePrefixes.allowedScopePrefixes }
+        : {}),
+      deniedScopePrefixes: scopePrefixes.deniedScopePrefixes
+    });
+
+    writeJsonOrText(asJson, inspection, () => {
+      const { feature, revision, decision } = inspection;
+      const statusLabel = formatGovernanceStatusLabel(
+        inspection.governanceStatus,
+        decision?.actor ?? null,
+        decision?.note ?? null,
+        inspection.activeSpecRevision
+      );
+      const lines = [
+        `Feature: ${feature.featureId} (project=${project.projectKey}, branch=${feature.gitBranch}, review_gate_mode=${feature.reviewGateMode})`,
+        `Spec Revision: ${revision.specRevision} (id=${revision.id})`,
+        `  governance_status:  ${statusLabel}`,
+        `  production_eligible: ${inspection.productionEligible ? "YES" : "NO (BLOCKED)"}`,
+        `  snapshot_hash:      ${revision.snapshotHash}`,
+        `  gdd_sha256:         ${revision.gddSha256}`,
+        `  tech_spec_sha256:   ${revision.techSpecSha256}`,
+        `  asset_manifest_sha: ${revision.assetManifestSha256}`,
+        `  tasks_json_sha256:  ${revision.tasksJsonSha256}`,
+        `  stored_integrity:   ${inspection.integrity.valid ? "VERIFIED" : `INVALID (${inspection.integrity.issues.join("; ")})`}`,
+        `  disk_verification:  ${inspection.diskVerification !== null ? "VERIFIED (all 4 files match snapshot)" : "not requested"}`,
+        `  active_revision:    ${inspection.activeSpecRevision ?? "none"}`,
+        `  tasks bound:        ${inspection.totalTasks} (Created=${inspection.taskCounts.Created}, Ready=${inspection.taskCounts.Ready}, Running=${inspection.taskCounts.Running}, StaticCheck=${inspection.taskCounts["Static Check"]}, HumanReview=${inspection.taskCounts["Human Review"]}, Completed=${inspection.taskCounts.Completed}, Failed=${inspection.taskCounts.Failed}, Blocked=${inspection.taskCounts.Blocked})`,
+        `  actor_auth_model:   ${inspection.actorAuthBoundary}`
+      ];
+      if (decision !== null) {
+        lines.push(
+          `  decision_record:    ${decision.decision.toUpperCase()} by ${decision.actor} at ${decision.decidedAt} (id=${decision.id})${decision.note ? ` | note=${decision.note}` : ""}`
+        );
+      }
+      if (inspection.productionBlockers.length > 0) {
+        lines.push("  blockers:");
+        for (const blocker of inspection.productionBlockers) {
+          lines.push(`    - ${blocker}`);
+        }
+      }
+      if (inspection.revisionHistory.length > 1) {
+        lines.push(`  revision_history (${inspection.revisionHistory.length}):`);
+        for (const entry of inspection.revisionHistory) {
+          lines.push(
+            `    - ${entry.specRevision} [${entry.governanceStatus}] hash=${entry.snapshotHash.slice(0, 12)}...${entry.decidedBy ? ` by=${entry.decidedBy}` : ""}`
+          );
+        }
+      }
+      return lines.join("\n");
+    });
+
+    return 0;
+  });
+}
+
 export async function handleSpecApproveCommand(args: ParsedCliArgs): Promise<number> {
   const projectKey = getStringFlag(args, "project");
   const featureId = getStringFlag(args, "feature");
@@ -361,6 +522,10 @@ export async function handleSpecApproveCommand(args: ParsedCliArgs): Promise<num
   const actor = getStringFlag(args, "actor");
   const decisionRaw = getStringFlag(args, "decision") ?? "approved";
   const note = getStringFlag(args, "note") ?? null;
+  const reason = getStringFlag(args, "reason") ?? note;
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
+  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
+  const diskArtifacts = extractDiskSpecArtifactPaths(args);
   const asJson = getBooleanFlag(args, "json");
 
   if (
@@ -372,44 +537,169 @@ export async function handleSpecApproveCommand(args: ParsedCliArgs): Promise<num
     (decisionRaw !== "approved" && decisionRaw !== "rejected")
   ) {
     process.stderr.write(
-      "Usage: factory spec approve --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <human-actor> [--decision approved|rejected] [--note \"<text>\"]\n"
+      'Usage: factory spec approve --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <human-actor> [--decision approved|rejected] [--note "<text>"] [--reason "<text>"] [--spec-dir <dir> | --gdd <GDD.md> --tech-spec <TECH_SPEC.md> --assets <ASSET_MANIFEST.json> --tasks <TASKS.json>] [--idempotency-key <key>] [--json]\n'
     );
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDb(args, async ({ repos, governance }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
-      throw new Error(`Project "${projectKey}" not found.`);
-    }
-    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
-    if (feature === undefined) {
-      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
-    }
-    const revision = await repos.specRevisions.getSpecRevisionByKey(feature.id, specRevisionKey);
-    if (revision === undefined) {
-      throw new Error(`Spec revision "${specRevisionKey}" not found for feature "${featureId}".`);
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
     }
 
-    const approval = await repos.specRevisions.recordSpecApproval({
+    const scopePrefixes = resolveProjectSpecScopePrefixes(project, guardrailPolicyPath);
+
+    if (decisionRaw === "rejected") {
+      const rejected = await governance.rejectSpecRevision({
+        projectId: project.id,
+        featureId,
+        specRevision: specRevisionKey,
+        expectedSnapshotHash: expectedHash,
+        actor,
+        reason: reason ?? "",
+        idempotencyKey:
+          explicitIdempotencyKey ??
+          `cli:spec-reject:${project.id}:${featureId}:${specRevisionKey}:${actor}:${randomUUID()}`,
+        ...(diskArtifacts !== undefined ? { diskArtifacts } : {}),
+        ...(scopePrefixes.allowedScopePrefixes !== undefined
+          ? { allowedScopePrefixes: scopePrefixes.allowedScopePrefixes }
+          : {}),
+        deniedScopePrefixes: scopePrefixes.deniedScopePrefixes
+      });
+
+      writeJsonOrText(asJson, rejected, () =>
+        [
+          `Recorded human spec REJECTED for "${rejected.revision.specRevision}" (production BLOCKED; 0 LLM calls)`,
+          `  rejection_id:       ${rejected.rejection.id}`,
+          `  spec_revision_id:   ${rejected.revision.id}`,
+          `  snapshot_hash:      ${rejected.revision.snapshotHash}`,
+          `  actor:              ${rejected.rejection.actor} (${rejected.actorAuthBoundary})`,
+          `  decided_at:         ${rejected.rejection.decidedAt}`,
+          `  reason:             ${rejected.rejection.note ?? ""}`,
+          `  disk_verified:      ${rejected.diskVerification !== null ? "YES" : "not requested"}`,
+          `  idempotent_replay:  ${rejected.idempotentReplay ? "yes" : "no"}`,
+          `  production_blocked: true`,
+          `  llm_rework_started: false`,
+          `  next_required_step: ${rejected.nextRequiredStep}`
+        ].join("\n")
+      );
+      return 0;
+    }
+
+    const approved = await governance.approveSpecRevision({
       projectId: project.id,
-      featureRecordId: feature.id,
-      specRevisionId: revision.id,
-      expectedSpecRevision: specRevisionKey,
+      featureId,
+      specRevision: specRevisionKey,
       expectedSnapshotHash: expectedHash,
-      decision: decisionRaw,
       actor,
       note,
-      idempotencyKey: `cli:spec-approval:${revision.id}:${decisionRaw}:${actor}:${randomUUID()}`
+      idempotencyKey:
+        explicitIdempotencyKey ??
+        `cli:spec-approve:${project.id}:${featureId}:${specRevisionKey}:${actor}:${randomUUID()}`,
+      ...(diskArtifacts !== undefined ? { diskArtifacts } : {}),
+      ...(scopePrefixes.allowedScopePrefixes !== undefined
+        ? { allowedScopePrefixes: scopePrefixes.allowedScopePrefixes }
+        : {}),
+      deniedScopePrefixes: scopePrefixes.deniedScopePrefixes
     });
 
-    writeJsonOrText(asJson, approval, () =>
+    writeJsonOrText(asJson, approved, () => {
+      const lines = [
+        `Recorded human spec APPROVED for "${approved.revision.specRevision}" (production authorized, NOT auto-started)`,
+        `  approval_id:        ${approved.approval.id}`,
+        `  spec_revision_id:   ${approved.revision.id}`,
+        `  snapshot_hash:      ${approved.revision.snapshotHash}`,
+        `  actor:              ${approved.approval.actor} (${approved.actorAuthBoundary})`,
+        `  decided_at:         ${approved.approval.decidedAt}`,
+        `  disk_verified:      ${approved.diskVerification !== null ? "YES" : "not requested"}`,
+        `  idempotent_replay:  ${approved.idempotentReplay ? "yes" : "no"}`,
+        `  production_started: false`
+      ];
+      if (approved.invalidation.supersededSpecRevision !== null) {
+        lines.push(
+          `  superseded_rev:     ${approved.invalidation.supersededSpecRevision} (${approved.invalidation.supersededSpecRevisionId})`,
+          `  invalidated_tasks:  ${approved.invalidation.invalidatedTaskKeys.join(", ") || "none"}`,
+          `  preserved_done:     ${approved.invalidation.preservedCompletedTaskIds.length} completed task(s) preserved`
+        );
+      }
+      return lines.join("\n");
+    });
+    return 0;
+  });
+}
+
+export async function handleSpecRejectCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const specRevisionKey = getStringFlag(args, "revision");
+  const expectedHash = getStringFlag(args, "hash");
+  const actor = getStringFlag(args, "actor");
+  const reason = getStringFlag(args, "reason", "note");
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
+  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
+  const diskArtifacts = extractDiskSpecArtifactPaths(args);
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    specRevisionKey === undefined ||
+    expectedHash === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      'Usage: factory spec reject --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <human-actor> --reason "<non-empty reason>" [--spec-dir <dir> | --gdd <GDD.md> --tech-spec <TECH_SPEC.md> --assets <ASSET_MANIFEST.json> --tasks <TASKS.json>] [--idempotency-key <key>] [--json]\n'
+    );
+    return 1;
+  }
+
+  if (reason === undefined || reason.trim().length === 0) {
+    throw new WorkflowError(
+      "WF_SPEC_REJECTION_REASON_REQUIRED",
+      'Spec revision rejection requires a non-empty --reason "<explanation>".',
+      { featureId, specRevision: specRevisionKey }
+    );
+  }
+
+  return withControlPlaneDb(args, async ({ repos, governance }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
+    }
+
+    const scopePrefixes = resolveProjectSpecScopePrefixes(project, guardrailPolicyPath);
+    const rejected = await governance.rejectSpecRevision({
+      projectId: project.id,
+      featureId,
+      specRevision: specRevisionKey,
+      expectedSnapshotHash: expectedHash,
+      actor,
+      reason,
+      idempotencyKey:
+        explicitIdempotencyKey ??
+        `cli:spec-reject:${project.id}:${featureId}:${specRevisionKey}:${actor}:${randomUUID()}`,
+      ...(diskArtifacts !== undefined ? { diskArtifacts } : {}),
+      ...(scopePrefixes.allowedScopePrefixes !== undefined
+        ? { allowedScopePrefixes: scopePrefixes.allowedScopePrefixes }
+        : {}),
+      deniedScopePrefixes: scopePrefixes.deniedScopePrefixes
+    });
+
+    writeJsonOrText(asJson, rejected, () =>
       [
-        `Recorded human spec ${approval.decision.toUpperCase()} for "${approval.specRevision}"`,
-        `  approval_id:   ${approval.id}`,
-        `  snapshot_hash: ${approval.snapshotHash}`,
-        `  actor:         ${approval.actor}`,
-        `  decided_at:    ${approval.decidedAt}`
+        `Recorded human spec REJECTED for "${rejected.revision.specRevision}" (production BLOCKED; 0 LLM calls)`,
+        `  rejection_id:       ${rejected.rejection.id}`,
+        `  spec_revision_id:   ${rejected.revision.id}`,
+        `  snapshot_hash:      ${rejected.revision.snapshotHash}`,
+        `  actor:              ${rejected.rejection.actor} (${rejected.actorAuthBoundary})`,
+        `  decided_at:         ${rejected.rejection.decidedAt}`,
+        `  reason:             ${rejected.rejection.note ?? ""}`,
+        `  disk_verified:      ${rejected.diskVerification !== null ? "YES" : "not requested"}`,
+        `  idempotent_replay:  ${rejected.idempotentReplay ? "yes" : "no"}`,
+        `  production_blocked: true`,
+        `  llm_rework_started: false`,
+        `  next_required_step: ${rejected.nextRequiredStep}`
       ].join("\n")
     );
     return 0;
@@ -435,21 +725,18 @@ export async function handleTasksListOrStatusCommand(
   return withControlPlaneDb(args, async (ctx) => {
     const project = await ctx.repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
-      throw new Error(`Project "${projectKey}" not found.`);
-    }
-    const feature = await ctx.repos.projects.getFeatureByKey(project.id, featureId);
-    if (feature === undefined) {
-      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
     }
 
-    const revision = await resolveSpecRevisionForDisplay(ctx, feature.id, explicitRevision);
-    if (revision === undefined) {
-      throw new Error(`No spec revisions found for feature "${featureId}".`);
-    }
+    const inspection = await ctx.governance.inspectSpecRevision({
+      projectId: project.id,
+      featureId,
+      ...(explicitRevision !== undefined ? { specRevision: explicitRevision } : {})
+    });
 
-    const approval = await ctx.repos.specRevisions.getApprovedSpecRevision(revision.id);
+    const { feature, revision, decision } = inspection;
     const tasks = await ctx.repos.tasks.listTasksBySpecRevision(revision.id);
-    const leases = await ctx.repos.telemetryLeases.listHoldingLeases(project.id);
+    const leases = inspection.holdingLeases;
 
     const completion = await ctx.workflow.checkFeatureCompletionEligibility({
       featureRecordId: feature.id,
@@ -461,13 +748,28 @@ export async function handleTasksListOrStatusCommand(
     const payload = {
       projectKey: project.projectKey,
       featureId: feature.featureId,
+      featureStatus: feature.status,
       gitBranch: feature.gitBranch,
       reviewGateMode: feature.reviewGateMode,
       specRevision: revision.specRevision,
       specRevisionId: revision.id,
       snapshotHash: revision.snapshotHash,
-      specApproved: approval !== undefined,
-      specApprovedBy: approval?.actor ?? null,
+      specGovernanceStatus: inspection.governanceStatus,
+      specApproved: inspection.governanceStatus === "approved_active",
+      specApprovedBy:
+        inspection.governanceStatus === "approved_active" ||
+        inspection.governanceStatus === "approved_superseded"
+          ? (decision?.actor ?? null)
+          : null,
+      specDecision: decision?.decision ?? null,
+      specDecidedBy: decision?.actor ?? null,
+      specDecidedAt: decision?.decidedAt ?? null,
+      specDecisionNote: decision?.note ?? null,
+      activeSpecRevisionId: inspection.activeSpecRevisionId,
+      activeSpecRevision: inspection.activeSpecRevision,
+      revisionCount: inspection.revisionHistory.length,
+      productionEligible: inspection.productionEligible,
+      productionBlockers: inspection.productionBlockers,
       eligibleForCompletion: completion.eligibleForCompletion,
       blockingReasons: completion.blockingReasons,
       holdingLeases: leases,
@@ -485,9 +787,15 @@ export async function handleTasksListOrStatusCommand(
     };
 
     writeJsonOrText(asJson, payload, () => {
+      const statusLabel = formatGovernanceStatusLabel(
+        inspection.governanceStatus,
+        decision?.actor ?? null,
+        decision?.note ?? null,
+        inspection.activeSpecRevision
+      );
       const lines = [
-        `Feature: ${feature.featureId} (branch=${feature.gitBranch}, review_gate_mode=${feature.reviewGateMode})`,
-        `Spec Revision: ${revision.specRevision} (${revision.snapshotHash.slice(0, 12)}...) | Approved: ${approval ? `YES by ${approval.actor}` : "NO — BLOCKED pending human spec approval"}`,
+        `Feature: ${feature.featureId} (status=${feature.status}, branch=${feature.gitBranch}, review_gate_mode=${feature.reviewGateMode})`,
+        `Spec Revision: ${revision.specRevision} (${revision.snapshotHash.slice(0, 12)}...) | Governance: ${statusLabel}`,
         ""
       ];
       for (const t of tasks) {
@@ -504,9 +812,15 @@ export async function handleTasksListOrStatusCommand(
       if (detailed) {
         lines.push(
           "",
+          `Active Spec Revision: ${inspection.activeSpecRevision ?? "none"} (total revisions: ${inspection.revisionHistory.length})`,
           `Holding Leases: ${leases.length} (${leases.map((l) => `${l.slotId}:${l.status}:token=${l.fencingToken}`).join(", ") || "none"})`,
           `Completion Eligible: ${completion.eligibleForCompletion ? "YES" : "NO"}`
         );
+        if (inspection.productionBlockers.length > 0) {
+          for (const blocker of inspection.productionBlockers) {
+            lines.push(`  spec_blocker: ${blocker}`);
+          }
+        }
         if (completion.blockingReasons.length > 0) {
           for (const reason of completion.blockingReasons) {
             lines.push(`  blocker: ${reason}`);
@@ -1275,6 +1589,25 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
 }
 
 export function formatCliError(error: unknown): string {
+  if (error instanceof WorkflowError) {
+    return redactSecretsFromText(error.message);
+  }
+  if (
+    error instanceof RepositoryError ||
+    error instanceof CliArgError ||
+    error instanceof SchedulerError ||
+    error instanceof WorktreeError
+  ) {
+    const prefix = `[${error.code}] `;
+    const msg = error.message.startsWith(prefix) ? error.message : `${prefix}${error.message}`;
+    return redactSecretsFromText(msg);
+  }
+  if (error instanceof FactoryConfigError) {
+    return redactSecretsFromText(`[FACTORY_CONFIG_ERROR] ${error.message}`);
+  }
+  if (error instanceof ContractValidationError) {
+    return redactSecretsFromText(`[CONTRACT_VALIDATION_ERROR] ${error.message}`);
+  }
   const message = error instanceof Error ? error.message : String(error);
   return redactSecretsFromText(message);
 }

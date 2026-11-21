@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Unity-first engine integration boundary (0 LLM; CLI runner deferred to FCT-P1-03).",
+  "description": "Unity-first CLI batchmode adapter and C# Editor Builder integration (0 LLM; FCT-P1-03).",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

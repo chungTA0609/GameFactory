@@ -1,4 +1,4 @@
-import type { TaskState } from "../repositories/types.js";
+import type { SpecApprovalDecision, TaskState } from "../repositories/types.js";
 
 export type WorkflowErrorCode =
   | "WF_INVALID_TRANSITION"
@@ -6,6 +6,18 @@ export type WorkflowErrorCode =
   | "WF_STALE_ATTEMPT"
   | "WF_STALE_SPEC_REVISION"
   | "WF_SPEC_APPROVAL_REQUIRED"
+  | "WF_SPEC_REVISION_REJECTED"
+  | "WF_SPEC_REVISION_SUPERSEDED"
+  | "WF_SPEC_FEATURE_MISMATCH"
+  | "WF_SPEC_HASH_MISMATCH"
+  | "WF_SPEC_ARTIFACT_MISSING"
+  | "WF_SPEC_ARTIFACT_INVALID"
+  | "WF_SPEC_ARTIFACT_MODIFIED"
+  | "WF_SPEC_REJECTION_REASON_REQUIRED"
+  | "WF_SPEC_ALREADY_APPROVED"
+  | "WF_SPEC_ALREADY_REJECTED"
+  | "WF_SPEC_CONFLICTING_DECISION"
+  | "WF_SPEC_ACTIVE_TASKS_BLOCKING_SWITCH"
   | "WF_UNAUTHORIZED_ACTOR"
   | "WF_REVIEW_FEEDBACK_REQUIRED"
   | "WF_BUDGET_POLICY_VIOLATION"
@@ -21,10 +33,22 @@ export type WorkflowErrorCode =
   | "WF_ENTITY_NOT_FOUND";
 
 export interface WorkflowErrorDetails {
+  readonly projectId?: string;
+  readonly featureId?: string;
+  readonly featureRecordId?: string;
   readonly taskId?: string;
   readonly attemptId?: string;
   readonly specRevisionId?: string;
   readonly specRevision?: string;
+  readonly expectedSnapshotHash?: string;
+  readonly actualSnapshotHash?: string;
+  readonly activeSpecRevisionId?: string;
+  readonly decision?: SpecApprovalDecision;
+  readonly existingDecision?: SpecApprovalDecision;
+  readonly modifiedArtifacts?: readonly string[];
+  readonly missingArtifacts?: readonly string[];
+  readonly blockingTaskIds?: readonly string[];
+  readonly blockingLeaseIds?: readonly string[];
   readonly fromState?: TaskState;
   readonly toState?: TaskState;
 }

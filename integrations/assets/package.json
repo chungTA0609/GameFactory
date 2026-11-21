@@ -1,0 +1,24 @@
+{
+  "name": "@game-factory/integration-assets",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-LLM deterministic Asset Pipeline: approved ASSET_MANIFEST.json -> acquisition -> SHA-256 cache -> staging -> Unity import (FCT-P1-04).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@game-factory/contracts": "workspace:*",
+    "@game-factory/integration-unity": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "clean": "tsc -b --clean"
+  }
+}

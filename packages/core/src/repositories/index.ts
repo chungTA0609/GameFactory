@@ -30,8 +30,12 @@ export {
 export { ProjectFeatureRepository } from "./projects.js";
 
 export {
+  canonicalSpecJson,
+  computeSpecArtifactDigests,
   computeSpecSnapshotHash,
-  SpecRevisionRepository
+  sha256NormalizedSpecText,
+  SpecRevisionRepository,
+  type ComputedSpecArtifactDigests
 } from "./spec-revisions.js";
 
 export { TaskPersistenceRepository } from "./tasks.js";

@@ -25,6 +25,8 @@ import {
   handleReviewCommand,
   handleRunDeterministicCommand,
   handleSpecApproveCommand,
+  handleSpecInspectCommand,
+  handleSpecRejectCommand,
   handleTasksImportCommand,
   handleTasksListOrStatusCommand
 } from "./commands.js";
@@ -98,7 +100,9 @@ function formatHelp(): string {
     "  factory tasks import [options]      Validate and import a runtime feature spec bundle (GDD, TECH_SPEC, ASSET_MANIFEST, TASKS.json)",
     "  factory tasks list [options]        List persisted tasks and states for a feature revision",
     "  factory status [options]            Show feature approval, tasks, active leases, and completion blockers",
-    "  factory spec approve [options]      Record mandatory human approval/rejection bound to exact revision & snapshot hash",
+    "  factory spec inspect [options]      Inspect a draft/persisted immutable spec revision, 4-file hashes, and approval state",
+    "  factory spec approve [options]      Record mandatory human approval bound to exact revision & snapshot hash",
+    "  factory spec reject [options]       Record explicit human rejection with mandatory reason (blocks production, 0 LLM)",
     "  factory run deterministic [options] Run a 0-LLM deterministic task through P0-08 guardrails & P0-12 static checks",
     "  factory review [options]            Record minimal P0 human review decision (approve | rework --note | block --note)",
     "",
@@ -181,6 +185,21 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   "tasks list": new Set(["help", "json", "config", "project", "feature", "revision"]),
   status: new Set(["help", "json", "config", "project", "feature", "revision"]),
+  "spec inspect": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "spec-dir",
+    "gdd",
+    "tech-spec",
+    "assets",
+    "tasks",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
   "spec approve": new Set([
     "help",
     "json",
@@ -191,7 +210,36 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "hash",
     "actor",
     "decision",
-    "note"
+    "note",
+    "reason",
+    "spec-dir",
+    "gdd",
+    "tech-spec",
+    "assets",
+    "tasks",
+    "guardrails-policy",
+    "guardrail-policy",
+    "idempotency-key"
+  ]),
+  "spec reject": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "reason",
+    "note",
+    "spec-dir",
+    "gdd",
+    "tech-spec",
+    "assets",
+    "tasks",
+    "guardrails-policy",
+    "guardrail-policy",
+    "idempotency-key"
   ]),
   "run deterministic": new Set([
     "help",
@@ -296,10 +344,22 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return await handleTasksListOrStatusCommand(parsed, true);
     }
 
+    if (cmd === "spec" && subcmd === "inspect") {
+      assertExactPositionalCount(parsed, 2, "spec inspect");
+      assertAllowedFlagsForCommand(parsed, "spec inspect", COMMAND_ALLOWED_FLAGS["spec inspect"]!);
+      return await handleSpecInspectCommand(parsed);
+    }
+
     if (cmd === "spec" && subcmd === "approve") {
       assertExactPositionalCount(parsed, 2, "spec approve");
       assertAllowedFlagsForCommand(parsed, "spec approve", COMMAND_ALLOWED_FLAGS["spec approve"]!);
       return await handleSpecApproveCommand(parsed);
+    }
+
+    if (cmd === "spec" && subcmd === "reject") {
+      assertExactPositionalCount(parsed, 2, "spec reject");
+      assertAllowedFlagsForCommand(parsed, "spec reject", COMMAND_ALLOWED_FLAGS["spec reject"]!);
+      return await handleSpecRejectCommand(parsed);
     }
 
     if (cmd === "run" && subcmd === "deterministic") {

@@ -186,7 +186,12 @@ export class DagScheduler {
     await this.#workflow.assertSpecRevisionApproved(
       input.specRevisionId,
       input.expectedSpecRevision,
-      input.expectedSnapshotHash
+      input.expectedSnapshotHash,
+      undefined,
+      {
+        expectedProjectId: input.projectId,
+        expectedFeatureRecordId: input.featureRecordId
+      }
     );
 
     const revision = await this.#repos.specRevisions.getSpecRevisionById(input.specRevisionId);
@@ -511,6 +516,20 @@ export class DagScheduler {
     try {
       for (const candidateTask of eligibleReadyTasks) {
         const claimed = await this.#db.withTransaction(async (tx) => {
+          // Re-verify exact human approval, non-rejection, and active revision inside the
+          // claim transaction (FOR SHARE) before locking the task and acquiring a slot lease,
+          // closing the TOCTOU window against concurrent rejection or revision superseding.
+          await this.#workflow.assertSpecRevisionApproved(
+            input.specRevisionId,
+            input.expectedSpecRevision,
+            input.expectedSnapshotHash,
+            tx,
+            {
+              expectedProjectId: input.projectId,
+              expectedFeatureRecordId: input.featureRecordId
+            }
+          );
+
           const lockedTaskRes = await tx.query<{
             id: string;
             current_state: TaskState;

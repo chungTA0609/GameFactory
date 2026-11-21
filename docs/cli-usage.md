@@ -77,8 +77,20 @@ corepack pnpm run factory -- tasks import `
 ```
 All imported tasks start in state `Created` and cannot run until a human approves the exact immutable spec revision and snapshot hash.
 
-### 6. Approve or Reject an Immutable Spec Revision (`factory spec approve`)
+### 6. Inspect, Approve, or Reject an Immutable Spec Revision (`FCT-P1-02`)
+> **Trusted-local actor boundary:** The local CLI validates human actor names and rejects AI/system identifiers (`ai`, `llm`, `bot`, `agent`, `codex`, `antigravity`, `system`, `auto`) at both the application and PostgreSQL constraint layers, but does **not** perform cryptographic user authentication (`trusted_local_cli_unauthenticated`).
+
 ```powershell
+# Inspect a draft or persisted immutable revision and its four-file SHA-256 hashes
+# (optionally verify disk-exported files against the stored PostgreSQL snapshot):
+corepack pnpm run factory -- spec inspect `
+  --config .\factory.config.yaml `
+  --project my-mobile-game `
+  --feature market-stall-interaction `
+  --revision rev-001 `
+  --spec-dir .\specs\market-stall-interaction\rev-001
+
+# Approve an exact immutable revision snapshot (authorizes future production; NEVER auto-starts workers):
 corepack pnpm run factory -- spec approve `
   --config .\factory.config.yaml `
   --project my-mobile-game `
@@ -86,10 +98,23 @@ corepack pnpm run factory -- spec approve `
   --revision rev-001 `
   --hash <64-hex-snapshot-hash> `
   --actor human-reviewer `
-  --decision approved `
-  --note "Scope and budgets verified"
+  --spec-dir .\specs\market-stall-interaction\rev-001 `
+  --note "Scope, assets, and task DAG verified"
+
+# Reject an exact immutable revision snapshot with a mandatory reason (blocks production; 0 LLM calls):
+corepack pnpm run factory -- spec reject `
+  --config .\factory.config.yaml `
+  --project my-mobile-game `
+  --feature market-stall-interaction `
+  --revision rev-001 `
+  --hash <64-hex-snapshot-hash> `
+  --actor human-reviewer `
+  --reason "Gameplay requirements need revision before production"
 ```
-AI/system actor names (`ai`, `llm`, `bot`, `agent`, `codex`, `antigravity`, `system`, `auto`) are rejected by both application guards and PostgreSQL constraints.
+Notes:
+- `--spec-dir <dir>` (or explicit `--gdd`, `--tech-spec`, `--assets`, `--tasks`) verifies all four files on disk against the authoritative persisted revision; any missing, invalid, or post-generation modified file is rejected until a new immutable revision is created.
+- Approving a newer revision (`rev-002`) supersedes the earlier active revision (`rev-001`), preserves completed work and historical audit trails, invalidates remaining non-terminal tasks on the superseded revision, and refuses activation if any task on the prior revision is currently `Running`, in `Static Check`, or holds an active/recovery-blocked worktree/Unity lease.
+- Rejected revisions cannot later be approved; submit a new immutable draft revision instead.
 
 ### 7. Inspect Persisted Tasks and Feature Status (`factory tasks list` / `factory status`)
 ```powershell

@@ -197,6 +197,15 @@ importers:
         specifier: workspace:*
         version: link:../../packages/worker
 
+  integrations/assets:
+    dependencies:
+      '@game-factory/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@game-factory/integration-unity':
+        specifier: workspace:*
+        version: link:../unity
+
   integrations/unity:
     dependencies:
       '@game-factory/contracts':
@@ -226,6 +235,9 @@ importers:
       '@game-factory/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@game-factory/core':
+        specifier: workspace:*
+        version: link:../core
 
 packages:
 

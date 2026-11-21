@@ -31,6 +31,7 @@ interface FeatureRow {
   readonly review_gate_mode: ReviewGateMode;
   readonly git_branch: string;
   readonly status: FeatureStatus;
+  readonly active_spec_revision_id?: string | null;
   readonly created_at: Date | string;
   readonly updated_at: Date | string;
 }
@@ -62,6 +63,7 @@ function mapFeatureRow(row: FeatureRow): FeatureRecord {
     reviewGateMode: row.review_gate_mode,
     gitBranch: row.git_branch,
     status: row.status,
+    activeSpecRevisionId: row.active_spec_revision_id ?? null,
     createdAt: toIsoString(row.created_at),
     updatedAt: toIsoString(row.updated_at)
   };

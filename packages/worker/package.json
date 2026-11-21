@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Stateless Code & Scene Worker adapter boundary (no LLM calls in FCT-P0-01).",
+  "description": "Stateless Execution & Tool Layer worker package (Spec & Plan Generator in FCT-P1-01; task execution adapters in FCT-P1-05..08).",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -13,7 +13,8 @@
     }
   },
   "dependencies": {
-    "@game-factory/contracts": "workspace:*"
+    "@game-factory/contracts": "workspace:*",
+    "@game-factory/core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -b",

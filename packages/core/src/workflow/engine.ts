@@ -81,16 +81,49 @@ export class WorkflowEngine {
 
   /**
    * Independent human spec-approval guard: verifies that the exact immutable
-   * (spec_revision_id, spec_revision, snapshot_hash) has an explicit human
-   * 'approved' record in spec_approvals. Required in both per_task and milestone_only.
+   * (spec_revision_id, spec_revision, snapshot_hash) has a valid human 'approved'
+   * record in spec_approvals, has NO 'rejected' record, belongs to the expected
+   * project/feature, and has NOT been superseded by a newer active approved revision.
+   *
+   * Acquires `FOR SHARE` row locks in canonical order (`features` -> `spec_revisions`
+   * -> `spec_approvals`) so concurrent approve/reject/revision-switch transactions
+   * cannot race with task promotion, claiming, or execution start.
    */
   public async assertSpecRevisionApproved(
     specRevisionId: string,
     expectedSpecRevision: string,
     expectedSnapshotHash: string,
-    executor: SqlExecutor = this.#db
+    executor: SqlExecutor = this.#db,
+    options?: {
+      readonly expectedProjectId?: string;
+      readonly expectedFeatureRecordId?: string;
+    }
   ): Promise<SpecApprovalRecord> {
     assertImmutableRevisionValue(expectedSpecRevision, specRevisionId);
+
+    const normalizedHash = expectedSnapshotHash.trim();
+    if (!/^[a-f0-9]{64}$/.test(normalizedHash)) {
+      throw new WorkflowError(
+        "WF_SPEC_HASH_MISMATCH",
+        `Invalid snapshot hash "${expectedSnapshotHash}"; expected 64-character lowercase SHA-256 hex digest.`,
+        { specRevisionId, specRevision: expectedSpecRevision, expectedSnapshotHash }
+      );
+    }
+
+    // Lock owning feature row FIRST (`FOR SHARE`), matching `features -> spec_revisions -> tasks`
+    // lock order used by SpecRevisionGovernanceService to guarantee deadlock-free concurrency.
+    await executor.query(
+      `
+      SELECT f.id
+      FROM features f
+      JOIN spec_revisions sr ON sr.feature_record_id = f.id
+      WHERE sr.id = $1
+      FOR SHARE OF f
+      `,
+      [specRevisionId]
+    );
+
+    await executor.query("SELECT id FROM spec_revisions WHERE id = $1 FOR SHARE", [specRevisionId]);
 
     const revision = await this.#repos.specRevisions.getSpecRevisionById(specRevisionId, executor);
     if (revision === undefined) {
@@ -102,30 +135,116 @@ export class WorkflowEngine {
     }
 
     if (
-      revision.specRevision !== expectedSpecRevision ||
-      revision.snapshotHash !== expectedSnapshotHash
+      (options?.expectedProjectId !== undefined &&
+        revision.projectId !== options.expectedProjectId) ||
+      (options?.expectedFeatureRecordId !== undefined &&
+        revision.featureRecordId !== options.expectedFeatureRecordId)
     ) {
       throw new WorkflowError(
+        "WF_SPEC_FEATURE_MISMATCH",
+        `Spec revision "${revision.specRevision}" (${revision.id}) does not belong to requested project/feature.`,
+        {
+          ...(options?.expectedProjectId !== undefined
+            ? { projectId: options.expectedProjectId }
+            : {}),
+          ...(options?.expectedFeatureRecordId !== undefined
+            ? { featureRecordId: options.expectedFeatureRecordId }
+            : {}),
+          specRevisionId,
+          specRevision: revision.specRevision
+        }
+      );
+    }
+
+    const feature = await this.#repos.projects.getFeatureById(revision.featureRecordId, executor);
+    if (feature === undefined || feature.projectId !== revision.projectId) {
+      throw new WorkflowError(
+        "WF_ENTITY_NOT_FOUND",
+        `Owning feature "${revision.featureRecordId}" for spec revision "${specRevisionId}" does not exist.`,
+        { featureRecordId: revision.featureRecordId, specRevisionId }
+      );
+    }
+
+    if (revision.specRevision !== expectedSpecRevision) {
+      throw new WorkflowError(
         "WF_STALE_SPEC_REVISION",
-        `Spec revision mismatch: expected "${expectedSpecRevision}" (${expectedSnapshotHash}), found "${revision.specRevision}" (${revision.snapshotHash}).`,
+        `Spec revision mismatch: expected "${expectedSpecRevision}", found "${revision.specRevision}".`,
         { specRevisionId, specRevision: revision.specRevision }
       );
     }
 
-    const approval = await this.#repos.specRevisions.getApprovedSpecRevision(
+    if (revision.snapshotHash !== normalizedHash) {
+      throw new WorkflowError(
+        "WF_SPEC_HASH_MISMATCH",
+        `Spec revision snapshot hash mismatch for "${revision.specRevision}": expected "${normalizedHash}", authoritative hash is "${revision.snapshotHash}".`,
+        {
+          specRevisionId,
+          specRevision: revision.specRevision,
+          expectedSnapshotHash: normalizedHash,
+          actualSnapshotHash: revision.snapshotHash
+        }
+      );
+    }
+
+    await executor.query(
+      "SELECT id FROM spec_approvals WHERE spec_revision_id = $1 FOR SHARE",
+      [specRevisionId]
+    );
+    const decisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
       specRevisionId,
       executor
     );
+
+    const rejected = decisions.find((d) => d.decision === "rejected");
+    if (rejected !== undefined) {
+      throw new WorkflowError(
+        "WF_SPEC_REVISION_REJECTED",
+        `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) was REJECTED by "${rejected.actor}" (${rejected.note ?? "no reason"}); production is blocked.`,
+        {
+          projectId: revision.projectId,
+          featureRecordId: revision.featureRecordId,
+          specRevisionId,
+          specRevision: revision.specRevision,
+          existingDecision: "rejected"
+        }
+      );
+    }
+
+    const approval = decisions.find((d) => d.decision === "approved");
     if (
       approval === undefined ||
       approval.decision !== "approved" ||
+      approval.projectId !== revision.projectId ||
+      approval.featureRecordId !== revision.featureRecordId ||
       approval.specRevision !== revision.specRevision ||
       approval.snapshotHash !== revision.snapshotHash
     ) {
       throw new WorkflowError(
         "WF_SPEC_APPROVAL_REQUIRED",
         `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) has not been approved by a human; production cannot start.`,
-        { specRevisionId, specRevision: revision.specRevision }
+        {
+          projectId: revision.projectId,
+          featureRecordId: revision.featureRecordId,
+          specRevisionId,
+          specRevision: revision.specRevision
+        }
+      );
+    }
+
+    if (
+      feature.activeSpecRevisionId !== null &&
+      feature.activeSpecRevisionId !== revision.id
+    ) {
+      throw new WorkflowError(
+        "WF_SPEC_REVISION_SUPERSEDED",
+        `Spec revision "${revision.specRevision}" (${revision.id}) has been superseded by active approved revision "${feature.activeSpecRevisionId}"; tasks on superseded revisions cannot execute.`,
+        {
+          projectId: revision.projectId,
+          featureRecordId: revision.featureRecordId,
+          specRevisionId,
+          specRevision: revision.specRevision,
+          activeSpecRevisionId: feature.activeSpecRevisionId
+        }
       );
     }
 
@@ -287,7 +406,7 @@ export class WorkflowEngine {
   public async markTaskReady(input: MarkTaskReadyInput): Promise<MarkTaskReadyResult> {
     try {
       return await this.#db.withTransaction(async (tx) => {
-        await this.assertSpecRevisionApproved(
+        const approval = await this.assertSpecRevisionApproved(
           input.expectedSpecRevisionId,
           input.expectedSpecRevision,
           input.expectedSnapshotHash,
@@ -295,6 +414,16 @@ export class WorkflowEngine {
         );
 
         const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        if (
+          task.projectId !== approval.projectId ||
+          task.featureRecordId !== approval.featureRecordId
+        ) {
+          throw new WorkflowError(
+            "WF_SPEC_FEATURE_MISMATCH",
+            `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
+            { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
+          );
+        }
         assertTransitionAllowed(task.currentState, "Ready", { taskId: task.id });
         if (task.currentState !== "Created") {
           throw new WorkflowError(
@@ -387,7 +516,7 @@ export class WorkflowEngine {
     executor?: SqlExecutor
   ): Promise<TransitionAttemptResult> {
     return this.#runInTx(executor, async (tx) => {
-      await this.assertSpecRevisionApproved(
+      const approval = await this.assertSpecRevisionApproved(
         input.expectedSpecRevisionId,
         input.expectedSpecRevision,
         input.expectedSnapshotHash,
@@ -395,6 +524,16 @@ export class WorkflowEngine {
       );
 
       const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+      if (
+        task.projectId !== approval.projectId ||
+        task.featureRecordId !== approval.featureRecordId
+      ) {
+        throw new WorkflowError(
+          "WF_SPEC_FEATURE_MISMATCH",
+          `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
+          { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
+        );
+      }
       assertTransitionAllowed(task.currentState, "Running", {
         taskId: task.id,
         attemptId: input.attemptId
@@ -817,6 +956,18 @@ export class WorkflowEngine {
   public async resolveFailedTask(input: ResolveFailedTaskInput): Promise<ResolveFailedTaskResult> {
     try {
       return await this.#db.withTransaction(async (tx) => {
+        // Lock owning feature row FIRST (`FOR SHARE`) so subsequent assertSpecRevisionApproved
+        // follows canonical lock ordering (`features -> spec_revisions -> tasks`).
+        await tx.query(
+          `
+          SELECT f.id
+          FROM features f
+          JOIN spec_revisions sr ON sr.feature_record_id = f.id
+          WHERE sr.id = $1
+          FOR SHARE OF f
+          `,
+          [input.expectedSpecRevisionId]
+        );
         const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
         if (task.currentState !== "Failed") {
           throw new WorkflowError(
@@ -1138,7 +1289,7 @@ export class WorkflowEngine {
 
     try {
       return await this.#db.withTransaction(async (tx) => {
-        await this.assertSpecRevisionApproved(
+        const approval = await this.assertSpecRevisionApproved(
           input.expectedSpecRevisionId,
           input.expectedSpecRevision,
           input.expectedSnapshotHash,
@@ -1146,6 +1297,16 @@ export class WorkflowEngine {
         );
 
         const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        if (
+          task.projectId !== approval.projectId ||
+          task.featureRecordId !== approval.featureRecordId
+        ) {
+          throw new WorkflowError(
+            "WF_SPEC_FEATURE_MISMATCH",
+            `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
+            { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
+          );
+        }
         assertTransitionAllowed(task.currentState, "Completed", {
           taskId: task.id,
           attemptId: input.attemptId
@@ -1262,7 +1423,7 @@ export class WorkflowEngine {
 
     try {
       return await this.#db.withTransaction(async (tx) => {
-        await this.assertSpecRevisionApproved(
+        const approval = await this.assertSpecRevisionApproved(
           input.expectedSpecRevisionId,
           input.expectedSpecRevision,
           input.expectedSnapshotHash,
@@ -1270,6 +1431,16 @@ export class WorkflowEngine {
         );
 
         const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        if (
+          task.projectId !== approval.projectId ||
+          task.featureRecordId !== approval.featureRecordId
+        ) {
+          throw new WorkflowError(
+            "WF_SPEC_FEATURE_MISMATCH",
+            `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
+            { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
+          );
+        }
         assertTransitionAllowed(task.currentState, "Ready", {
           taskId: task.id,
           attemptId: input.reviewedAttemptId
@@ -1343,7 +1514,7 @@ export class WorkflowEngine {
 
     try {
       return await this.#db.withTransaction(async (tx) => {
-        await this.assertSpecRevisionApproved(
+        const approval = await this.assertSpecRevisionApproved(
           input.expectedSpecRevisionId,
           input.expectedSpecRevision,
           input.expectedSnapshotHash,
@@ -1351,6 +1522,16 @@ export class WorkflowEngine {
         );
 
         const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+        if (
+          task.projectId !== approval.projectId ||
+          task.featureRecordId !== approval.featureRecordId
+        ) {
+          throw new WorkflowError(
+            "WF_SPEC_FEATURE_MISMATCH",
+            `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
+            { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
+          );
+        }
         assertTransitionAllowed(task.currentState, "Blocked", {
           taskId: task.id,
           attemptId: input.attemptId
@@ -1464,10 +1645,14 @@ export class WorkflowEngine {
       );
     }
 
-    const specApproval = await this.#repos.specRevisions.getApprovedSpecRevision(
+    const rawSpecApproval = await this.#repos.specRevisions.getApprovedSpecRevision(
       options.specRevisionId,
       executor
     );
+    const isSuperseded =
+      feature.activeSpecRevisionId !== null &&
+      feature.activeSpecRevisionId !== options.specRevisionId;
+    const specApproval = isSuperseded ? undefined : rawSpecApproval;
     const tasks = await this.#repos.tasks.listTasksBySpecRevision(options.specRevisionId, executor);
 
     const approvedTaskRows = await executor.query<{ task_id: string }>(
@@ -1483,7 +1668,7 @@ export class WorkflowEngine {
 
     const humanApprovedTaskIds = new Set(approvedTaskRows.rows.map((row) => row.task_id));
 
-    return evaluateFeatureCompletionEligibility({
+    const eligibility = evaluateFeatureCompletionEligibility({
       featureRecordId: options.featureRecordId,
       specRevisionId: options.specRevisionId,
       specRevision: options.expectedSpecRevision,
@@ -1493,5 +1678,20 @@ export class WorkflowEngine {
       tasks,
       humanApprovedTaskIds
     });
+
+    if (isSuperseded) {
+      return {
+        ...eligibility,
+        specApproved: false,
+        eligibleForCompletion: false,
+        eligibleForRelease: false,
+        blockingReasons: [
+          `Spec revision "${options.expectedSpecRevision}" (${options.specRevisionId}) has been superseded by active revision "${feature.activeSpecRevisionId}".`,
+          ...eligibility.blockingReasons
+        ]
+      };
+    }
+
+    return eligibility;
   }
 }

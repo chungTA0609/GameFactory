@@ -79,10 +79,11 @@ export type ParsedBridgeCommand =
       readonly reason: string;
     };
 
-const MANDATORY_P0_MIGRATIONS = [
+const MANDATORY_SCHEMA_MIGRATIONS = [
   "0001_initial_factory_schema",
   "0002_lease_fencing_and_recovery",
-  "0003_nullable_usage_metrics"
+  "0003_nullable_usage_metrics",
+  "0004_spec_revision_governance"
 ] as const;
 
 const MCP_SUPPORTED_PROTOCOL_VERSION = "2024-11-05";
@@ -2236,7 +2237,7 @@ async function probePostgres(input: {
     try {
       inspection = await inspectMigrationStatus(db, {
         migrationsDir: input.migrationsDir,
-        requiredVersions: MANDATORY_P0_MIGRATIONS
+        requiredVersions: MANDATORY_SCHEMA_MIGRATIONS
       });
     } catch (error) {
       const detail = redactSecretsFromText(

@@ -44,3 +44,25 @@ export {
 } from "./state-machine.js";
 
 export { WorkflowEngine } from "./engine.js";
+
+export {
+  classifySpecRevisionGovernanceStatus,
+  REVISION_DEPENDENT_CACHE_SCOPES,
+  SPEC_ACTOR_AUTH_BOUNDARY,
+  SpecRevisionGovernanceService,
+  verifyDiskSpecArtifactsAgainstRevision,
+  verifyPersistedSpecRevisionIntegrity,
+  type ApproveSpecRevisionInput,
+  type ApproveSpecRevisionResult,
+  type DiskSpecArtifactPaths,
+  type DiskSpecVerificationResult,
+  type InspectSpecRevisionInput,
+  type PersistedSpecIntegrityResult,
+  type RejectSpecRevisionInput,
+  type RejectSpecRevisionResult,
+  type RevisionDependentCacheScope,
+  type SpecRevisionGovernanceStatus,
+  type SpecRevisionHistoryEntry,
+  type SpecRevisionInspection,
+  type SpecRevisionInvalidationSummary
+} from "./spec-governance.js";

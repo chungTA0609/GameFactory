@@ -28,6 +28,7 @@ import type {
 } from "./types.js";
 
 const FEATURE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 const VALID_REVIEW_GATE_MODES: ReadonlySet<ReviewGateMode> = new Set([
   "per_task",
   "milestone_only"
@@ -52,6 +53,7 @@ interface FeatureRow {
   readonly review_gate_mode: ReviewGateMode;
   readonly git_branch: string;
   readonly status: FeatureStatus;
+  readonly active_spec_revision_id?: string | null;
   readonly created_at: Date | string;
   readonly updated_at: Date | string;
 }
@@ -414,26 +416,72 @@ function mapFeatureRow(row: FeatureRow): FeatureRecord {
     reviewGateMode: row.review_gate_mode,
     gitBranch: row.git_branch,
     status: row.status,
+    activeSpecRevisionId: row.active_spec_revision_id ?? null,
     createdAt: toIsoString(row.created_at),
     updatedAt: toIsoString(row.updated_at)
   };
 }
 
-function sha256Text(text: string): string {
+export function sha256NormalizedSpecText(text: string): string {
   return createHash("sha256").update(text.replace(/\r\n/g, "\n"), "utf8").digest("hex");
 }
 
-function canonicalJson(value: unknown): string {
+function sha256Text(text: string): string {
+  return sha256NormalizedSpecText(text);
+}
+
+export function canonicalSpecJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+    return `[${value.map((item) => canonicalSpecJson(item)).join(",")}]`;
   }
   const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
     a.localeCompare(b)
   );
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalSpecJson(v)}`).join(",")}}`;
+}
+
+function canonicalJson(value: unknown): string {
+  return canonicalSpecJson(value);
+}
+
+export interface ComputedSpecArtifactDigests {
+  readonly gddSha256: string;
+  readonly techSpecSha256: string;
+  readonly assetManifestSha256: string;
+  readonly tasksJsonSha256: string;
+  readonly snapshotHash: string;
+}
+
+export function computeSpecArtifactDigests(input: {
+  readonly featureId: string;
+  readonly specRevision: string;
+  readonly gddContent: string;
+  readonly techSpecContent: string;
+  readonly assetManifest: AssetManifestDocument;
+  readonly tasksDocument: RuntimeTasksDocument;
+}): ComputedSpecArtifactDigests {
+  const gddSha256 = sha256NormalizedSpecText(input.gddContent);
+  const techSpecSha256 = sha256NormalizedSpecText(input.techSpecContent);
+  const assetManifestSha256 = sha256NormalizedSpecText(canonicalSpecJson(input.assetManifest));
+  const tasksJsonSha256 = sha256NormalizedSpecText(canonicalSpecJson(input.tasksDocument));
+  const snapshotHash = computeSpecSnapshotHash({
+    featureId: input.featureId,
+    specRevision: input.specRevision,
+    gddSha256,
+    techSpecSha256,
+    assetManifestSha256,
+    tasksJsonSha256
+  });
+  return {
+    gddSha256,
+    techSpecSha256,
+    assetManifestSha256,
+    tasksJsonSha256,
+    snapshotHash
+  };
 }
 
 export function computeSpecSnapshotHash(parts: {
@@ -952,34 +1000,140 @@ export class SpecRevisionRepository {
     return result.rows[0] !== undefined ? mapSpecRevisionRow(result.rows[0]) : undefined;
   }
 
+  public async listSpecRevisionsByFeature(
+    featureRecordId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly SpecRevisionRecord[]> {
+    const result = await executor.query<SpecRevisionRow>(
+      `
+      SELECT *
+      FROM spec_revisions
+      WHERE feature_record_id = $1
+      ORDER BY created_at DESC, id DESC
+      `,
+      [featureRecordId]
+    );
+    return result.rows.map(mapSpecRevisionRow);
+  }
+
+  public async listSpecDecisionsByRevision(
+    specRevisionId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly SpecApprovalRecord[]> {
+    const result = await executor.query<SpecApprovalRow>(
+      `
+      SELECT *
+      FROM spec_approvals
+      WHERE spec_revision_id = $1
+      ORDER BY decided_at ASC, id ASC
+      `,
+      [specRevisionId]
+    );
+    return result.rows.map(mapSpecApprovalRow);
+  }
+
+  public async listSpecDecisionsByFeature(
+    featureRecordId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly SpecApprovalRecord[]> {
+    const result = await executor.query<SpecApprovalRow>(
+      `
+      SELECT *
+      FROM spec_approvals
+      WHERE feature_record_id = $1
+      ORDER BY decided_at DESC, id DESC
+      `,
+      [featureRecordId]
+    );
+    return result.rows.map(mapSpecApprovalRow);
+  }
+
   /**
-   * Records a human approval or rejection bound to an exact immutable spec revision
-   * and snapshot hash (never a mutable 'latest' pointer). Duplicate approvals for the
-   * same revision or idempotency key are rejected by database unique constraints.
+   * Records an immutable human approval or rejection bound to an exact immutable spec revision
+   * and snapshot hash (never a mutable 'latest' pointer). Locks the owning feature and revision
+   * rows to prevent concurrent conflicting approve/reject races, requires a non-empty rejection
+   * reason when decision="rejected", and supports exact idempotency-key replay without ever
+   * overwriting an existing decision.
    */
-  public async recordSpecApproval(input: RecordSpecApprovalInput): Promise<SpecApprovalRecord> {
+  public async recordSpecApproval(
+    input: RecordSpecApprovalInput,
+    executor?: SqlExecutor
+  ): Promise<SpecApprovalRecord> {
     const actor = input.actor.trim();
     if (actor.length === 0 || FORBIDDEN_AI_ACTORS.has(actor.toLowerCase())) {
       throw new RepositoryError(
         "DB_INVALID_INPUT",
-        `Actor "${input.actor}" is not permitted to record spec approval; human actor required (ADR-11).`
+        `Actor "${input.actor}" is not permitted to record spec approval/rejection; human actor required (ADR-11).`
+      );
+    }
+
+    if (input.decision !== "approved" && input.decision !== "rejected") {
+      throw new RepositoryError(
+        "DB_INVALID_INPUT",
+        `Invalid spec decision ${JSON.stringify(input.decision)}; expected "approved" or "rejected".`
+      );
+    }
+
+    const expectedSnapshotHash = input.expectedSnapshotHash.trim();
+    if (!SHA256_HEX_PATTERN.test(expectedSnapshotHash)) {
+      throw new RepositoryError(
+        "DB_INVALID_INPUT",
+        `Invalid expectedSnapshotHash "${input.expectedSnapshotHash}": expected 64-character lowercase SHA-256 hex digest.`
+      );
+    }
+
+    const idempotencyKey = input.idempotencyKey.trim();
+    if (idempotencyKey.length === 0) {
+      throw new RepositoryError("DB_INVALID_INPUT", "idempotencyKey must be non-empty.");
+    }
+
+    const normalizedNote =
+      input.note !== undefined && input.note !== null && input.note.trim().length > 0
+        ? input.note.trim()
+        : null;
+
+    if (input.decision === "rejected" && normalizedNote === null) {
+      throw new RepositoryError(
+        "DB_INVALID_INPUT",
+        'Spec revision rejection requires a non-empty rejection reason ("note").'
       );
     }
 
     const approvalId = input.id ?? randomUUID();
 
-    return this.#db.withTransaction(async (tx) => {
+    return this.#runInTx(executor, async (tx) => {
+      // Lock feature first, then revision (consistent lock order across governance & workflow).
+      const featureLock = await tx.query<FeatureRow>(
+        `
+        SELECT *
+        FROM features
+        WHERE id = $1 AND project_id = $2
+        FOR UPDATE
+        `,
+        [input.featureRecordId, input.projectId]
+      );
+      const featureRow = featureLock.rows[0];
+      if (featureRow === undefined) {
+        throw new RepositoryError(
+          "DB_NOT_FOUND",
+          `Feature "${input.featureRecordId}" not found under project "${input.projectId}".`
+        );
+      }
+
       const revisionCheck = await tx.query<{
         id: string;
+        project_id: string;
+        feature_record_id: string;
         spec_revision: string;
         snapshot_hash: string;
       }>(
         `
-        SELECT id, spec_revision, snapshot_hash
+        SELECT id, project_id, feature_record_id, spec_revision, snapshot_hash
         FROM spec_revisions
-        WHERE id = $1 AND project_id = $2 AND feature_record_id = $3
+        WHERE id = $1
+        FOR UPDATE
         `,
-        [input.specRevisionId, input.projectId, input.featureRecordId]
+        [input.specRevisionId]
       );
 
       const rev = revisionCheck.rows[0];
@@ -990,13 +1144,66 @@ export class SpecRevisionRepository {
         );
       }
 
+      if (rev.project_id !== input.projectId || rev.feature_record_id !== input.featureRecordId) {
+        throw new RepositoryError(
+          "DB_INVALID_INPUT",
+          `Spec revision "${input.specRevisionId}" does not belong to feature "${input.featureRecordId}" in project "${input.projectId}".`
+        );
+      }
+
       if (
         rev.spec_revision !== input.expectedSpecRevision ||
-        rev.snapshot_hash !== input.expectedSnapshotHash
+        rev.snapshot_hash !== expectedSnapshotHash
       ) {
         throw new RepositoryError(
           "DB_INVALID_INPUT",
-          `Approval target mismatch: expected revision "${input.expectedSpecRevision}" (${input.expectedSnapshotHash}) does not match stored immutable revision.`
+          `Approval target mismatch: expected revision "${input.expectedSpecRevision}" (${expectedSnapshotHash}) does not match stored immutable revision "${rev.spec_revision}" (${rev.snapshot_hash}).`
+        );
+      }
+
+      const existingRows = await tx.query<SpecApprovalRow>(
+        `
+        SELECT *
+        FROM spec_approvals
+        WHERE spec_revision_id = $1 OR idempotency_key = $2
+        ORDER BY decided_at ASC, id ASC
+        `,
+        [input.specRevisionId, idempotencyKey]
+      );
+
+      for (const existing of existingRows.rows) {
+        if (existing.idempotency_key === idempotencyKey) {
+          const sameRequest =
+            existing.spec_revision_id === input.specRevisionId &&
+            existing.spec_revision === rev.spec_revision &&
+            existing.snapshot_hash === rev.snapshot_hash &&
+            existing.decision === input.decision &&
+            existing.actor === actor &&
+            (existing.note ?? null) === normalizedNote;
+          if (sameRequest) {
+            return mapSpecApprovalRow(existing);
+          }
+          throw new RepositoryError(
+            "DB_DUPLICATE_CONFLICT",
+            `Idempotency key "${idempotencyKey}" already exists for a different spec governance decision.`
+          );
+        }
+      }
+
+      const existingForRevision = existingRows.rows.filter(
+        (row) => row.spec_revision_id === input.specRevisionId
+      );
+      if (existingForRevision.length > 0) {
+        const first = existingForRevision[0]!;
+        if (first.decision === input.decision) {
+          throw new RepositoryError(
+            "DB_DUPLICATE_CONFLICT",
+            `Spec revision "${rev.spec_revision}" (${rev.snapshot_hash}) has already been ${first.decision} by "${first.actor}" at ${toIsoString(first.decided_at)}.`
+          );
+        }
+        throw new RepositoryError(
+          "DB_DUPLICATE_CONFLICT",
+          `Conflicting decision "${input.decision}" for spec revision "${rev.spec_revision}": revision was already "${first.decision}" by "${first.actor}" at ${toIsoString(first.decided_at)}.`
         );
       }
 
@@ -1018,14 +1225,48 @@ export class SpecRevisionRepository {
           rev.snapshot_hash,
           input.decision,
           actor,
-          input.note ?? null,
-          input.idempotencyKey
+          normalizedNote,
+          idempotencyKey
         ]
       );
 
       const approvalRow = inserted.rows[0];
       if (approvalRow === undefined) {
         throw new RepositoryError("DB_TRANSACTION_FAILED", "Failed to persist spec approval.");
+      }
+
+      if (input.manageFeatureState !== false) {
+        if (input.decision === "approved") {
+          const currentActiveId = featureRow.active_spec_revision_id ?? null;
+          if (currentActiveId !== null && currentActiveId !== rev.id) {
+            throw new RepositoryError(
+              "DB_CONSTRAINT_VIOLATION",
+              `Feature "${featureRow.feature_id}" already has active approved spec revision "${currentActiveId}". Use SpecRevisionGovernanceService.approveSpecRevision to safely switch active revisions and invalidate dependent tasks.`
+            );
+          }
+          await tx.query(
+            `
+            UPDATE features
+            SET
+              active_spec_revision_id = $1,
+              status = CASE WHEN status IN ('spec_pending', 'blocked') THEN 'spec_approved' ELSE status END,
+              updated_at = NOW()
+            WHERE id = $2
+            `,
+            [rev.id, featureRow.id]
+          );
+        } else if ((featureRow.active_spec_revision_id ?? null) === null) {
+          await tx.query(
+            `
+            UPDATE features
+            SET
+              status = CASE WHEN status = 'spec_pending' THEN 'blocked' ELSE status END,
+              updated_at = NOW()
+            WHERE id = $1
+            `,
+            [featureRow.id]
+          );
+        }
       }
 
       await tx.query(
@@ -1046,7 +1287,8 @@ export class SpecRevisionRepository {
             approval_id: approvalId,
             spec_revision: rev.spec_revision,
             snapshot_hash: rev.snapshot_hash,
-            decision: input.decision
+            decision: input.decision,
+            note: normalizedNote
           })
         ]
       );
@@ -1061,12 +1303,18 @@ export class SpecRevisionRepository {
   ): Promise<SpecApprovalRecord | undefined> {
     const result = await executor.query<SpecApprovalRow>(
       `
-      SELECT * FROM spec_approvals
-      WHERE spec_revision_id = $1 AND decision = 'approved'
-      LIMIT 1
+      SELECT *
+      FROM spec_approvals
+      WHERE spec_revision_id = $1
+      ORDER BY decided_at ASC, id ASC
       `,
       [specRevisionId]
     );
-    return result.rows[0] !== undefined ? mapSpecApprovalRow(result.rows[0]) : undefined;
+    // Fail closed if ANY rejection row exists on this immutable spec revision.
+    if (result.rows.some((row) => row.decision === "rejected")) {
+      return undefined;
+    }
+    const approvedRow = result.rows.find((row) => row.decision === "approved");
+    return approvedRow !== undefined ? mapSpecApprovalRow(approvedRow) : undefined;
   }
 }

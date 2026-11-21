@@ -98,6 +98,8 @@ export interface FeatureRecord {
   readonly reviewGateMode: ReviewGateMode;
   readonly gitBranch: string;
   readonly status: FeatureStatus;
+  /** Currently active approved immutable spec revision ID (null until approved; FCT-P1-02). */
+  readonly activeSpecRevisionId: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -208,6 +210,12 @@ export interface RecordSpecApprovalInput {
   readonly actor: string;
   readonly note?: string | null;
   readonly idempotencyKey: string;
+  /**
+   * When true (default), updates `features.active_spec_revision_id` / `features.status`
+   * when activating an initial approval. Set false when `SpecRevisionGovernanceService`
+   * manages feature activation and revision invalidation inside the same transaction.
+   */
+  readonly manageFeatureState?: boolean;
 }
 
 export interface TaskRecord {
