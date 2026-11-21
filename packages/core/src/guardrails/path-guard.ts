@@ -15,19 +15,24 @@ import type {
   CompiledScopeRule,
   GuardrailPolicyConfig,
   GuardrailViolation,
-  ScopeRuleMatchKind
+  ScopeRuleMatchKind,
+  WorktreeLeafKind,
+  WorktreePathInspectionResult
 } from "./types.js";
 
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const EXACT_FILE_LEAF_PATTERN = /^[^.].*\.[^.]+$/;
 
-function normalizeForFsCompare(absPath: string): string {
-  const cleaned = resolve(absPath).replaceAll("/", "\\").replace(/\\+$/, "");
-  return process.platform === "win32" ? cleaned.toLowerCase() : cleaned;
+export function normalizeForFsCompare(absPath: string): string {
+  const resolved = resolve(absPath);
+  if (process.platform === "win32") {
+    return resolved.replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+  }
+  return resolved.replace(/\/+$/, "");
 }
 
-function isWithinDirectory(rootAbs: string, candidateAbs: string): boolean {
+export function isWithinDirectory(rootAbs: string, candidateAbs: string): boolean {
   const rel = relative(resolve(rootAbs), resolve(candidateAbs));
   if (rel === "") {
     return false;
@@ -373,6 +378,234 @@ export function isUnityMetaPath(normalizedPath: string): boolean {
 }
 
 /**
+ * Validates a concrete repository-relative path lexically (no wildcards, traversal,
+ * drive letters, UNC/root prefixes, control chars, empty segments, or colons/ADS).
+ */
+export function validateConcreteRelativePath(
+  rawPath: string
+): { readonly normalized: string | null; readonly violations: readonly GuardrailViolation[] } {
+  return validateLexicalRelativePath(rawPath, { allowWildcards: false });
+}
+
+function getErrnoCode(error: unknown): string | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : null;
+}
+
+/**
+ * Canonicalizes a worktree root via `realpathSync.native` and confirms it is a directory.
+ * Converts expected filesystem errors into structured failures without swallowing
+ * unexpected programming errors.
+ */
+export function canonicalizeWorktreeRoot(
+  worktreePath: string
+):
+  | { readonly ok: true; readonly canonicalRoot: string }
+  | { readonly ok: false; readonly reason: string; readonly fsErrorCode?: string } {
+  if (worktreePath.trim().length === 0) {
+    return { ok: false, reason: "Worktree root path must be non-empty." };
+  }
+  try {
+    const canonicalRoot = realpathSync.native(resolve(worktreePath));
+    const rootStat = lstatSync(canonicalRoot);
+    if (!rootStat.isDirectory()) {
+      return {
+        ok: false,
+        reason: `Worktree root "${worktreePath}" is not a directory.`
+      };
+    }
+    return { ok: true, canonicalRoot };
+  } catch (error) {
+    const fsCode = getErrnoCode(error);
+    if (fsCode === null) {
+      throw error;
+    }
+    const detail = error instanceof Error ? error.message : "worktree root inaccessible";
+    return {
+      ok: false,
+      reason: `Cannot canonicalize worktree root "${worktreePath}": ${detail}`,
+      fsErrorCode: fsCode
+    };
+  }
+}
+
+/**
+ * Walks EVERY ancestor component from `realWorktreeRoot` down to `normalizedPath` using
+ * `lstatSync` + `realpathSync.native` + canonical boundary comparison.
+ *
+ * Detects and fails closed on:
+ * - POSIX symlinks, Windows symlinks, and NTFS directory junctions (`isSymbolicLink()` / `ELOOP`)
+ * - Mount points / reparse points whose `realpathSync.native` diverges from the lexical subpath
+ * - Any target resolving outside `realWorktreeRoot`
+ * - Non-directory intermediate ancestors (caught consistently on Windows and POSIX)
+ * - Expected filesystem access errors (`EACCES`, `EPERM`, `ENOTDIR`, etc.)
+ */
+export function inspectPathInCanonicalWorktree(
+  realWorktreeRoot: string,
+  normalizedPath: string
+): WorktreePathInspectionResult {
+  const violations: GuardrailViolation[] = [];
+  const expectedAbs = resolve(realWorktreeRoot, normalizedPath);
+
+  if (!isWithinDirectory(realWorktreeRoot, expectedAbs)) {
+    violations.push({
+      code: "GRD_PATH_OUTSIDE_REPO",
+      path: normalizedPath,
+      message: `Resolved path "${expectedAbs}" escapes worktree root "${realWorktreeRoot}".`
+    });
+    return {
+      safe: false,
+      existsOnDisk: false,
+      expectedAbsolutePath: expectedAbs,
+      canonicalAbsolutePath: null,
+      leafKind: "missing",
+      violations
+    };
+  }
+
+  const segments = normalizedPath.split("/");
+  let currentLexical = realWorktreeRoot;
+  let existsOnDisk = true;
+  let leafKind: WorktreeLeafKind = "missing";
+  let leafCanonicalAbs: string | null = null;
+
+  for (let i = 0; i < segments.length; i += 1) {
+    currentLexical = resolve(currentLexical, segments[i]!);
+    const partialRel = segments.slice(0, i + 1).join("/");
+    let stat;
+    try {
+      stat = lstatSync(currentLexical);
+    } catch (error) {
+      const code = getErrnoCode(error);
+      if (code === null) {
+        throw error;
+      }
+      if (code === "ENOENT") {
+        existsOnDisk = false;
+        leafKind = "missing";
+        break;
+      }
+      if (code === "ELOOP") {
+        violations.push({
+          code: "GRD_SYMLINK_FORBIDDEN",
+          path: normalizedPath,
+          message: `Symbolic link loop detected at "${partialRel}"; symlinks/reparse points are forbidden.`
+        });
+        existsOnDisk = false;
+        break;
+      }
+      if (code === "ENOTDIR") {
+        violations.push({
+          code: "GRD_PATH_INVALID",
+          path: normalizedPath,
+          message: `Path "${normalizedPath}" traverses through a non-directory entry.`
+        });
+        existsOnDisk = false;
+        break;
+      }
+      const detail = error instanceof Error ? error.message : "lstat failure";
+      violations.push({
+        code: "GRD_PATH_VERIFICATION_FAILED",
+        path: normalizedPath,
+        message: `Failed to inspect path component "${currentLexical}" (${code}): ${detail}`
+      });
+      existsOnDisk = false;
+      break;
+    }
+
+    if (stat.isSymbolicLink()) {
+      violations.push({
+        code: "GRD_SYMLINK_FORBIDDEN",
+        path: normalizedPath,
+        message: `Symbolic link or NTFS junction detected at "${partialRel}"; symlinks/reparse points are forbidden.`
+      });
+      if (i < segments.length - 1) {
+        existsOnDisk = false;
+      }
+      break;
+    }
+
+    let realCurrent: string;
+    try {
+      realCurrent = realpathSync.native(currentLexical);
+    } catch (error) {
+      const code = getErrnoCode(error);
+      if (code === null) {
+        throw error;
+      }
+      if (i < segments.length - 1) {
+        existsOnDisk = false;
+      }
+      if (code === "ELOOP") {
+        violations.push({
+          code: "GRD_SYMLINK_FORBIDDEN",
+          path: normalizedPath,
+          message: `Symbolic link loop detected while canonicalizing "${partialRel}"; symlinks/reparse points are forbidden.`
+        });
+        break;
+      }
+      if (code === "ENOENT") {
+        violations.push({
+          code: "GRD_REPARSE_OR_ESCAPE_FORBIDDEN",
+          path: normalizedPath,
+          message: `Path component "${partialRel}" could not be canonicalized (dangling reparse target or concurrent removal).`
+        });
+        break;
+      }
+      const detail = error instanceof Error ? error.message : "realpath failure";
+      violations.push({
+        code: "GRD_PATH_VERIFICATION_FAILED",
+        path: normalizedPath,
+        message: `Failed to canonicalize "${currentLexical}" (${code}): ${detail}`
+      });
+      break;
+    }
+
+    if (
+      !isWithinDirectory(realWorktreeRoot, realCurrent) ||
+      normalizeForFsCompare(realCurrent) !== normalizeForFsCompare(currentLexical)
+    ) {
+      violations.push({
+        code: "GRD_REPARSE_OR_ESCAPE_FORBIDDEN",
+        path: normalizedPath,
+        message: `Path component "${partialRel}" resolves to "${realCurrent}", diverging from worktree path "${currentLexical}".`
+      });
+      if (i < segments.length - 1) {
+        existsOnDisk = false;
+      }
+      break;
+    }
+
+    if (i < segments.length - 1 && !stat.isDirectory()) {
+      violations.push({
+        code: "GRD_PATH_INVALID",
+        path: normalizedPath,
+        message: `Path "${normalizedPath}" traverses through non-directory entry "${partialRel}".`
+      });
+      existsOnDisk = false;
+      break;
+    }
+
+    if (i === segments.length - 1) {
+      leafKind = stat.isFile() ? "file" : stat.isDirectory() ? "directory" : "other";
+      leafCanonicalAbs = realCurrent;
+    }
+  }
+
+  return {
+    safe: violations.length === 0,
+    existsOnDisk,
+    expectedAbsolutePath: expectedAbs,
+    canonicalAbsolutePath: violations.length === 0 && existsOnDisk ? leafCanonicalAbs : null,
+    leafKind,
+    violations
+  };
+}
+
+/**
  * Walks every path ancestor inside `worktreeRoot` to detect:
  * - POSIX symlinks, Windows symlinks, and NTFS directory junctions (`lstatSync.isSymbolicLink()`)
  * - Mount points / reparse points whose `realpathSync.native` diverges from the lexical subpath
@@ -397,7 +630,7 @@ export function verifyCandidatePathInWorktree(input: {
   const policy = input.policy ?? DEFAULT_GUARDRAIL_POLICY;
   const violations: GuardrailViolation[] = [];
 
-  const lexical = validateLexicalRelativePath(input.rawPath, { allowWildcards: false });
+  const lexical = validateConcreteRelativePath(input.rawPath);
   if (lexical.normalized === null) {
     return {
       allowed: false,
@@ -415,16 +648,34 @@ export function verifyCandidatePathInWorktree(input: {
   const isUnitySerializedYaml = isUnitySerializedYamlPath(normalizedPath);
   const isUnityMeta = isUnityMetaPath(normalizedPath);
 
-  let realWorktreeRoot: string;
-  try {
-    realWorktreeRoot = realpathSync.native(resolve(input.worktreePath));
-    const rootStat = lstatSync(realWorktreeRoot);
-    if (!rootStat.isDirectory()) {
-      violations.push({
-        code: "GRD_PATH_VERIFICATION_FAILED",
-        path: normalizedPath,
-        message: `Worktree root "${input.worktreePath}" is not a directory.`
-      });
+  const rootCheck = canonicalizeWorktreeRoot(input.worktreePath);
+  if (!rootCheck.ok) {
+    violations.push({
+      code: "GRD_PATH_VERIFICATION_FAILED",
+      path: normalizedPath,
+      message: rootCheck.reason
+    });
+    return {
+      allowed: false,
+      rawPath: input.rawPath,
+      normalizedPath,
+      canonicalAbsolutePath: null,
+      existsOnDisk: false,
+      isUnitySerializedYaml,
+      isUnityMeta,
+      violations
+    };
+  }
+
+  const realWorktreeRoot = rootCheck.canonicalRoot;
+  const inspection = inspectPathInCanonicalWorktree(realWorktreeRoot, normalizedPath);
+  const expectedAbs = inspection.expectedAbsolutePath;
+  const existsOnDisk = inspection.existsOnDisk;
+
+  if (inspection.violations.length > 0) {
+    violations.push(...inspection.violations);
+    // Preserve early return when the resolved path itself escapes worktree root.
+    if (inspection.violations[0]?.code === "GRD_PATH_OUTSIDE_REPO") {
       return {
         allowed: false,
         rawPath: input.rawPath,
@@ -436,113 +687,9 @@ export function verifyCandidatePathInWorktree(input: {
         violations
       };
     }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : "worktree root inaccessible";
-    violations.push({
-      code: "GRD_PATH_VERIFICATION_FAILED",
-      path: normalizedPath,
-      message: `Cannot canonicalize worktree root "${input.worktreePath}": ${detail}`
-    });
-    return {
-      allowed: false,
-      rawPath: input.rawPath,
-      normalizedPath,
-      canonicalAbsolutePath: null,
-      existsOnDisk: false,
-      isUnitySerializedYaml,
-      isUnityMeta,
-      violations
-    };
   }
 
-  const expectedAbs = resolve(realWorktreeRoot, normalizedPath);
-  if (!isWithinDirectory(realWorktreeRoot, expectedAbs)) {
-    violations.push({
-      code: "GRD_PATH_OUTSIDE_REPO",
-      path: normalizedPath,
-      message: `Resolved path "${expectedAbs}" escapes worktree root "${realWorktreeRoot}".`
-    });
-    return {
-      allowed: false,
-      rawPath: input.rawPath,
-      normalizedPath,
-      canonicalAbsolutePath: null,
-      existsOnDisk: false,
-      isUnitySerializedYaml,
-      isUnityMeta,
-      violations
-    };
-  }
-
-  // Ancestor walk: detect symlinks, Windows junctions, and reparse points at every existing level.
   const segments = normalizedPath.split("/");
-  let currentLexical = realWorktreeRoot;
-  let existsOnDisk = true;
-
-  for (let i = 0; i < segments.length; i += 1) {
-    currentLexical = resolve(currentLexical, segments[i]!);
-    let stat;
-    try {
-      stat = lstatSync(currentLexical);
-    } catch (error) {
-      const code = (error as { code?: unknown }).code;
-      if (code === "ENOENT") {
-        existsOnDisk = false;
-        break;
-      }
-      if (code === "ENOTDIR") {
-        violations.push({
-          code: "GRD_PATH_INVALID",
-          path: normalizedPath,
-          message: `Path "${normalizedPath}" traverses through a non-directory entry.`
-        });
-        existsOnDisk = false;
-        break;
-      }
-      const detail = error instanceof Error ? error.message : "lstat failure";
-      violations.push({
-        code: "GRD_PATH_VERIFICATION_FAILED",
-        path: normalizedPath,
-        message: `Failed to inspect path component "${currentLexical}": ${detail}`
-      });
-      existsOnDisk = false;
-      break;
-    }
-
-    if (stat.isSymbolicLink()) {
-      violations.push({
-        code: "GRD_SYMLINK_FORBIDDEN",
-        path: normalizedPath,
-        message: `Symbolic link or NTFS junction detected at "${segments.slice(0, i + 1).join("/")}"; symlinks/reparse points are forbidden.`
-      });
-      break;
-    }
-
-    let realCurrent: string;
-    try {
-      realCurrent = realpathSync.native(currentLexical);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : "realpath failure";
-      violations.push({
-        code: "GRD_PATH_VERIFICATION_FAILED",
-        path: normalizedPath,
-        message: `Failed to canonicalize "${currentLexical}": ${detail}`
-      });
-      break;
-    }
-
-    if (
-      !isWithinDirectory(realWorktreeRoot, realCurrent) ||
-      normalizeForFsCompare(realCurrent) !== normalizeForFsCompare(currentLexical)
-    ) {
-      violations.push({
-        code: "GRD_REPARSE_OR_ESCAPE_FORBIDDEN",
-        path: normalizedPath,
-        message: `Path component "${segments.slice(0, i + 1).join("/")}" resolves to "${realCurrent}", diverging from worktree path "${currentLexical}".`
-      });
-      break;
-    }
-  }
 
   // Mandatory secret & excluded cache checks (non-overridable).
   for (const segment of segments) {

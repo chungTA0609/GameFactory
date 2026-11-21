@@ -40,6 +40,17 @@ export interface IndexedFileEntry {
   readonly indexedAt: string;
 }
 
+export interface ContextTraversalStats {
+  /** Number of verified directories entered during discovery (distinct from indexed files). */
+  readonly visitedDirectories: number;
+  /** Number of directory entries inspected during discovery (distinct from indexed files). */
+  readonly visitedEntries: number;
+  /** Number of eligible files ultimately indexed. */
+  readonly indexedFiles: number;
+  /** True when discovery stopped early due to directory, entry, or depth traversal bounds. */
+  readonly truncatedByTraversalLimit: boolean;
+}
+
 export interface ScopedContextIndex {
   readonly indexKey: string;
   readonly specRevisionId: string;
@@ -52,6 +63,7 @@ export interface ScopedContextIndex {
   readonly aggregateHash: string;
   readonly builtAt: string;
   readonly cacheHit: boolean;
+  readonly traversalStats?: ContextTraversalStats;
 }
 
 export interface FileSlice {
@@ -138,6 +150,12 @@ export interface BuildScopedIndexInput {
   readonly unityEditorVersion: string;
   readonly maxIndexedFiles?: number;
   readonly maxFileBytes?: number;
+  /** Maximum number of directories visited during discovery, independent of accepted files. */
+  readonly maxVisitedDirectories?: number;
+  /** Maximum total directory entries inspected during discovery, independent of accepted files. */
+  readonly maxVisitedEntries?: number;
+  /** Maximum directory recursion depth beneath a verified scope root. */
+  readonly maxTraversalDepth?: number;
 }
 
 export interface BuildTaskPacketInput {

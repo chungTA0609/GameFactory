@@ -49,6 +49,12 @@ export interface PatchPolicyThresholds {
   readonly maxDeletedLineRatioForExistingFile: number;
   /** Permitted text extensions for localized worker patches (never .unity/.prefab/.meta). */
   readonly allowedTextPatchExtensions: readonly string[];
+  /**
+   * Explicitly authorized regular Git file modes for unified diff headers
+   * (subset of ["100644", "100755"]; defaults to ["100644"]).
+   * Symlink (120000) and gitlink/submodule (160000) modes are always forbidden.
+   */
+  readonly allowedGitFileModes?: readonly string[];
 }
 
 export interface GuardrailPolicyConfig {
@@ -85,6 +91,17 @@ export interface CanonicalPathCheckResult {
   readonly existsOnDisk: boolean;
   readonly isUnitySerializedYaml: boolean;
   readonly isUnityMeta: boolean;
+  readonly violations: readonly GuardrailViolation[];
+}
+
+export type WorktreeLeafKind = "file" | "directory" | "other" | "missing";
+
+export interface WorktreePathInspectionResult {
+  readonly safe: boolean;
+  readonly existsOnDisk: boolean;
+  readonly expectedAbsolutePath: string;
+  readonly canonicalAbsolutePath: string | null;
+  readonly leafKind: WorktreeLeafKind;
   readonly violations: readonly GuardrailViolation[];
 }
 

@@ -62,13 +62,21 @@ export const DEFAULT_ALLOWED_TEXT_PATCH_EXTENSIONS: readonly string[] = [
   ".yml"
 ];
 
+export const PERMITTED_REGULAR_GIT_FILE_MODES: ReadonlySet<string> = new Set([
+  "100644",
+  "100755"
+]);
+
+export const DEFAULT_ALLOWED_GIT_FILE_MODES: readonly string[] = ["100644"];
+
 export const DEFAULT_PATCH_POLICY: PatchPolicyThresholds = {
   maxPatchBytes: 256 * 1024,
   maxFilesPerPatch: 50,
   maxChangedLinesPerFile: 400,
   fullFileRewriteMinLines: 40,
   maxDeletedLineRatioForExistingFile: 0.9,
-  allowedTextPatchExtensions: DEFAULT_ALLOWED_TEXT_PATCH_EXTENSIONS
+  allowedTextPatchExtensions: DEFAULT_ALLOWED_TEXT_PATCH_EXTENSIONS,
+  allowedGitFileModes: DEFAULT_ALLOWED_GIT_FILE_MODES
 };
 
 export const DEFAULT_GUARDRAIL_POLICY: GuardrailPolicyConfig = {
@@ -161,6 +169,30 @@ export function createGuardrailPolicy(
     }
   }
 
+  const rawAllowedModes =
+    patchOverrides.allowedGitFileModes ?? DEFAULT_ALLOWED_GIT_FILE_MODES;
+  const allowedGitFileModes: string[] = [];
+  const seenModes = new Set<string>();
+  for (const rawMode of rawAllowedModes) {
+    const mode = rawMode.trim();
+    if (!PERMITTED_REGULAR_GIT_FILE_MODES.has(mode)) {
+      throw new GuardrailError(
+        "GRD_INVALID_POLICY",
+        `Guardrail policy field "patchPolicy.allowedGitFileModes" contains forbidden or invalid Git mode "${rawMode}"; only regular-file modes 100644 and 100755 may be authorized.`
+      );
+    }
+    if (!seenModes.has(mode)) {
+      seenModes.add(mode);
+      allowedGitFileModes.push(mode);
+    }
+  }
+  if (allowedGitFileModes.length === 0) {
+    throw new GuardrailError(
+      "GRD_INVALID_POLICY",
+      'Guardrail policy field "patchPolicy.allowedGitFileModes" must authorize at least one regular Git file mode (100644 or 100755).'
+    );
+  }
+
   return {
     schemaVersion: "1.0",
     globalAllowlist: overrides.globalAllowlist ?? DEFAULT_GUARDRAIL_POLICY.globalAllowlist,
@@ -188,7 +220,8 @@ export function createGuardrailPolicy(
           DEFAULT_PATCH_POLICY.maxDeletedLineRatioForExistingFile,
         "patchPolicy.maxDeletedLineRatioForExistingFile"
       ),
-      allowedTextPatchExtensions
+      allowedTextPatchExtensions,
+      allowedGitFileModes
     }
   };
 }
@@ -285,6 +318,14 @@ export function loadGuardrailPolicyFromYaml(filePath: string): GuardrailPolicyCo
             allowedTextPatchExtensions: readStringArray(
               patchRaw["allowedTextPatchExtensions"],
               "patchPolicy.allowedTextPatchExtensions"
+            )
+          }
+        : {}),
+      ...(patchRaw["allowedGitFileModes"] !== undefined
+        ? {
+            allowedGitFileModes: readStringArray(
+              patchRaw["allowedGitFileModes"],
+              "patchPolicy.allowedGitFileModes"
             )
           }
         : {})

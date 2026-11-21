@@ -9,6 +9,7 @@ export {
   TASK_PACKET_SCHEMA_VERSION,
   type BuildScopedIndexInput,
   type BuildTaskPacketInput,
+  type ContextTraversalStats,
   type ExtractedInterfaceSignature,
   type FileSlice,
   type FileSliceRequest,

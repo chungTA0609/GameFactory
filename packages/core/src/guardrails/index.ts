@@ -26,11 +26,14 @@ export type {
   TrustedUnityOperationReceipt,
   TrustedUnityOutputEntry,
   UnityOutputChangeKind,
-  WorktreeDiffInspection
+  WorktreeDiffInspection,
+  WorktreeLeafKind,
+  WorktreePathInspectionResult
 } from "./types.js";
 
 export {
   createGuardrailPolicy,
+  DEFAULT_ALLOWED_GIT_FILE_MODES,
   DEFAULT_ALLOWED_TEXT_PATCH_EXTENSIONS,
   DEFAULT_GUARDRAIL_POLICY,
   DEFAULT_PATCH_POLICY,
@@ -39,16 +42,22 @@ export {
   MANDATORY_EXCLUDED_DIRECTORY_SEGMENTS,
   MANDATORY_SECRET_DIRECTORY_SEGMENTS,
   MANDATORY_SECRET_FILE_PATTERNS,
+  PERMITTED_REGULAR_GIT_FILE_MODES,
   UNITY_META_FILE_PATTERN,
   UNITY_SERIALIZED_YAML_PATTERN
 } from "./policy.js";
 
 export {
+  canonicalizeWorktreeRoot,
   compileDenylistPatterns,
   compileScopeAllowlist,
+  inspectPathInCanonicalWorktree,
   isUnityMetaPath,
   isUnitySerializedYamlPath,
+  isWithinDirectory,
   matchScopeRule,
+  normalizeForFsCompare,
+  validateConcreteRelativePath,
   verifyCandidatePathInWorktree
 } from "./path-guard.js";
 

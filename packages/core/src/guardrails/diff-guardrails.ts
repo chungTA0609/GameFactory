@@ -209,15 +209,23 @@ export class ScopeDiffGuardrails {
         matchMetaViaCompanion: true
       });
 
-      let pathFailed = false;
-      if (check.violations.length > 0) {
-        pathFailed = true;
-        for (const v of check.violations) {
-          recordViolation(v);
+      if (!check.allowed || check.violations.length > 0 || check.normalizedPath === null) {
+        if (check.violations.length > 0) {
+          for (const v of check.violations) {
+            recordViolation(v);
+          }
+        } else {
+          recordViolation({
+            code: "GRD_PATH_VERIFICATION_FAILED",
+            path: check.normalizedPath ?? rawPath,
+            message: `Path verification failed for "${rawPath}".`
+          });
         }
+        continue;
       }
 
-      const normalizedPath = check.normalizedPath ?? rawPath;
+      const normalizedPath = check.normalizedPath;
+      let provenanceFailed = false;
       if (isUnitySerializedYamlPath(normalizedPath) || isUnityMetaPath(normalizedPath)) {
         const provenance = this.#unityAuthority.verifyUnityChangedPath({
           worktreePath: input.worktreePath,
@@ -228,7 +236,7 @@ export class ScopeDiffGuardrails {
           receipts
         });
         if (!provenance.trusted) {
-          pathFailed = true;
+          provenanceFailed = true;
           recordViolation(
             provenance.violation ?? {
               code: "GRD_INVALID_UNITY_PROVENANCE",
@@ -236,13 +244,13 @@ export class ScopeDiffGuardrails {
               message: `Unity provenance verification failed for "${normalizedPath}".`
             }
           );
-        } else if (!pathFailed) {
+        } else {
           trustedUnityPaths.push(normalizedPath);
         }
       }
 
-      if (!pathFailed && check.normalizedPath !== null) {
-        approvedPaths.push(check.normalizedPath);
+      if (!provenanceFailed) {
+        approvedPaths.push(normalizedPath);
       }
     }
 
