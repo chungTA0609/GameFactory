@@ -1,0 +1,194 @@
+import type { ReviewGateMode } from "@game-factory/contracts";
+import type {
+  AuditEventRecord,
+  LeaseResourceType,
+  ResourceLeaseRecord,
+  TaskAttemptRecord,
+  TaskDependencyRecord,
+  TaskRecord
+} from "../repositories/types.js";
+import type {
+  DependencyReleaseEligibility,
+  FeatureCompletionEligibility,
+  TransitionAttemptResult
+} from "../workflow/types.js";
+
+export const MVP_DEFAULT_CONCURRENCY = 1 as const;
+export const MAX_ALLOWED_SLOTS = 2 as const;
+export const MVP_DEFAULT_SLOT_ID = "slot-1" as const;
+export const DEFAULT_SLOT_RESOURCE_TYPE: LeaseResourceType = "unity_editor";
+
+export interface LeaseClaimToken {
+  readonly leaseId: string;
+  readonly projectId: string;
+  readonly resourceType: LeaseResourceType;
+  readonly resourceKey: string;
+  readonly slotId: string;
+  readonly holderId: string;
+  readonly fencingToken: number;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly expiresAt: string;
+}
+
+/**
+ * Narrow internal contract for upcoming FCT-P0-07 (fixed Git worktree manager)
+ * and FCT-P1-03 / FCT-P1-08 (Unity CLI & Stateless Worker):
+ * Every mutating Git/worktree or Unity.exe step MUST verify this lease token
+ * via LeaseFencingGuard.assertLeaseFencingValid before executing.
+ */
+export interface WorktreeSlotBinding {
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly gitBranch: string;
+  readonly slotId: string;
+  readonly lease: LeaseClaimToken;
+}
+
+export interface LeaseFencingGuard {
+  assertLeaseFencingValid(claim: LeaseClaimToken): Promise<ResourceLeaseRecord>;
+  renewClaimedLease(claim: LeaseClaimToken, ttlMs: number): Promise<ResourceLeaseRecord>;
+  releaseClaimedLease(
+    claim: LeaseClaimToken,
+    actor?: string
+  ): Promise<{ readonly lease: ResourceLeaseRecord; readonly alreadyReleased: boolean }>;
+}
+
+/**
+ * Pluggable safety probe used by FCT-P0-07 / FCT-P1-03 to prove that an expired
+ * lease's previous owner process and Unity.exe are no longer alive before clearing
+ * a recovery_blocked slot. If uncertain, return { safeToRecover: false, reason }.
+ */
+export interface SlotLivenessVerifier {
+  verifyOwnerTerminated(
+    lease: ResourceLeaseRecord
+  ): Promise<{ readonly safeToRecover: boolean; readonly reason: string }>;
+}
+
+export interface TaskScheduleStatus {
+  readonly task: TaskRecord;
+  readonly dependencyEligibility: DependencyReleaseEligibility;
+  readonly unmetDependencyTaskIds: readonly string[];
+  readonly unmetDependencyTaskKeys: readonly string[];
+  readonly allDependenciesSatisfied: boolean;
+  readonly topologicalIndex: number;
+}
+
+export interface DagScheduleEvaluation {
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly reviewGateMode: ReviewGateMode;
+  readonly specApproved: boolean;
+  readonly topologicalOrder: readonly string[];
+  readonly statuses: readonly TaskScheduleStatus[];
+  readonly promotableToReady: readonly TaskRecord[];
+  readonly claimableReady: readonly TaskRecord[];
+  readonly waitingOnDependencies: readonly TaskRecord[];
+  readonly waitingForHumanReview: readonly TaskRecord[];
+  readonly activeInFlight: readonly TaskRecord[];
+  readonly failedTasks: readonly TaskRecord[];
+  readonly blockedTasks: readonly TaskRecord[];
+  readonly completedTasks: readonly TaskRecord[];
+}
+
+export interface EvaluateDagScheduleInput {
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly reviewGateMode: ReviewGateMode;
+  readonly specApproved: boolean;
+  readonly tasks: readonly TaskRecord[];
+  readonly dependencies: readonly TaskDependencyRecord[];
+  /** Optional validated topological taskKey order from P0-03 validateTasksDocument. */
+  readonly validatedTaskKeyOrder?: readonly string[];
+}
+
+export interface SchedulerOptions {
+  /** Number of fixed Unity/worktree slots. MVP working default is 1 (max 2 per ADR-07). */
+  readonly maxConcurrency?: number;
+  /** Explicit slot IDs (defaults to ["slot-1"] for concurrency=1). */
+  readonly slotIds?: readonly string[];
+  /** Resource type locked per slot (defaults to "unity_editor"). */
+  readonly slotResourceType?: LeaseResourceType;
+  /** Default lease TTL in milliseconds (defaults to 300_000 ms = 5 minutes). */
+  readonly defaultLeaseTtlMs?: number;
+}
+
+export interface ScheduleFeatureInput {
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly expectedSpecRevision: string;
+  readonly expectedSnapshotHash: string;
+  readonly holderId: string;
+  readonly actor: string;
+  readonly leaseTtlMs?: number;
+  readonly ownerPid?: number | null;
+  readonly ownerHostname?: string | null;
+  readonly allowedScopePrefixes?: readonly string[];
+  readonly deniedScopePrefixes?: readonly string[];
+  readonly beforeTaskRef?: string | null;
+}
+
+export interface PromoteEligibleTasksResult {
+  readonly evaluation: DagScheduleEvaluation;
+  readonly promotedTaskIds: readonly string[];
+  readonly alreadyPromotedTaskIds: readonly string[];
+}
+
+export interface ScheduledTaskClaim {
+  readonly status: "claimed";
+  readonly task: TaskRecord;
+  readonly attempt: TaskAttemptRecord;
+  readonly lease: ResourceLeaseRecord;
+  readonly slot: WorktreeSlotBinding;
+  readonly specRevision: string;
+  readonly snapshotHash: string;
+  readonly reviewGateMode: ReviewGateMode;
+  readonly promotedTaskIds: readonly string[];
+  readonly evaluation: DagScheduleEvaluation;
+}
+
+export interface SchedulerIdleResult {
+  readonly status: "idle";
+  readonly reason: string;
+  readonly promotedTaskIds: readonly string[];
+  readonly evaluation: DagScheduleEvaluation;
+  readonly featureCompletion: FeatureCompletionEligibility;
+}
+
+export interface SchedulerSlotsBusyResult {
+  readonly status: "slots_busy";
+  readonly reason: string;
+  readonly activeLeases: readonly ResourceLeaseRecord[];
+  readonly promotedTaskIds: readonly string[];
+  readonly evaluation: DagScheduleEvaluation;
+}
+
+export interface SchedulerRecoveryBlockedResult {
+  readonly status: "blocked_for_recovery";
+  readonly reason: string;
+  readonly blockedLeases: readonly ResourceLeaseRecord[];
+  readonly activeLeases: readonly ResourceLeaseRecord[];
+  readonly evaluation: DagScheduleEvaluation;
+}
+
+export type ScheduleCycleResult =
+  | ScheduledTaskClaim
+  | SchedulerIdleResult
+  | SchedulerSlotsBusyResult
+  | SchedulerRecoveryBlockedResult;
+
+export interface StartClaimedTaskInput {
+  readonly claim: ScheduledTaskClaim;
+  readonly actor: string;
+  readonly beforeTaskRef?: string | null;
+}
+
+export interface StartClaimedTaskResult extends TransitionAttemptResult {
+  readonly lease: ResourceLeaseRecord;
+}
+
+export interface LeaseRecoveryResult {
+  readonly lease: ResourceLeaseRecord;
+  readonly auditEvent: AuditEventRecord;
+}

@@ -40,6 +40,7 @@ export type {
   AppendAuditEventInput,
   AttemptKind,
   AuditEventRecord,
+  CompleteLeaseRecoveryInput,
   CostCategory,
   CreateFeatureInput,
   CreateProjectInput,
@@ -55,6 +56,7 @@ export type {
   RecordReworkReviewAndAttemptInput,
   RecordSpecApprovalInput,
   RecordToolUsageInput,
+  RenewLeaseInput,
   ResourceLeaseRecord,
   ReviewActionRecord,
   ReviewDecision,
@@ -73,7 +75,8 @@ export type {
   TaskState,
   ToolExecutionStatus,
   ToolUsageRecord,
-  TransactionalDatabase
+  TransactionalDatabase,
+  VerifyLeaseInput
 } from "./types.js";
 
 export interface FactoryRepositories {

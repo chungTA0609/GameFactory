@@ -17,7 +17,6 @@ export const CONTROL_PLANE_BOUNDARY: ModuleBoundary = {
 };
 
 const RESERVED_CONTROL_PLANE_SUBMODULES = [
-  "scheduler (FCT-P0-06)",
   "worktrees (FCT-P0-07)",
   "guardrails (FCT-P0-08)",
   "context (FCT-P0-09)",
@@ -37,3 +36,4 @@ export function getControlPlaneBoundaryInfo(): ControlPlaneBoundaryInfo {
 export * from "./config/index.js";
 export * from "./repositories/index.js";
 export * from "./workflow/index.js";
+export * from "./scheduler/index.js";

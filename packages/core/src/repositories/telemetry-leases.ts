@@ -1,18 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { RepositoryError } from "./errors.js";
 import type {
   AcquireLeaseInput,
   AppendAuditEventInput,
   AuditEventRecord,
+  CompleteLeaseRecoveryInput,
   CostCategory,
   LeaseResourceType,
   LeaseStatus,
   RecordToolUsageInput,
+  RenewLeaseInput,
   ResourceLeaseRecord,
   SqlExecutor,
   ToolExecutionStatus,
   ToolUsageRecord,
-  TransactionalDatabase
+  TransactionalDatabase,
+  VerifyLeaseInput
 } from "./types.js";
 
 interface AuditEventRow {
@@ -57,14 +60,33 @@ interface ResourceLeaseRow {
   readonly project_id: string;
   readonly resource_type: LeaseResourceType;
   readonly resource_key: string;
+  readonly slot_id: string;
   readonly holder_id: string;
+  readonly fencing_token: string | number;
   readonly task_id: string | null;
   readonly attempt_id: string | null;
+  readonly owner_pid: number | null;
+  readonly owner_hostname: string | null;
   readonly status: LeaseStatus;
   readonly acquired_at: Date | string;
   readonly heartbeat_at: Date | string;
   readonly expires_at: Date | string;
   readonly released_at: Date | string | null;
+  readonly recovery_reason: string | null;
+  readonly recovered_by: string | null;
+  readonly recovered_at: Date | string | null;
+}
+
+function leaseAdvisoryLockKey(
+  projectId: string,
+  resourceType: LeaseResourceType,
+  resourceKey: string
+): string {
+  const digest = createHash("sha256")
+    .update(`${projectId}:${resourceType}:${resourceKey}`, "utf8")
+    .digest();
+  // Signed 64-bit integer string compatible with pg_advisory_xact_lock($1::bigint)
+  return digest.readBigInt64BE(0).toString();
 }
 
 function toIsoString(value: Date | string): string {
@@ -122,14 +144,21 @@ function mapLeaseRow(row: ResourceLeaseRow): ResourceLeaseRecord {
     projectId: row.project_id,
     resourceType: row.resource_type,
     resourceKey: row.resource_key,
+    slotId: row.slot_id,
     holderId: row.holder_id,
+    fencingToken: Number(row.fencing_token),
     taskId: row.task_id,
     attemptId: row.attempt_id,
+    ownerPid: row.owner_pid,
+    ownerHostname: row.owner_hostname,
     status: row.status,
     acquiredAt: toIsoString(row.acquired_at),
     heartbeatAt: toIsoString(row.heartbeat_at),
     expiresAt: toIsoString(row.expires_at),
-    releasedAt: toNullableIsoString(row.released_at)
+    releasedAt: toNullableIsoString(row.released_at),
+    recoveryReason: row.recovery_reason,
+    recoveredBy: row.recovered_by,
+    recoveredAt: toNullableIsoString(row.recovered_at)
   };
 }
 
@@ -138,6 +167,13 @@ export class AuditUsageLeaseRepository {
 
   public constructor(db: TransactionalDatabase) {
     this.#db = db;
+  }
+
+  #runInTx<T>(
+    executor: SqlExecutor | undefined,
+    fn: (tx: SqlExecutor) => Promise<T>
+  ): Promise<T> {
+    return executor !== undefined ? fn(executor) : this.#db.withTransaction(fn);
   }
 
   public async appendAuditEvent(
@@ -246,23 +282,44 @@ export class AuditUsageLeaseRepository {
     return result.rows.map(mapUsageRow);
   }
 
-  public async acquireLease(input: AcquireLeaseInput): Promise<ResourceLeaseRecord> {
+  public async acquireLease(
+    input: AcquireLeaseInput,
+    executor?: SqlExecutor
+  ): Promise<ResourceLeaseRecord> {
     if (!Number.isInteger(input.ttlMs) || input.ttlMs <= 0) {
       throw new RepositoryError("DB_INVALID_INPUT", "Lease ttlMs must be a positive integer.");
     }
 
     const leaseId = input.id ?? randomUUID();
+    const resourceKey = input.resourceKey.trim();
+    const slotId = (input.slotId ?? resourceKey).trim();
+    const holderId = input.holderId.trim();
+    const lockKey = leaseAdvisoryLockKey(input.projectId, input.resourceType, resourceKey);
 
-    return this.#db.withTransaction(async (tx) => {
+    return this.#runInTx(executor, async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [lockKey]);
+
+      const nextTokenResult = await tx.query<{ next_token: string | number }>(
+        `
+        SELECT COALESCE(MAX(fencing_token), 0) + 1 AS next_token
+        FROM resource_leases
+        WHERE project_id = $1 AND resource_type = $2 AND resource_key = $3
+        `,
+        [input.projectId, input.resourceType, resourceKey]
+      );
+      const fencingToken = Number(nextTokenResult.rows[0]?.next_token ?? 1);
+
       const inserted = await tx.query<ResourceLeaseRow>(
         `
         INSERT INTO resource_leases (
-          id, project_id, resource_type, resource_key, holder_id,
-          task_id, attempt_id, status, acquired_at, heartbeat_at, expires_at
+          id, project_id, resource_type, resource_key, slot_id, holder_id, fencing_token,
+          task_id, attempt_id, owner_pid, owner_hostname,
+          status, acquired_at, heartbeat_at, expires_at
         )
         VALUES (
-          $1, $2, $3, $4, $5,
-          $6, $7, 'active', NOW(), NOW(), NOW() + ($8::double precision * INTERVAL '1 millisecond')
+          $1, $2, $3, $4, $5, $6, $7,
+          $8, $9, $10, $11,
+          'active', NOW(), NOW(), NOW() + ($12::double precision * INTERVAL '1 millisecond')
         )
         RETURNING *
         `,
@@ -270,10 +327,14 @@ export class AuditUsageLeaseRepository {
           leaseId,
           input.projectId,
           input.resourceType,
-          input.resourceKey.trim(),
-          input.holderId.trim(),
+          resourceKey,
+          slotId,
+          holderId,
+          fencingToken,
           input.taskId ?? null,
           input.attemptId ?? null,
+          input.ownerPid ?? null,
+          input.ownerHostname ?? null,
           input.ttlMs
         ]
       );
@@ -285,25 +346,93 @@ export class AuditUsageLeaseRepository {
     });
   }
 
+  public async renewLease(
+    input: RenewLeaseInput,
+    executor: SqlExecutor = this.#db
+  ): Promise<ResourceLeaseRecord | undefined> {
+    if (!Number.isInteger(input.ttlMs) || input.ttlMs <= 0) {
+      throw new RepositoryError("DB_INVALID_INPUT", "Lease ttlMs must be a positive integer.");
+    }
+
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      UPDATE resource_leases
+      SET
+        heartbeat_at = NOW(),
+        expires_at = NOW() + ($4::double precision * INTERVAL '1 millisecond')
+      WHERE id = $1
+        AND holder_id = $2
+        AND fencing_token = $3
+        AND status = 'active'
+        AND expires_at > NOW()
+      RETURNING *
+      `,
+      [input.leaseId, input.holderId, input.fencingToken, input.ttlMs]
+    );
+    return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
+  }
+
+  public async verifyActiveLease(
+    input: VerifyLeaseInput,
+    executor: SqlExecutor = this.#db
+  ): Promise<ResourceLeaseRecord | undefined> {
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      SELECT * FROM resource_leases
+      WHERE id = $1
+        AND holder_id = $2
+        AND fencing_token = $3
+        AND status = 'active'
+        AND expires_at > NOW()
+        AND ($4::uuid IS NULL OR task_id = $4::uuid)
+        AND ($5::uuid IS NULL OR attempt_id = $5::uuid)
+      LIMIT 1
+      `,
+      [
+        input.leaseId,
+        input.holderId,
+        input.fencingToken,
+        input.taskId ?? null,
+        input.attemptId ?? null
+      ]
+    );
+    return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
+  }
+
+  public async getLeaseById(
+    leaseId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<ResourceLeaseRecord | undefined> {
+    const result = await executor.query<ResourceLeaseRow>(
+      "SELECT * FROM resource_leases WHERE id = $1",
+      [leaseId]
+    );
+    return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
+  }
+
   public async releaseLease(
     leaseId: string,
     holderId: string,
-    executor: SqlExecutor = this.#db
+    executor: SqlExecutor = this.#db,
+    expectedFencingToken?: number
   ): Promise<ResourceLeaseRecord> {
     const result = await executor.query<ResourceLeaseRow>(
       `
       UPDATE resource_leases
       SET status = 'released', released_at = NOW()
-      WHERE id = $1 AND holder_id = $2 AND status = 'active'
+      WHERE id = $1
+        AND holder_id = $2
+        AND status = 'active'
+        AND ($3::bigint IS NULL OR fencing_token = $3::bigint)
       RETURNING *
       `,
-      [leaseId, holderId]
+      [leaseId, holderId, expectedFencingToken ?? null]
     );
     const row = result.rows[0];
     if (row === undefined) {
       throw new RepositoryError(
         "DB_NOT_FOUND",
-        `Active lease "${leaseId}" owned by holder "${holderId}" was not found.`
+        `Active lease "${leaseId}" owned by holder "${holderId}" was not found or fencing token did not match.`
       );
     }
     return mapLeaseRow(row);
@@ -326,13 +455,82 @@ export class AuditUsageLeaseRepository {
     return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
   }
 
+  public async listHoldingLeases(
+    projectId: string,
+    resourceType?: LeaseResourceType,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ResourceLeaseRecord[]> {
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      SELECT * FROM resource_leases
+      WHERE project_id = $1
+        AND status IN ('active', 'recovery_blocked')
+        AND ($2::text IS NULL OR resource_type = $2::text)
+      ORDER BY resource_key ASC, acquired_at ASC
+      `,
+      [projectId, resourceType ?? null]
+    );
+    return result.rows.map(mapLeaseRow);
+  }
+
+  /**
+   * Fail-safe expiry sweep: transitions expired active leases into 'recovery_blocked'
+   * instead of freeing the slot immediately, preventing concurrent writes by a stalled
+   * worker or running Unity.exe until liveness/operator recovery confirms safety.
+   */
+  public async blockExpiredLeasesForRecovery(
+    projectId: string,
+    reason: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ResourceLeaseRecord[]> {
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      UPDATE resource_leases
+      SET status = 'recovery_blocked', recovery_reason = $2
+      WHERE project_id = $1 AND status = 'active' AND expires_at <= NOW()
+      RETURNING *
+      `,
+      [projectId, reason]
+    );
+    return result.rows.map(mapLeaseRow);
+  }
+
+  public async completeLeaseRecovery(
+    input: CompleteLeaseRecoveryInput,
+    executor: SqlExecutor = this.#db
+  ): Promise<ResourceLeaseRecord> {
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      UPDATE resource_leases
+      SET
+        status = 'expired',
+        recovered_by = $3,
+        recovery_reason = $4,
+        recovered_at = NOW()
+      WHERE id = $1
+        AND fencing_token = $2
+        AND status = 'recovery_blocked'
+      RETURNING *
+      `,
+      [input.leaseId, input.expectedFencingToken, input.recoveredBy, input.recoveryReason]
+    );
+    const row = result.rows[0];
+    if (row === undefined) {
+      throw new RepositoryError(
+        "DB_NOT_FOUND",
+        `Recovery-blocked lease "${input.leaseId}" with fencing_token=${input.expectedFencingToken} was not found.`
+      );
+    }
+    return mapLeaseRow(row);
+  }
+
   public async markExpiredLeases(
     executor: SqlExecutor = this.#db
   ): Promise<readonly ResourceLeaseRecord[]> {
     const result = await executor.query<ResourceLeaseRow>(
       `
       UPDATE resource_leases
-      SET status = 'expired'
+      SET status = 'recovery_blocked', recovery_reason = 'Lease TTL elapsed; blocked pending safe recovery'
       WHERE status = 'active' AND expires_at <= NOW()
       RETURNING *
       `

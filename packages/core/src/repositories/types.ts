@@ -49,7 +49,7 @@ export type ReviewDecision = "approve" | "rework" | "block";
 export type CostCategory = "llm" | "asset_api" | "build_infra";
 export type ToolExecutionStatus = "succeeded" | "failed" | "blocked";
 export type LeaseResourceType = "worktree_slot" | "unity_editor" | "feature_branch";
-export type LeaseStatus = "active" | "released" | "expired";
+export type LeaseStatus = "active" | "released" | "expired" | "recovery_blocked";
 
 export interface SqlQueryResult<TRow = Record<string, unknown>> {
   readonly rows: readonly TRow[];
@@ -405,14 +405,21 @@ export interface ResourceLeaseRecord {
   readonly projectId: string;
   readonly resourceType: LeaseResourceType;
   readonly resourceKey: string;
+  readonly slotId: string;
   readonly holderId: string;
+  readonly fencingToken: number;
   readonly taskId: string | null;
   readonly attemptId: string | null;
+  readonly ownerPid: number | null;
+  readonly ownerHostname: string | null;
   readonly status: LeaseStatus;
   readonly acquiredAt: string;
   readonly heartbeatAt: string;
   readonly expiresAt: string;
   readonly releasedAt: string | null;
+  readonly recoveryReason: string | null;
+  readonly recoveredBy: string | null;
+  readonly recoveredAt: string | null;
 }
 
 export interface AcquireLeaseInput {
@@ -420,8 +427,33 @@ export interface AcquireLeaseInput {
   readonly projectId: string;
   readonly resourceType: LeaseResourceType;
   readonly resourceKey: string;
+  readonly slotId?: string;
   readonly holderId: string;
   readonly taskId?: string | null;
   readonly attemptId?: string | null;
+  readonly ownerPid?: number | null;
+  readonly ownerHostname?: string | null;
   readonly ttlMs: number;
+}
+
+export interface RenewLeaseInput {
+  readonly leaseId: string;
+  readonly holderId: string;
+  readonly fencingToken: number;
+  readonly ttlMs: number;
+}
+
+export interface VerifyLeaseInput {
+  readonly leaseId: string;
+  readonly holderId: string;
+  readonly fencingToken: number;
+  readonly taskId?: string | null;
+  readonly attemptId?: string | null;
+}
+
+export interface CompleteLeaseRecoveryInput {
+  readonly leaseId: string;
+  readonly expectedFencingToken: number;
+  readonly recoveredBy: string;
+  readonly recoveryReason: string;
 }

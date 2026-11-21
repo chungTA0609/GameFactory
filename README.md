@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-05` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, PostgreSQL schema/migrations/repositories, and deterministic state machine & human approval guards). Operational runtime commands (`doctor`, scheduler, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-06` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, PostgreSQL schema/migrations/repositories, deterministic state machine & human approval guards, and DAG scheduler with fenced resource leases). Operational runtime commands (`doctor`, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
 
 ## Source of Truth Documents
 
@@ -120,6 +120,13 @@ Deterministic 0-LLM transition guards and durable workflow operations live in `p
 - **Human approval gates:** Spec approval against the exact immutable `(spec_revision_id, spec_revision, snapshot_hash)` is mandatory before `Created → Ready` and `Ready → Running` in both `per_task` and `milestone_only` modes; human review/approval rejects AI/bot actors.
 - **Review gate eligibility (`evaluateDependencyReleaseEligibility`, `evaluateFeatureCompletionEligibility`):** Under `per_task`, every task waits for Human Review approval before releasing dependencies; under `milestone_only`, non-milestone tasks become dependency-releasable after Static Check PASS without fabricating approval events, while milestone/end-of-feature tasks and feature completion still require explicit human approval.
 - **Atomic Reject / Rework (`WorkflowEngine.rejectTaskForRework`):** Composes locked state/revision/attempt guards with P0-04's `recordReworkReviewAndCreateAttempt` in one PostgreSQL transaction.
+
+## DAG Scheduler & Fenced Resource Leases (`FCT-P0-06`)
+
+Deterministic 0-LLM scheduling and Unity Editor / worktree slot leases live in `packages/core/src/scheduler/` (exported from `@game-factory/core`) with schema extension [`migrations/0002_lease_fencing_and_recovery.sql`](migrations/0002_lease_fencing_and_recovery.sql):
+
+- **DAG scheduling (`DagScheduler`, `evaluateDagSchedule`):** Reuses P0-03 `validateTasksDocument`, P0-04 transactions, and P0-05 `WorkflowEngine` / `evaluateDependencyReleaseEligibility`. Never promotes or claims tasks without human approval of the exact immutable spec revision; enforces `per_task` vs `milestone_only` dependency release with deterministic ordering `(priority ASC, topologicalIndex ASC, taskKey ASC, id ASC)`.
+- **MVP `concurrency=1` & fail-safe lease fencing (`ResourceLeaseManager`):** Enforces one holding lease per slot (`slot-1`) via `uq_resource_leases_one_holding_per_resource` covering both `active` and `recovery_blocked` rows, assigns monotonic `fencing_token` values, validates ownership/fencing at execution boundaries (`LeaseFencingGuard`), and blocks expired leases in `recovery_blocked` until `SlotLivenessVerifier` or explicit human operator clearance confirms no stale worker or `Unity.exe` remains alive.
 
 ## Line-Ending Policy (`.gitattributes`)
 

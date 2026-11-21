@@ -68,10 +68,14 @@ export function mapPostgresError(
   };
 
   if (pgCode === "23505") {
-    if (constraint === "uq_resource_leases_one_active_per_resource") {
+    if (
+      constraint === "uq_resource_leases_one_active_per_resource" ||
+      constraint === "uq_resource_leases_one_holding_per_resource" ||
+      constraint === "uq_resource_leases_monotonic_fencing"
+    ) {
       return new RepositoryError(
         "DB_LEASE_CONFLICT",
-        `${context}: active lease already held for requested resource.`,
+        `${context}: active or recovery-blocked lease already held for requested resource.`,
         opts
       );
     }

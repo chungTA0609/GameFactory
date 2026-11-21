@@ -1,0 +1,527 @@
+import { validateTasksDocument } from "@game-factory/contracts";
+import type {
+  FactoryRepositories,
+  LeaseResourceType,
+  TransactionalDatabase
+} from "../repositories/index.js";
+import { WorkflowError } from "../workflow/errors.js";
+import { WorkflowEngine } from "../workflow/engine.js";
+import { assertValidReviewGateMode } from "../workflow/state-machine.js";
+import { evaluateDagSchedule } from "./dag-evaluator.js";
+import { SchedulerError } from "./errors.js";
+import { ResourceLeaseManager, toLeaseClaimToken } from "./leases.js";
+import {
+  DEFAULT_SLOT_RESOURCE_TYPE,
+  MAX_ALLOWED_SLOTS,
+  MVP_DEFAULT_CONCURRENCY,
+  MVP_DEFAULT_SLOT_ID,
+  type DagScheduleEvaluation,
+  type PromoteEligibleTasksResult,
+  type ScheduleCycleResult,
+  type ScheduleFeatureInput,
+  type SchedulerOptions,
+  type StartClaimedTaskInput,
+  type StartClaimedTaskResult
+} from "./types.js";
+
+const DEFAULT_LEASE_TTL_MS = 5 * 60 * 1000;
+
+function resolveSlotIds(options: SchedulerOptions): readonly string[] {
+  const maxConcurrency = options.maxConcurrency ?? MVP_DEFAULT_CONCURRENCY;
+  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > MAX_ALLOWED_SLOTS) {
+    throw new SchedulerError(
+      "SCH_INVALID_CONCURRENCY",
+      `Scheduler maxConcurrency must be 1 (MVP working default) or 2 (ADR-07 max fixed slots); received ${String(maxConcurrency)}.`
+    );
+  }
+
+  if (options.slotIds !== undefined) {
+    if (options.slotIds.length !== maxConcurrency) {
+      throw new SchedulerError(
+        "SCH_INVALID_CONCURRENCY",
+        `slotIds length (${options.slotIds.length}) must match maxConcurrency (${maxConcurrency}).`
+      );
+    }
+    const unique = new Set(options.slotIds.map((id) => id.trim()).filter((id) => id.length > 0));
+    if (unique.size !== maxConcurrency) {
+      throw new SchedulerError(
+        "SCH_INVALID_CONCURRENCY",
+        "slotIds must contain distinct non-empty slot identifiers."
+      );
+    }
+    return [...unique];
+  }
+
+  return maxConcurrency === 1 ? [MVP_DEFAULT_SLOT_ID] : [MVP_DEFAULT_SLOT_ID, "slot-2"];
+}
+
+/**
+ * Deterministic, 0-LLM Control Plane DAG scheduler (FCT-P0-06).
+ *
+ * Reuses:
+ * - FCT-P0-03 validateTasksDocument (runtime feature TASKS.json contract)
+ * - FCT-P0-04 PostgreSQL repositories & transactions
+ * - FCT-P0-05 WorkflowEngine & review_gate_mode eligibility predicates
+ *
+ * Never invokes an LLM, never writes task states outside P0-05 guards, and never
+ * grants two active leases on the same Unity Editor/worktree slot.
+ */
+export class DagScheduler {
+  readonly #db: TransactionalDatabase;
+  readonly #repos: FactoryRepositories;
+  readonly #workflow: WorkflowEngine;
+  readonly #leaseManager: ResourceLeaseManager;
+  readonly #slotIds: readonly string[];
+  readonly #slotResourceType: LeaseResourceType;
+  readonly #defaultLeaseTtlMs: number;
+
+  public constructor(
+    db: TransactionalDatabase,
+    repos: FactoryRepositories,
+    workflow: WorkflowEngine = new WorkflowEngine(db, repos),
+    options: SchedulerOptions = {}
+  ) {
+    this.#db = db;
+    this.#repos = repos;
+    this.#workflow = workflow;
+    this.#leaseManager = new ResourceLeaseManager(db, repos);
+    this.#slotIds = resolveSlotIds(options);
+    this.#slotResourceType = options.slotResourceType ?? DEFAULT_SLOT_RESOURCE_TYPE;
+
+    const ttl = options.defaultLeaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    if (!Number.isInteger(ttl) || ttl <= 0) {
+      throw new SchedulerError(
+        "SCH_INVALID_INPUT",
+        "defaultLeaseTtlMs must be a positive integer."
+      );
+    }
+    this.#defaultLeaseTtlMs = ttl;
+  }
+
+  public get leases(): ResourceLeaseManager {
+    return this.#leaseManager;
+  }
+
+  public get slotIds(): readonly string[] {
+    return this.#slotIds;
+  }
+
+  async #loadAndValidateApprovedRevision(input: {
+    readonly projectId: string;
+    readonly featureRecordId: string;
+    readonly specRevisionId: string;
+    readonly expectedSpecRevision: string;
+    readonly expectedSnapshotHash: string;
+    readonly allowedScopePrefixes?: readonly string[];
+    readonly deniedScopePrefixes?: readonly string[];
+  }): Promise<{
+    readonly featureGitBranch: string;
+    readonly reviewGateMode: "per_task" | "milestone_only";
+    readonly validatedTaskKeyOrder: readonly string[];
+  }> {
+    const feature = await this.#repos.projects.getFeatureById(input.featureRecordId);
+    if (feature === undefined || feature.projectId !== input.projectId) {
+      throw new SchedulerError(
+        "SCH_ENTITY_NOT_FOUND",
+        `Feature "${input.featureRecordId}" not found under project "${input.projectId}".`,
+        { projectId: input.projectId, featureRecordId: input.featureRecordId }
+      );
+    }
+
+    const reviewGateMode = assertValidReviewGateMode(feature.reviewGateMode);
+
+    // Mandatory human spec-revision approval gate via P0-05 (both per_task and milestone_only).
+    await this.#workflow.assertSpecRevisionApproved(
+      input.specRevisionId,
+      input.expectedSpecRevision,
+      input.expectedSnapshotHash
+    );
+
+    const revision = await this.#repos.specRevisions.getSpecRevisionById(input.specRevisionId);
+    if (revision === undefined || revision.featureRecordId !== input.featureRecordId) {
+      throw new SchedulerError(
+        "SCH_ENTITY_NOT_FOUND",
+        `Spec revision "${input.specRevisionId}" not found for feature "${input.featureRecordId}".`,
+        {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          specRevisionId: input.specRevisionId
+        }
+      );
+    }
+
+    // Re-validate the approved runtime feature TASKS.json with P0-03 contracts (0 LLM).
+    const contractResult = validateTasksDocument(revision.tasksDocument, {
+      reviewGateMode,
+      approvedSpecRevision: revision.specRevision,
+      requireApprovedSpecRevision: true,
+      ...(input.allowedScopePrefixes !== undefined
+        ? { allowedScopePrefixes: input.allowedScopePrefixes }
+        : {}),
+      ...(input.deniedScopePrefixes !== undefined
+        ? { deniedScopePrefixes: input.deniedScopePrefixes }
+        : {})
+    });
+
+    if (!contractResult.ok) {
+      const summary = contractResult.diagnostics
+        .map((d) => `[${d.code}] ${d.path}: ${d.message}`)
+        .join("; ");
+      throw new SchedulerError(
+        "SCH_TASKS_CONTRACT_INVALID",
+        `Approved runtime TASKS.json failed P0-03 contract validation: ${summary}`,
+        {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          specRevisionId: input.specRevisionId
+        }
+      );
+    }
+
+    return {
+      featureGitBranch: feature.gitBranch,
+      reviewGateMode,
+      validatedTaskKeyOrder: contractResult.value.topologicalOrder
+    };
+  }
+
+  /**
+   * Read-only evaluation of current persisted task states and dependency unlock status
+   * for an approved feature spec revision.
+   */
+  public async evaluateFeatureSchedule(
+    input: Pick<
+      ScheduleFeatureInput,
+      | "projectId"
+      | "featureRecordId"
+      | "specRevisionId"
+      | "expectedSpecRevision"
+      | "expectedSnapshotHash"
+      | "allowedScopePrefixes"
+      | "deniedScopePrefixes"
+    >
+  ): Promise<DagScheduleEvaluation> {
+    const validated = await this.#loadAndValidateApprovedRevision(input);
+    const tasks = await this.#repos.tasks.listTasksBySpecRevision(input.specRevisionId);
+    const dependencies = await this.#repos.tasks.listDependenciesBySpecRevision(
+      input.specRevisionId
+    );
+
+    return evaluateDagSchedule({
+      featureRecordId: input.featureRecordId,
+      specRevisionId: input.specRevisionId,
+      reviewGateMode: validated.reviewGateMode,
+      specApproved: true,
+      tasks,
+      dependencies,
+      validatedTaskKeyOrder: validated.validatedTaskKeyOrder
+    });
+  }
+
+  /**
+   * Idempotently promotes every eligible Created task (whose exact spec revision is
+   * approved and all upstream dependencies are releasable under review_gate_mode)
+   * to Ready using P0-05 WorkflowEngine.markTaskReady.
+   */
+  public async promoteEligibleTasks(
+    input: Pick<
+      ScheduleFeatureInput,
+      | "projectId"
+      | "featureRecordId"
+      | "specRevisionId"
+      | "expectedSpecRevision"
+      | "expectedSnapshotHash"
+      | "actor"
+      | "allowedScopePrefixes"
+      | "deniedScopePrefixes"
+      | "beforeTaskRef"
+    >
+  ): Promise<PromoteEligibleTasksResult> {
+    const validated = await this.#loadAndValidateApprovedRevision(input);
+    const initialTasks = await this.#repos.tasks.listTasksBySpecRevision(input.specRevisionId);
+    const dependencies = await this.#repos.tasks.listDependenciesBySpecRevision(
+      input.specRevisionId
+    );
+
+    const initialEval = evaluateDagSchedule({
+      featureRecordId: input.featureRecordId,
+      specRevisionId: input.specRevisionId,
+      reviewGateMode: validated.reviewGateMode,
+      specApproved: true,
+      tasks: initialTasks,
+      dependencies,
+      validatedTaskKeyOrder: validated.validatedTaskKeyOrder
+    });
+
+    const promotedTaskIds: string[] = [];
+    const alreadyPromotedTaskIds: string[] = [];
+
+    for (const task of initialEval.promotableToReady) {
+      const runIdempotencyKey = `sched:${input.specRevisionId}:${task.taskKey}:run:1`;
+      const attemptIdempotencyKey = `sched:${input.specRevisionId}:${task.taskKey}:attempt:1`;
+      try {
+        await this.#workflow.markTaskReady({
+          taskId: task.id,
+          expectedSpecRevisionId: input.specRevisionId,
+          expectedSpecRevision: input.expectedSpecRevision,
+          expectedSnapshotHash: input.expectedSnapshotHash,
+          actor: input.actor,
+          runIdempotencyKey,
+          attemptIdempotencyKey,
+          beforeTaskRef: input.beforeTaskRef ?? null
+        });
+        promotedTaskIds.push(task.id);
+      } catch (error) {
+        if (
+          error instanceof WorkflowError &&
+          (error.code === "WF_STALE_STATE" ||
+            error.code === "WF_INVALID_TRANSITION" ||
+            error.code === "WF_DUPLICATE_IDEMPOTENCY_KEY")
+        ) {
+          // Concurrent poll already promoted this task; stay idempotent.
+          alreadyPromotedTaskIds.push(task.id);
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    const refreshedTasks =
+      promotedTaskIds.length > 0 || alreadyPromotedTaskIds.length > 0
+        ? await this.#repos.tasks.listTasksBySpecRevision(input.specRevisionId)
+        : initialTasks;
+
+    const evaluation = evaluateDagSchedule({
+      featureRecordId: input.featureRecordId,
+      specRevisionId: input.specRevisionId,
+      reviewGateMode: validated.reviewGateMode,
+      specApproved: true,
+      tasks: refreshedTasks,
+      dependencies,
+      validatedTaskKeyOrder: validated.validatedTaskKeyOrder
+    });
+
+    return { evaluation, promotedTaskIds, alreadyPromotedTaskIds };
+  }
+
+  /**
+   * Executes one deterministic, idempotent scheduling cycle for a feature:
+   * 1. Enforces exact immutable spec approval (P0-05) and runtime TASKS.json contract (P0-03).
+   * 2. Sweeps expired leases to 'recovery_blocked' (never freeing stale slots unsafely).
+   * 3. Promotes newly dependency-satisfied Created tasks to Ready via P0-05 markTaskReady.
+   * 4. Checks MVP concurrency / slot availability (default concurrency=1 -> slot-1).
+   * 5. Atomically acquires the exclusive slot lease with a monotonic fencing_token for the
+   *    highest-priority claimable Ready task and returns a fenced WorktreeSlotBinding.
+   */
+  public async scheduleNextTask(input: ScheduleFeatureInput): Promise<ScheduleCycleResult> {
+    const validated = await this.#loadAndValidateApprovedRevision(input);
+
+    // 1. Fail-safe expiry sweep: expired active leases become recovery_blocked.
+    await this.#leaseManager.sweepExpiredLeases(input.projectId, input.actor);
+
+    // 2. Promote newly eligible Created tasks to Ready through P0-05.
+    const promotion = await this.promoteEligibleTasks(input);
+    const evaluation = promotion.evaluation;
+
+    // 3. Inspect holding leases (both active and recovery_blocked) across configured slots.
+    const holdingLeases = await this.#repos.telemetryLeases.listHoldingLeases(
+      input.projectId,
+      this.#slotResourceType
+    );
+    const activeLeases = holdingLeases.filter((lease) => lease.status === "active");
+    const blockedLeases = holdingLeases.filter((lease) => lease.status === "recovery_blocked");
+
+    const heldSlotKeys = new Set(holdingLeases.map((lease) => lease.resourceKey));
+    const freeSlotId = this.#slotIds.find((slotId) => !heldSlotKeys.has(slotId));
+
+    if (freeSlotId === undefined) {
+      if (blockedLeases.length > 0) {
+        return {
+          status: "blocked_for_recovery",
+          reason:
+            "All configured Unity Editor/worktree slots are blocked pending crash/expiry recovery or operator clearance.",
+          blockedLeases,
+          activeLeases,
+          evaluation
+        };
+      }
+      return {
+        status: "slots_busy",
+        reason: `All configured Unity Editor/worktree slots (${this.#slotIds.join(", ")}) currently hold active leases.`,
+        activeLeases,
+        promotedTaskIds: promotion.promotedTaskIds,
+        evaluation
+      };
+    }
+
+    // Extra concurrency guard: never claim beyond maxConcurrency even if an in-flight task
+    // lost its lease record externally.
+    if (evaluation.activeInFlight.length >= this.#slotIds.length) {
+      return {
+        status: "slots_busy",
+        reason: `Active in-flight tasks (${evaluation.activeInFlight.length}) already meet configured concurrency limit (${this.#slotIds.length}).`,
+        activeLeases,
+        promotedTaskIds: promotion.promotedTaskIds,
+        evaluation
+      };
+    }
+
+    // 4. Select highest-priority claimable Ready task (deterministic tie-breaking).
+    const activeLeaseTaskIds = new Set(
+      holdingLeases
+        .map((lease) => lease.taskId)
+        .filter((taskId): taskId is string => taskId !== null)
+    );
+    const nextTask = evaluation.claimableReady.find((task) => !activeLeaseTaskIds.has(task.id));
+
+    if (nextTask === undefined) {
+      const featureCompletion = await this.#workflow.checkFeatureCompletionEligibility({
+        featureRecordId: input.featureRecordId,
+        specRevisionId: input.specRevisionId,
+        expectedSpecRevision: input.expectedSpecRevision,
+        expectedSnapshotHash: input.expectedSnapshotHash
+      });
+
+      const reason = featureCompletion.eligibleForCompletion
+        ? "No runnable tasks remain; feature has satisfied all review and completion gates."
+        : evaluation.waitingForHumanReview.length > 0
+          ? "No runnable tasks remain; waiting for explicit Human Review decisions."
+          : evaluation.failedTasks.length > 0
+            ? "No runnable tasks remain; failed task(s) awaiting P0-05 retry/block resolution."
+            : evaluation.blockedTasks.length > 0
+              ? "No runnable tasks remain; task(s) are Blocked pending human intervention."
+              : "No runnable tasks are currently eligible.";
+
+      return {
+        status: "idle",
+        reason,
+        promotedTaskIds: promotion.promotedTaskIds,
+        evaluation,
+        featureCompletion
+      };
+    }
+
+    // 5. Verify latest attempt is Ready and atomically claim the free slot lease.
+    const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(nextTask.id);
+    if (latestAttempt === undefined || latestAttempt.state !== "Ready") {
+      return {
+        status: "slots_busy",
+        reason: `Selected task "${nextTask.taskKey}" no longer has a latest attempt in Ready state; retry poll safely.`,
+        activeLeases,
+        promotedTaskIds: promotion.promotedTaskIds,
+        evaluation
+      };
+    }
+
+    const leaseTtlMs = input.leaseTtlMs ?? this.#defaultLeaseTtlMs;
+
+    try {
+      const lease = await this.#db.withTransaction(async (tx) => {
+        const acquired = await this.#leaseManager.acquireSlotLease(
+          {
+            projectId: input.projectId,
+            slotId: freeSlotId,
+            resourceType: this.#slotResourceType,
+            holderId: input.holderId,
+            taskId: nextTask.id,
+            attemptId: latestAttempt.id,
+            ttlMs: leaseTtlMs,
+            ownerPid: input.ownerPid ?? null,
+            ownerHostname: input.ownerHostname ?? null,
+            actor: input.actor
+          },
+          tx
+        );
+
+        await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: input.projectId,
+            featureRecordId: input.featureRecordId,
+            specRevisionId: input.specRevisionId,
+            taskId: nextTask.id,
+            attemptId: latestAttempt.id,
+            eventType: "scheduler.task_claimed",
+            actor: input.actor,
+            payload: {
+              task_key: nextTask.taskKey,
+              handler: nextTask.handler,
+              slot_id: freeSlotId,
+              lease_id: acquired.id,
+              fencing_token: acquired.fencingToken,
+              review_gate_mode: validated.reviewGateMode
+            }
+          },
+          tx
+        );
+
+        return acquired;
+      });
+
+      const claimToken = toLeaseClaimToken(lease);
+      return {
+        status: "claimed",
+        task: nextTask,
+        attempt: latestAttempt,
+        lease,
+        slot: {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          gitBranch: validated.featureGitBranch,
+          slotId: freeSlotId,
+          lease: claimToken
+        },
+        specRevision: input.expectedSpecRevision,
+        snapshotHash: input.expectedSnapshotHash,
+        reviewGateMode: validated.reviewGateMode,
+        promotedTaskIds: promotion.promotedTaskIds,
+        evaluation
+      };
+    } catch (error) {
+      if (error instanceof SchedulerError && error.code === "SCH_SLOT_CONFLICT") {
+        const refreshed = await this.#repos.telemetryLeases.listHoldingLeases(
+          input.projectId,
+          this.#slotResourceType
+        );
+        return {
+          status: "slots_busy",
+          reason: `Slot "${freeSlotId}" was claimed concurrently by another scheduler poll.`,
+          activeLeases: refreshed.filter((lease) => lease.status === "active"),
+          promotedTaskIds: promotion.promotedTaskIds,
+          evaluation
+        };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Execution boundary helper: verifies lease fencing validity BEFORE invoking
+   * P0-05 WorkflowEngine.startTaskAttempt (Ready -> Running). Releases the lease
+   * cleanly if the task fails to start due to stale task state.
+   */
+  public async startClaimedTask(input: StartClaimedTaskInput): Promise<StartClaimedTaskResult> {
+    const validLease = await this.#leaseManager.assertLeaseFencingValid(input.claim.slot.lease);
+
+    try {
+      const started = await this.#workflow.startTaskAttempt({
+        taskId: input.claim.task.id,
+        attemptId: input.claim.attempt.id,
+        expectedSpecRevisionId: input.claim.task.specRevisionId,
+        expectedSpecRevision: input.claim.specRevision,
+        expectedSnapshotHash: input.claim.snapshotHash,
+        actor: input.actor,
+        beforeTaskRef: input.beforeTaskRef ?? null
+      });
+
+      return { ...started, lease: validLease };
+    } catch (error) {
+      // Avoid leaving an orphaned active lease if Ready -> Running was rejected before execution.
+      try {
+        await this.#leaseManager.releaseClaimedLease(input.claim.slot.lease, input.actor);
+      } catch {
+        // Preserve original start failure.
+      }
+      throw error;
+    }
+  }
+}
