@@ -1,7 +1,13 @@
-import { validateTasksDocument } from "@game-factory/contracts";
+import {
+  DETERMINISTIC_HANDLERS,
+  LLM_HANDLERS,
+  validateTasksDocument,
+  type TaskHandler
+} from "@game-factory/contracts";
 import type {
   FactoryRepositories,
   LeaseResourceType,
+  TaskState,
   TransactionalDatabase
 } from "../repositories/index.js";
 import { WorkflowError } from "../workflow/errors.js";
@@ -25,6 +31,48 @@ import {
 } from "./types.js";
 
 const DEFAULT_LEASE_TTL_MS = 5 * 60 * 1000;
+const ALL_KNOWN_TASK_HANDLERS: ReadonlySet<string> = new Set([
+  ...DETERMINISTIC_HANDLERS,
+  ...LLM_HANDLERS
+]);
+
+interface NormalizedHandlerFilter {
+  readonly list: readonly TaskHandler[];
+  readonly set: ReadonlySet<string>;
+}
+
+function isKnownTaskHandler(value: unknown): value is TaskHandler {
+  return typeof value === "string" && ALL_KNOWN_TASK_HANDLERS.has(value);
+}
+
+function normalizeAllowedHandlers(
+  allowedHandlers: readonly TaskHandler[] | undefined
+): NormalizedHandlerFilter | undefined {
+  if (allowedHandlers === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(allowedHandlers) || allowedHandlers.length === 0) {
+    throw new SchedulerError(
+      "SCH_INVALID_INPUT",
+      "allowedHandlers must be a non-empty array of valid task handlers when provided."
+    );
+  }
+  const deduped: TaskHandler[] = [];
+  const seen = new Set<string>();
+  for (const raw of allowedHandlers as readonly unknown[]) {
+    if (!isKnownTaskHandler(raw)) {
+      throw new SchedulerError(
+        "SCH_INVALID_INPUT",
+        `Invalid task handler ${JSON.stringify(raw)} in allowedHandlers filter.`
+      );
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      deduped.push(raw);
+    }
+  }
+  return { list: deduped, set: seen };
+}
 
 function resolveSlotIds(options: SchedulerOptions): readonly string[] {
   const maxConcurrency = options.maxConcurrency ?? MVP_DEFAULT_CONCURRENCY;
@@ -191,7 +239,8 @@ export class DagScheduler {
 
   /**
    * Read-only evaluation of current persisted task states and dependency unlock status
-   * for an approved feature spec revision.
+   * for an approved feature spec revision. When `allowedHandlers` is supplied, filters
+   * `promotableToReady` and `claimableReady` to matching handlers without hiding DAG state.
    */
   public async evaluateFeatureSchedule(
     input: Pick<
@@ -203,15 +252,17 @@ export class DagScheduler {
       | "expectedSnapshotHash"
       | "allowedScopePrefixes"
       | "deniedScopePrefixes"
+      | "allowedHandlers"
     >
   ): Promise<DagScheduleEvaluation> {
+    const handlerFilter = normalizeAllowedHandlers(input.allowedHandlers);
     const validated = await this.#loadAndValidateApprovedRevision(input);
     const tasks = await this.#repos.tasks.listTasksBySpecRevision(input.specRevisionId);
     const dependencies = await this.#repos.tasks.listDependenciesBySpecRevision(
       input.specRevisionId
     );
 
-    return evaluateDagSchedule({
+    const evaluation = evaluateDagSchedule({
       featureRecordId: input.featureRecordId,
       specRevisionId: input.specRevisionId,
       reviewGateMode: validated.reviewGateMode,
@@ -220,12 +271,26 @@ export class DagScheduler {
       dependencies,
       validatedTaskKeyOrder: validated.validatedTaskKeyOrder
     });
+
+    if (handlerFilter === undefined) {
+      return evaluation;
+    }
+
+    return {
+      ...evaluation,
+      promotableToReady: evaluation.promotableToReady.filter((task) =>
+        handlerFilter.set.has(task.handler)
+      ),
+      claimableReady: evaluation.claimableReady.filter((task) =>
+        handlerFilter.set.has(task.handler)
+      )
+    };
   }
 
   /**
    * Idempotently promotes every eligible Created task (whose exact spec revision is
-   * approved and all upstream dependencies are releasable under review_gate_mode)
-   * to Ready using P0-05 WorkflowEngine.markTaskReady.
+   * approved, all upstream dependencies are releasable under review_gate_mode, and whose
+   * handler matches `allowedHandlers` when specified) to Ready using P0-05 WorkflowEngine.markTaskReady.
    */
   public async promoteEligibleTasks(
     input: Pick<
@@ -238,9 +303,11 @@ export class DagScheduler {
       | "actor"
       | "allowedScopePrefixes"
       | "deniedScopePrefixes"
+      | "allowedHandlers"
       | "beforeTaskRef"
     >
   ): Promise<PromoteEligibleTasksResult> {
+    const handlerFilter = normalizeAllowedHandlers(input.allowedHandlers);
     const validated = await this.#loadAndValidateApprovedRevision(input);
     const initialTasks = await this.#repos.tasks.listTasksBySpecRevision(input.specRevisionId);
     const dependencies = await this.#repos.tasks.listDependenciesBySpecRevision(
@@ -257,10 +324,15 @@ export class DagScheduler {
       validatedTaskKeyOrder: validated.validatedTaskKeyOrder
     });
 
+    const promotableCandidates =
+      handlerFilter !== undefined
+        ? initialEval.promotableToReady.filter((task) => handlerFilter.set.has(task.handler))
+        : initialEval.promotableToReady;
+
     const promotedTaskIds: string[] = [];
     const alreadyPromotedTaskIds: string[] = [];
 
-    for (const task of initialEval.promotableToReady) {
+    for (const task of promotableCandidates) {
       const runIdempotencyKey = `sched:${input.specRevisionId}:${task.taskKey}:run:1`;
       const attemptIdempotencyKey = `sched:${input.specRevisionId}:${task.taskKey}:attempt:1`;
       try {
@@ -310,20 +382,25 @@ export class DagScheduler {
 
   /**
    * Executes one deterministic, idempotent scheduling cycle for a feature:
-   * 1. Enforces exact immutable spec approval (P0-05) and runtime TASKS.json contract (P0-03).
+   * 1. Validates optional `allowedHandlers` filter, exact immutable spec approval (P0-05),
+   *    and runtime TASKS.json contract (P0-03).
    * 2. Sweeps expired leases to 'recovery_blocked' (never freeing stale slots unsafely).
-   * 3. Promotes newly dependency-satisfied Created tasks to Ready via P0-05 markTaskReady.
+   * 3. Promotes newly dependency-satisfied Created tasks (matching `allowedHandlers` when
+   *    provided) to Ready via P0-05 markTaskReady.
    * 4. Checks MVP concurrency / slot availability (default concurrency=1 -> slot-1).
-   * 5. Atomically acquires the exclusive slot lease with a monotonic fencing_token for the
-   *    highest-priority claimable Ready task and returns a fenced WorktreeSlotBinding.
+   * 5. Filters claimable Ready tasks by `allowedHandlers` BEFORE acquiring a slot lease,
+   *    locks the selected task row (`FOR SHARE`) and verifies latest attempt state + handler
+   *    inside one transaction, and atomically acquires the exclusive slot lease with a
+   *    monotonic fencing_token.
    */
   public async scheduleNextTask(input: ScheduleFeatureInput): Promise<ScheduleCycleResult> {
+    const handlerFilter = normalizeAllowedHandlers(input.allowedHandlers);
     const validated = await this.#loadAndValidateApprovedRevision(input);
 
     // 1. Fail-safe expiry sweep: expired active leases become recovery_blocked.
     await this.#leaseManager.sweepExpiredLeases(input.projectId, input.actor);
 
-    // 2. Promote newly eligible Created tasks to Ready through P0-05.
+    // 2. Promote newly eligible Created tasks (matching allowedHandlers if set) to Ready.
     const promotion = await this.promoteEligibleTasks(input);
     const evaluation = promotion.evaluation;
 
@@ -359,7 +436,7 @@ export class DagScheduler {
     }
 
     // Extra concurrency guard: never claim beyond maxConcurrency even if an in-flight task
-    // lost its lease record externally.
+    // lost its lease record externally (evaluated across all handlers).
     if (evaluation.activeInFlight.length >= this.#slotIds.length) {
       return {
         status: "slots_busy",
@@ -370,15 +447,20 @@ export class DagScheduler {
       };
     }
 
-    // 4. Select highest-priority claimable Ready task (deterministic tie-breaking).
+    // 4. Filter claimable Ready tasks by active leases and optional handler allowlist
+    //    BEFORE claiming or acquiring any slot lease (preserving deterministic priority order).
     const activeLeaseTaskIds = new Set(
       holdingLeases
         .map((lease) => lease.taskId)
         .filter((taskId): taskId is string => taskId !== null)
     );
-    const nextTask = evaluation.claimableReady.find((task) => !activeLeaseTaskIds.has(task.id));
+    const eligibleReadyTasks = evaluation.claimableReady.filter(
+      (task) =>
+        !activeLeaseTaskIds.has(task.id) &&
+        (handlerFilter === undefined || handlerFilter.set.has(task.handler))
+    );
 
-    if (nextTask === undefined) {
+    if (eligibleReadyTasks.length === 0) {
       const featureCompletion = await this.#workflow.checkFeatureCompletionEligibility({
         featureRecordId: input.featureRecordId,
         specRevisionId: input.specRevisionId,
@@ -386,15 +468,32 @@ export class DagScheduler {
         expectedSnapshotHash: input.expectedSnapshotHash
       });
 
+      const skippedByHandler =
+        handlerFilter !== undefined
+          ? [
+              ...evaluation.claimableReady.filter(
+                (task) => !activeLeaseTaskIds.has(task.id) && !handlerFilter.set.has(task.handler)
+              ),
+              ...evaluation.promotableToReady.filter((task) => !handlerFilter.set.has(task.handler))
+            ]
+          : [];
+      const skippedHandlerNames = [...new Set(skippedByHandler.map((task) => task.handler))].sort(
+        (a, b) => a.localeCompare(b)
+      );
+
       const reason = featureCompletion.eligibleForCompletion
         ? "No runnable tasks remain; feature has satisfied all review and completion gates."
-        : evaluation.waitingForHumanReview.length > 0
-          ? "No runnable tasks remain; waiting for explicit Human Review decisions."
-          : evaluation.failedTasks.length > 0
-            ? "No runnable tasks remain; failed task(s) awaiting P0-05 retry/block resolution."
-            : evaluation.blockedTasks.length > 0
-              ? "No runnable tasks remain; task(s) are Blocked pending human intervention."
-              : "No runnable tasks are currently eligible.";
+        : handlerFilter !== undefined && skippedByHandler.length > 0
+          ? `No runnable tasks match allowed handler(s) [${handlerFilter.list.join(", ")}]; ${skippedByHandler.length} eligible task(s) with non-matching handler(s) [${skippedHandlerNames.join(", ")}] remain untouched.`
+          : evaluation.waitingForHumanReview.length > 0
+            ? "No runnable tasks remain; waiting for explicit Human Review decisions."
+            : evaluation.failedTasks.length > 0
+              ? "No runnable tasks remain; failed task(s) awaiting P0-05 retry/block resolution."
+              : evaluation.blockedTasks.length > 0
+                ? "No runnable tasks remain; task(s) are Blocked pending human intervention."
+                : handlerFilter !== undefined
+                  ? `No runnable tasks matching allowed handler(s) [${handlerFilter.list.join(", ")}] are currently eligible.`
+                  : "No runnable tasks are currently eligible.";
 
       return {
         status: "idle",
@@ -405,78 +504,122 @@ export class DagScheduler {
       };
     }
 
-    // 5. Verify latest attempt is Ready and atomically claim the free slot lease.
-    const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(nextTask.id);
-    if (latestAttempt === undefined || latestAttempt.state !== "Ready") {
-      return {
-        status: "slots_busy",
-        reason: `Selected task "${nextTask.taskKey}" no longer has a latest attempt in Ready state; retry poll safely.`,
-        activeLeases,
-        promotedTaskIds: promotion.promotedTaskIds,
-        evaluation
-      };
-    }
-
+    // 5. Atomically lock candidate task row (FOR SHARE), verify Ready state + handler +
+    //    latest Ready attempt inside the transaction, and claim the free slot lease.
     const leaseTtlMs = input.leaseTtlMs ?? this.#defaultLeaseTtlMs;
 
     try {
-      const lease = await this.#db.withTransaction(async (tx) => {
-        const acquired = await this.#leaseManager.acquireSlotLease(
-          {
-            projectId: input.projectId,
-            slotId: freeSlotId,
-            resourceType: this.#slotResourceType,
-            holderId: input.holderId,
-            taskId: nextTask.id,
-            attemptId: latestAttempt.id,
-            ttlMs: leaseTtlMs,
-            ownerPid: input.ownerPid ?? null,
-            ownerHostname: input.ownerHostname ?? null,
-            actor: input.actor
-          },
-          tx
-        );
+      for (const candidateTask of eligibleReadyTasks) {
+        const claimed = await this.#db.withTransaction(async (tx) => {
+          const lockedTaskRes = await tx.query<{
+            id: string;
+            current_state: TaskState;
+            handler: TaskHandler;
+            spec_revision_id: string;
+          }>(
+            `
+            SELECT id, current_state, handler, spec_revision_id
+            FROM tasks
+            WHERE id = $1 AND spec_revision_id = $2
+            FOR SHARE
+            `,
+            [candidateTask.id, input.specRevisionId]
+          );
 
-        await this.#repos.telemetryLeases.appendAuditEvent(
-          {
+          const lockedTask = lockedTaskRes.rows[0];
+          if (
+            lockedTask === undefined ||
+            lockedTask.current_state !== "Ready" ||
+            (handlerFilter !== undefined && !handlerFilter.set.has(lockedTask.handler))
+          ) {
+            return undefined;
+          }
+
+          const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(
+            candidateTask.id,
+            tx
+          );
+          if (
+            latestAttempt === undefined ||
+            latestAttempt.state !== "Ready" ||
+            latestAttempt.specRevisionId !== input.specRevisionId
+          ) {
+            return undefined;
+          }
+
+          const acquired = await this.#leaseManager.acquireSlotLease(
+            {
+              projectId: input.projectId,
+              slotId: freeSlotId,
+              resourceType: this.#slotResourceType,
+              holderId: input.holderId,
+              taskId: candidateTask.id,
+              attemptId: latestAttempt.id,
+              ttlMs: leaseTtlMs,
+              ownerPid: input.ownerPid ?? null,
+              ownerHostname: input.ownerHostname ?? null,
+              actor: input.actor
+            },
+            tx
+          );
+
+          await this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              taskId: candidateTask.id,
+              attemptId: latestAttempt.id,
+              eventType: "scheduler.task_claimed",
+              actor: input.actor,
+              payload: {
+                task_key: candidateTask.taskKey,
+                handler: lockedTask.handler,
+                allowed_handlers: handlerFilter?.list ?? null,
+                slot_id: freeSlotId,
+                lease_id: acquired.id,
+                fencing_token: acquired.fencingToken,
+                review_gate_mode: validated.reviewGateMode
+              }
+            },
+            tx
+          );
+
+          return {
+            attempt: latestAttempt,
+            lease: acquired
+          };
+        });
+
+        if (claimed === undefined) {
+          continue;
+        }
+
+        const claimToken = toLeaseClaimToken(claimed.lease);
+        return {
+          status: "claimed",
+          task: candidateTask,
+          attempt: claimed.attempt,
+          lease: claimed.lease,
+          slot: {
             projectId: input.projectId,
             featureRecordId: input.featureRecordId,
-            specRevisionId: input.specRevisionId,
-            taskId: nextTask.id,
-            attemptId: latestAttempt.id,
-            eventType: "scheduler.task_claimed",
-            actor: input.actor,
-            payload: {
-              task_key: nextTask.taskKey,
-              handler: nextTask.handler,
-              slot_id: freeSlotId,
-              lease_id: acquired.id,
-              fencing_token: acquired.fencingToken,
-              review_gate_mode: validated.reviewGateMode
-            }
+            gitBranch: validated.featureGitBranch,
+            slotId: freeSlotId,
+            lease: claimToken
           },
-          tx
-        );
+          specRevision: input.expectedSpecRevision,
+          snapshotHash: input.expectedSnapshotHash,
+          reviewGateMode: validated.reviewGateMode,
+          promotedTaskIds: promotion.promotedTaskIds,
+          evaluation
+        };
+      }
 
-        return acquired;
-      });
-
-      const claimToken = toLeaseClaimToken(lease);
       return {
-        status: "claimed",
-        task: nextTask,
-        attempt: latestAttempt,
-        lease,
-        slot: {
-          projectId: input.projectId,
-          featureRecordId: input.featureRecordId,
-          gitBranch: validated.featureGitBranch,
-          slotId: freeSlotId,
-          lease: claimToken
-        },
-        specRevision: input.expectedSpecRevision,
-        snapshotHash: input.expectedSnapshotHash,
-        reviewGateMode: validated.reviewGateMode,
+        status: "slots_busy",
+        reason: `Eligible Ready task(s) (${eligibleReadyTasks.map((t) => t.taskKey).join(", ")}) transitioned concurrently before lease claim; retry poll safely.`,
+        activeLeases,
         promotedTaskIds: promotion.promotedTaskIds,
         evaluation
       };

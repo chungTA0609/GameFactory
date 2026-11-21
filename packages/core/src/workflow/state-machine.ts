@@ -163,7 +163,7 @@ export function evaluateFailedRetryPolicy(input: RetryBudgetSnapshot): RetryPoli
     return {
       canRetry: false,
       targetState: "Blocked",
-      reason: `Token budget exhausted (${input.tokensUsed}/${input.maxTokens}); transitioning to Blocked.`
+      reason: `Current-cycle token budget exhausted (${input.tokensUsed}/${input.maxTokens}); transitioning to Blocked.`
     };
   }
 
@@ -171,8 +171,58 @@ export function evaluateFailedRetryPolicy(input: RetryBudgetSnapshot): RetryPoli
     return {
       canRetry: false,
       targetState: "Blocked",
-      reason: `Turn budget exhausted (${input.turnsUsed}/${input.maxTurns}); transitioning to Blocked.`
+      reason: `Current-cycle turn budget exhausted (${input.turnsUsed}/${input.maxTurns}); transitioning to Blocked.`
     };
+  }
+
+  if (input.taskLifetimeMaxTokens !== undefined) {
+    if (!Number.isInteger(input.taskLifetimeMaxTokens) || input.taskLifetimeMaxTokens <= 0) {
+      return {
+        canRetry: false,
+        targetState: "Blocked",
+        reason: "Invalid task_lifetime_max_tokens budget; transitioning to Blocked."
+      };
+    }
+    if (input.taskLifetimeTokensUsed === undefined) {
+      return {
+        canRetry: false,
+        targetState: "Blocked",
+        reason:
+          "Task-lifetime token cap is configured without task-lifetime usage accounting; failing closed to Blocked."
+      };
+    }
+    if (input.taskLifetimeTokensUsed >= input.taskLifetimeMaxTokens) {
+      return {
+        canRetry: false,
+        targetState: "Blocked",
+        reason: `Task-lifetime token budget exhausted (${input.taskLifetimeTokensUsed}/${input.taskLifetimeMaxTokens}); transitioning to Blocked.`
+      };
+    }
+  }
+
+  if (input.taskLifetimeMaxTurns !== undefined) {
+    if (!Number.isInteger(input.taskLifetimeMaxTurns) || input.taskLifetimeMaxTurns <= 0) {
+      return {
+        canRetry: false,
+        targetState: "Blocked",
+        reason: "Invalid task_lifetime_max_turns budget; transitioning to Blocked."
+      };
+    }
+    if (input.taskLifetimeTurnsUsed === undefined) {
+      return {
+        canRetry: false,
+        targetState: "Blocked",
+        reason:
+          "Task-lifetime turn cap is configured without task-lifetime usage accounting; failing closed to Blocked."
+      };
+    }
+    if (input.taskLifetimeTurnsUsed >= input.taskLifetimeMaxTurns) {
+      return {
+        canRetry: false,
+        targetState: "Blocked",
+        reason: `Task-lifetime turn budget exhausted (${input.taskLifetimeTurnsUsed}/${input.taskLifetimeMaxTurns}); transitioning to Blocked.`
+      };
+    }
   }
 
   return {

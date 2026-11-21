@@ -8,6 +8,7 @@ export {
   PROVIDER_USAGE_CAP_NUANCE,
   type AccumulatedBudgetUsage,
   type AttemptBudgetPolicy,
+  type BudgetCycleBoundary,
   type FailureClassCategory,
   type FailureClassification,
   type HandleFailedAttemptInput,
@@ -16,6 +17,7 @@ export {
   type PreCallBudgetDecision,
   type ProviderUsageMetrics,
   type RecordUsageForAttemptInput,
+  type TaskBudgetUsageSummary,
   type TokenMetricValue
 } from "./types.js";
 
@@ -24,5 +26,6 @@ export {
   assertValidAttemptBudgetPolicy,
   BudgetRetryCoordinator,
   classifyFailureForRetry,
-  evaluatePreCallBudget
+  evaluatePreCallBudget,
+  resolveBudgetCycleAttempts
 } from "./enforcer.js";

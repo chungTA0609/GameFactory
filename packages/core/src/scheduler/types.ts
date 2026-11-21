@@ -1,4 +1,4 @@
-import type { ReviewGateMode } from "@game-factory/contracts";
+import type { ReviewGateMode, TaskHandler } from "@game-factory/contracts";
 import type {
   AuditEventRecord,
   LeaseResourceType,
@@ -150,6 +150,12 @@ export interface ScheduleFeatureInput {
   readonly ownerHostname?: string | null;
   readonly allowedScopePrefixes?: readonly string[];
   readonly deniedScopePrefixes?: readonly string[];
+  /**
+   * Optional allowlist of execution handlers eligible for promotion and claiming in this
+   * scheduling cycle (e.g. `["asset_script", "ci_build"]` for `factory run deterministic`).
+   * Omit to preserve unfiltered scheduling across all handlers; empty arrays are rejected.
+   */
+  readonly allowedHandlers?: readonly TaskHandler[];
   readonly beforeTaskRef?: string | null;
 }
 

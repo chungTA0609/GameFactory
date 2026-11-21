@@ -52,6 +52,8 @@ export type {
   CreateTaskRunInput,
   FeatureRecord,
   FeatureStatus,
+  ImportFeatureSpecRevisionInput,
+  ImportFeatureSpecRevisionResult,
   LeaseResourceType,
   LeaseStatus,
   ProjectRecord,

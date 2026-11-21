@@ -6,7 +6,17 @@ import {
 import { getControlPlaneBoundaryInfo } from "@game-factory/core";
 import { getUnityIntegrationBoundaryInfo } from "@game-factory/integration-unity";
 import { getWorkerBoundaryInfo } from "@game-factory/worker";
-import { parseCliArgs } from "./args.js";
+import {
+  assertAllowedFlagsForCommand,
+  BOOLEAN_CLI_FLAGS,
+  CliArgError,
+  parseCliArgs,
+  SHORT_BOOLEAN_CLI_ALIASES,
+  VALUE_CLI_FLAGS,
+  type CliArgErrorCode,
+  type ParseCliArgsOptions,
+  type ParsedCliArgs
+} from "./args.js";
 import {
   formatCliError,
   handleDbMigrateCommand,
@@ -29,7 +39,17 @@ export {
   type RunDoctorOptions,
   type StructuredStdioCommand
 } from "./doctor.js";
-export { parseCliArgs, type ParsedCliArgs } from "./args.js";
+export {
+  assertAllowedFlagsForCommand,
+  BOOLEAN_CLI_FLAGS,
+  CliArgError,
+  parseCliArgs,
+  SHORT_BOOLEAN_CLI_ALIASES,
+  VALUE_CLI_FLAGS,
+  type CliArgErrorCode,
+  type ParseCliArgsOptions,
+  type ParsedCliArgs
+};
 
 export const CLI_VERSION = "0.1.0";
 
@@ -119,59 +139,182 @@ function formatBoundaries(): string {
   return lines.join("\n");
 }
 
+const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  doctor: new Set([
+    "help",
+    "json",
+    "config",
+    "unity-project",
+    "unity-exe",
+    "antigravity-cmd",
+    "migrations-dir",
+    "skip-db"
+  ]),
+  "db migrate": new Set(["help", "json", "config", "migrations-dir"]),
+  "project init": new Set([
+    "help",
+    "json",
+    "config",
+    "key",
+    "project",
+    "name",
+    "repo-root",
+    "unity-project",
+    "unity-version",
+    "review-gate-mode"
+  ]),
+  "tasks import": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "title",
+    "gdd",
+    "tech-spec",
+    "assets",
+    "tasks",
+    "actor",
+    "review-gate-mode",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
+  "tasks list": new Set(["help", "json", "config", "project", "feature", "revision"]),
+  status: new Set(["help", "json", "config", "project", "feature", "revision"]),
+  "spec approve": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "decision",
+    "note"
+  ]),
+  "run deterministic": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "commit",
+    "dry-run",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
+  review: new Set([
+    "help",
+    "json",
+    "config",
+    "task",
+    "decision",
+    "actor",
+    "note",
+    "review-note"
+  ])
+};
+
+function assertExactPositionalCount(
+  parsed: ParsedCliArgs,
+  expected: number,
+  commandLabel: string
+): void {
+  if (parsed.positionals.length > expected) {
+    const extra = parsed.positionals.slice(expected).join(" ");
+    throw new CliArgError(
+      "CLI_INVALID_OPTION_SYNTAX",
+      `Unexpected positional argument(s) "${extra}" for command "${commandLabel}".`
+    );
+  }
+}
+
 export async function runCli(argv: readonly string[]): Promise<number> {
-  const parsed = parseCliArgs(argv);
-  const [cmd, subcmd] = parsed.positionals;
-
-  if (cmd === undefined || cmd === "help" || parsed.flags.get("help") === true) {
-    process.stdout.write(`${formatHelp()}\n`);
-    return 0;
-  }
-
-  if (cmd === "version" || parsed.flags.get("version") === true) {
-    process.stdout.write(`${formatVersion()}\n`);
-    return 0;
-  }
-
-  if (cmd === "boundaries" || cmd === "info") {
-    process.stdout.write(`${formatBoundaries()}\n`);
-    return 0;
-  }
-
   try {
+    const parsed = parseCliArgs(argv);
+    const [cmd, subcmd] = parsed.positionals;
+
+    if (cmd === "help" || parsed.flags.get("help") === true) {
+      process.stdout.write(`${formatHelp()}\n`);
+      return 0;
+    }
+
+    if (cmd === "version" || parsed.flags.get("version") === true) {
+      process.stdout.write(`${formatVersion()}\n`);
+      return 0;
+    }
+
+    if (cmd === undefined) {
+      process.stdout.write(`${formatHelp()}\n`);
+      return 0;
+    }
+
+    if (cmd === "boundaries" || cmd === "info") {
+      assertExactPositionalCount(parsed, 1, cmd);
+      assertAllowedFlagsForCommand(parsed, cmd, new Set(["help"]));
+      process.stdout.write(`${formatBoundaries()}\n`);
+      return 0;
+    }
+
     if (cmd === "doctor") {
+      assertExactPositionalCount(parsed, 1, "doctor");
+      assertAllowedFlagsForCommand(parsed, "doctor", COMMAND_ALLOWED_FLAGS["doctor"]!);
       return await handleDoctorCommand(parsed);
     }
 
     if (cmd === "db" && subcmd === "migrate") {
+      assertExactPositionalCount(parsed, 2, "db migrate");
+      assertAllowedFlagsForCommand(parsed, "db migrate", COMMAND_ALLOWED_FLAGS["db migrate"]!);
       return await handleDbMigrateCommand(parsed);
     }
 
     if (cmd === "project" && subcmd === "init") {
+      assertExactPositionalCount(parsed, 2, "project init");
+      assertAllowedFlagsForCommand(parsed, "project init", COMMAND_ALLOWED_FLAGS["project init"]!);
       return await handleProjectInitCommand(parsed);
     }
 
     if (cmd === "tasks" && subcmd === "import") {
+      assertExactPositionalCount(parsed, 2, "tasks import");
+      assertAllowedFlagsForCommand(parsed, "tasks import", COMMAND_ALLOWED_FLAGS["tasks import"]!);
       return await handleTasksImportCommand(parsed);
     }
 
     if (cmd === "tasks" && subcmd === "list") {
+      assertExactPositionalCount(parsed, 2, "tasks list");
+      assertAllowedFlagsForCommand(parsed, "tasks list", COMMAND_ALLOWED_FLAGS["tasks list"]!);
       return await handleTasksListOrStatusCommand(parsed, false);
     }
 
     if (cmd === "status") {
+      assertExactPositionalCount(parsed, 1, "status");
+      assertAllowedFlagsForCommand(parsed, "status", COMMAND_ALLOWED_FLAGS["status"]!);
       return await handleTasksListOrStatusCommand(parsed, true);
     }
 
     if (cmd === "spec" && subcmd === "approve") {
+      assertExactPositionalCount(parsed, 2, "spec approve");
+      assertAllowedFlagsForCommand(parsed, "spec approve", COMMAND_ALLOWED_FLAGS["spec approve"]!);
       return await handleSpecApproveCommand(parsed);
     }
 
     if (cmd === "run" && subcmd === "deterministic") {
+      assertExactPositionalCount(parsed, 2, "run deterministic");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "run deterministic",
+        COMMAND_ALLOWED_FLAGS["run deterministic"]!
+      );
       return await handleRunDeterministicCommand(parsed);
     }
 
     if (cmd === "review") {
+      assertExactPositionalCount(parsed, 1, "review");
+      assertAllowedFlagsForCommand(parsed, "review", COMMAND_ALLOWED_FLAGS["review"]!);
       return await handleReviewCommand(parsed);
     }
 

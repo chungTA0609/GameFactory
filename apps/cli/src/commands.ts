@@ -2,17 +2,20 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import type { ReviewGateMode } from "@game-factory/contracts";
+import type { ReviewGateMode, RuntimeTaskHandler } from "@game-factory/contracts";
 import {
   applyMigrations,
   createFactoryRepositories,
   createPostgresDatabaseFromConfig,
   DagScheduler,
+  DEFAULT_GUARDRAIL_POLICY,
   FixedWorktreeManager,
   GuardedCommitPolicy,
   loadFactoryConfig,
   loadGuardrailPolicyFromYaml,
   redactSecretsFromText,
+  resolveDefaultMigrationsDir,
+  resolveFeatureBranchName,
   resolveUnityProjectRelativePath,
   SchedulerError,
   ScopeDiffGuardrails,
@@ -144,14 +147,22 @@ export async function handleDoctorCommand(args: ParsedCliArgs): Promise<number> 
 }
 
 export async function handleDbMigrateCommand(args: ParsedCliArgs): Promise<number> {
-  const migrationsDir = resolve(getStringFlag(args, "migrations-dir") ?? "migrations");
+  const explicitMigrationsDir = getStringFlag(args, "migrations-dir");
   const asJson = getBooleanFlag(args, "json");
 
   return withControlPlaneDb(args, async ({ db }) => {
-    const result = await applyMigrations(db, { migrationsDir });
+    const result =
+      explicitMigrationsDir !== undefined
+        ? await applyMigrations(db, { migrationsDir: resolve(explicitMigrationsDir) })
+        : await applyMigrations(db);
+    const effectiveMigrationsDir =
+      result.migrationsDir ??
+      (explicitMigrationsDir !== undefined
+        ? resolve(explicitMigrationsDir)
+        : resolveDefaultMigrationsDir());
     writeJsonOrText(asJson, result, () =>
       [
-        `Migrations directory: ${migrationsDir}`,
+        `Migrations directory: ${effectiveMigrationsDir}`,
         `Applied (${result.applied.length}): ${result.applied.join(", ") || "none"}`,
         `Skipped (${result.skipped.length}): ${result.skipped.join(", ") || "none"}`
       ].join("\n")
@@ -221,6 +232,7 @@ export async function handleTasksImportCommand(args: ParsedCliArgs): Promise<num
   const assetsPath = getStringFlag(args, "assets");
   const tasksPath = getStringFlag(args, "tasks");
   const actor = getStringFlag(args, "actor");
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
   const asJson = getBooleanFlag(args, "json");
 
   if (
@@ -234,10 +246,14 @@ export async function handleTasksImportCommand(args: ParsedCliArgs): Promise<num
     actor === undefined
   ) {
     process.stderr.write(
-      "Usage: factory tasks import --project <key> --feature <feature-id> --title <title> --gdd <GDD.md> --tech-spec <TECH_SPEC.md> --assets <ASSET_MANIFEST.json> --tasks <TASKS.json> --actor <actor> [--review-gate-mode per_task|milestone_only]\n"
+      "Usage: factory tasks import --project <key> --feature <feature-id> --title <title> --gdd <GDD.md> --tech-spec <TECH_SPEC.md> --assets <ASSET_MANIFEST.json> --tasks <TASKS.json> --actor <actor> [--review-gate-mode per_task|milestone_only] [--guardrails-policy <yaml>]\n"
     );
     return 1;
   }
+
+  // Keep omitted --review-gate-mode distinct (undefined) so existing features preserve their
+  // stored policy while conflicting explicit values are rejected rather than ignored.
+  const explicitReviewGateMode = parseReviewGateModeFlag(getStringFlag(args, "review-gate-mode"));
 
   const gddContent = readFileSync(resolve(gddPath), "utf8");
   const techSpecContent = readFileSync(resolve(techSpecPath), "utf8");
@@ -256,53 +272,80 @@ export async function handleTasksImportCommand(args: ParsedCliArgs): Promise<num
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  const explicitGuardrailPolicy =
+    guardrailPolicyPath !== undefined
+      ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
+      : undefined;
+
+  return withControlPlaneDb(args, async ({ config, repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found. Run \`factory project init\` first.`);
     }
 
-    const mode = parseReviewGateModeFlag(getStringFlag(args, "review-gate-mode")) ?? project.defaultReviewGateMode;
-    let feature = await repos.projects.getFeatureByKey(project.id, featureId);
-    if (feature === undefined) {
-      feature = await repos.projects.createFeature({
-        projectId: project.id,
-        featureId,
-        title,
-        reviewGateMode: mode
-      });
+    const gitBranch = resolveFeatureBranchName(featureId, config.paths.gitFeatureBranchPattern);
+
+    let unityRelPath = "";
+    try {
+      unityRelPath = resolveUnityProjectRelativePath(project.repoRoot, project.unityProjectPath);
+    } catch {
+      unityRelPath = "";
     }
 
-    const revision = await repos.specRevisions.createImmutableSpecRevision({
+    const allowedScopePrefixes = explicitGuardrailPolicy?.globalAllowlist;
+    const deniedScopePrefixes =
+      explicitGuardrailPolicy !== undefined
+        ? explicitGuardrailPolicy.additionalDenylist
+        : unityRelPath.length > 0
+          ? [
+              ...DEFAULT_GUARDRAIL_POLICY.additionalDenylist,
+              `${unityRelPath}/ProjectSettings/ProjectVersion.txt`
+            ]
+          : DEFAULT_GUARDRAIL_POLICY.additionalDenylist;
+
+    // Atomically validate + create feature (if new) + persist immutable spec revision,
+    // runtime tasks, DAG dependencies, and audit event in one PostgreSQL transaction.
+    const imported = await repos.specRevisions.importFeatureSpecRevision({
       projectId: project.id,
-      featureRecordId: feature.id,
+      featureId,
+      title,
+      gitBranch,
+      ...(explicitReviewGateMode !== undefined
+        ? { requestedReviewGateMode: explicitReviewGateMode }
+        : {}),
+      defaultReviewGateMode: project.defaultReviewGateMode,
       gddContent,
       techSpecContent,
       assetManifest,
       tasksDocument,
-      reviewGateMode: feature.reviewGateMode,
+      ...(allowedScopePrefixes !== undefined ? { allowedScopePrefixes } : {}),
+      deniedScopePrefixes,
       createdBy: actor
     });
 
-    const tasks = await repos.tasks.listTasksBySpecRevision(revision.id);
+    const { feature, revision, taskCount, featureCreated } = imported;
     const payload = {
       llmTokensUsed: 0,
       featureId: feature.featureId,
+      featureCreated,
+      gitBranch: feature.gitBranch,
       reviewGateMode: feature.reviewGateMode,
       specRevisionId: revision.id,
       specRevision: revision.specRevision,
       snapshotHash: revision.snapshotHash,
-      taskCount: tasks.length,
+      taskCount,
       specApproved: false
     };
 
     writeJsonOrText(asJson, payload, () =>
       [
         `Imported immutable spec revision "${revision.specRevision}" for feature "${feature.featureId}" (0 LLM tokens).`,
+        `  feature_created:  ${featureCreated ? "yes" : "no (existing feature)"}`,
+        `  git_branch:       ${feature.gitBranch}`,
         `  spec_revision_id: ${revision.id}`,
         `  snapshot_hash:    ${revision.snapshotHash}`,
         `  review_gate_mode: ${feature.reviewGateMode}`,
-        `  tasks imported:   ${tasks.length} (all in state "Created")`,
+        `  tasks imported:   ${taskCount} (all in state "Created")`,
         `  next required step: human approval via \`factory spec approve --project ${project.projectKey} --feature ${feature.featureId} --revision ${revision.specRevision} --hash ${revision.snapshotHash} --actor <human>\``
       ].join("\n")
     );
@@ -599,6 +642,11 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
  *   never bypasses guardrails or Static Check PASS.
  * - Commits ONLY when `--commit` is requested AND Static Check = PASS (via P0-08 GuardedCommitPolicy).
  */
+const DETERMINISTIC_RUN_ALLOWED_HANDLERS: readonly RuntimeTaskHandler[] = [
+  "asset_script",
+  "ci_build"
+];
+
 export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promise<number> {
   const projectKey = getStringFlag(args, "project");
   const featureId = getStringFlag(args, "feature");
@@ -607,7 +655,7 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
   const actor = getStringFlag(args, "actor");
   const commitChanges = getBooleanFlag(args, "commit");
   const dryRun = getBooleanFlag(args, "dry-run");
-  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy");
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
   const asJson = getBooleanFlag(args, "json");
 
   if (
@@ -646,11 +694,12 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
         featureRecordId: feature.id,
         specRevisionId: revision.id,
         expectedSpecRevision: specRevisionKey,
-        expectedSnapshotHash: expectedHash
+        expectedSnapshotHash: expectedHash,
+        allowedHandlers: DETERMINISTIC_RUN_ALLOWED_HANDLERS
       });
       writeJsonOrText(asJson, { dryRun: true, llmTokensUsed: 0, evaluation }, () =>
         [
-          `Dry-run schedule evaluation for "${feature.featureId}" (${specRevisionKey}, 0 LLM tokens):`,
+          `Dry-run schedule evaluation for "${feature.featureId}" (${specRevisionKey}, handlers=[${DETERMINISTIC_RUN_ALLOWED_HANDLERS.join(", ")}], 0 LLM tokens):`,
           `  promotableToReady: ${evaluation.promotableToReady.map((t) => t.taskKey).join(", ") || "none"}`,
           `  claimableReady:    ${evaluation.claimableReady.map((t) => `${t.taskKey}(${t.handler})`).join(", ") || "none"}`,
           `  waitingReview:     ${evaluation.waitingForHumanReview.map((t) => t.taskKey).join(", ") || "none"}`
@@ -734,7 +783,8 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
       actor,
       leaseTtlMs,
       ownerPid: process.pid,
-      ownerHostname: hostname()
+      ownerHostname: hostname(),
+      allowedHandlers: DETERMINISTIC_RUN_ALLOWED_HANDLERS
     });
 
     if (cycle.status !== "claimed") {

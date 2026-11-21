@@ -133,6 +133,11 @@ export interface CreateSpecRevisionInput {
   readonly id?: string;
   readonly projectId: string;
   readonly featureRecordId: string;
+  /**
+   * Optional expected feature_id key; when supplied, validated against all four spec
+   * documents before touching PostgreSQL (in addition to verifying features.feature_id).
+   */
+  readonly expectedFeatureId?: string;
   readonly gddContent: string;
   readonly techSpecContent: string;
   readonly assetManifest: unknown;
@@ -141,6 +146,41 @@ export interface CreateSpecRevisionInput {
   readonly allowedScopePrefixes?: readonly string[];
   readonly deniedScopePrefixes?: readonly string[];
   readonly createdBy: string;
+}
+
+export interface ImportFeatureSpecRevisionInput {
+  readonly featureRecordId?: string;
+  readonly specRevisionId?: string;
+  readonly projectId: string;
+  readonly featureId: string;
+  readonly title: string;
+  readonly gitBranch?: string;
+  /**
+   * Explicitly requested review_gate_mode (e.g. CLI --review-gate-mode).
+   * Used when creating a new feature; for an existing feature it must match
+   * the feature's stored review_gate_mode or the import is rejected.
+   */
+  readonly requestedReviewGateMode?: ReviewGateMode;
+  /**
+   * Fallback review_gate_mode used ONLY when creating a new feature and
+   * requestedReviewGateMode is omitted (e.g. project.defaultReviewGateMode).
+   * Never overwrites or weakens an existing feature's review_gate_mode.
+   */
+  readonly defaultReviewGateMode?: ReviewGateMode;
+  readonly gddContent: string;
+  readonly techSpecContent: string;
+  readonly assetManifest: unknown;
+  readonly tasksDocument: unknown;
+  readonly allowedScopePrefixes?: readonly string[];
+  readonly deniedScopePrefixes?: readonly string[];
+  readonly createdBy: string;
+}
+
+export interface ImportFeatureSpecRevisionResult {
+  readonly feature: FeatureRecord;
+  readonly featureCreated: boolean;
+  readonly revision: SpecRevisionRecord;
+  readonly taskCount: number;
 }
 
 export interface SpecApprovalRecord {

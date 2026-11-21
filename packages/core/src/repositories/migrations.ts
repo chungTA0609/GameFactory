@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mapPostgresError, RepositoryError } from "./errors.js";
@@ -18,6 +18,7 @@ export interface MigrationDescriptor {
 }
 
 export interface ApplyMigrationsResult {
+  readonly migrationsDir?: string;
   readonly applied: readonly string[];
   readonly skipped: readonly string[];
 }
@@ -42,22 +43,56 @@ export interface MigrationInspectionResult {
 
 export function resolveDefaultMigrationsDir(): string {
   const currentDir = dirname(fileURLToPath(import.meta.url));
-  // packages/core/dist/repositories -> repo root /migrations
+  // packages/core/dist/repositories (and packages/core/src/repositories) -> repo root /migrations
   return resolve(currentDir, "..", "..", "..", "..", "migrations");
 }
 
+function resolveValidatedMigrationsDir(migrationsDir?: string): string {
+  if (migrationsDir === undefined) {
+    return resolveDefaultMigrationsDir();
+  }
+  const trimmed = migrationsDir.trim();
+  if (trimmed.length === 0) {
+    throw new RepositoryError(
+      "DB_MIGRATION_DIR_NOT_FOUND",
+      "Explicit migrations directory path must be non-empty (refusing to fall back to current working directory)."
+    );
+  }
+  return resolve(trimmed);
+}
+
 export function discoverMigrations(
-  migrationsDir: string = resolveDefaultMigrationsDir()
+  migrationsDir?: string
 ): readonly MigrationDescriptor[] {
-  const resolvedDir = resolve(migrationsDir);
-  if (!existsSync(resolvedDir)) {
+  const resolvedDir = resolveValidatedMigrationsDir(migrationsDir);
+  let dirStat;
+  try {
+    dirStat = statSync(resolvedDir);
+  } catch {
     throw new RepositoryError(
       "DB_MIGRATION_DIR_NOT_FOUND",
       `Migrations directory not found at "${resolvedDir}".`
     );
   }
+  if (!dirStat.isDirectory()) {
+    throw new RepositoryError(
+      "DB_MIGRATION_DIR_NOT_FOUND",
+      `Migrations path "${resolvedDir}" is not a directory.`
+    );
+  }
 
-  const entries = readdirSync(resolvedDir, { withFileTypes: true })
+  let dirEntries;
+  try {
+    dirEntries = readdirSync(resolvedDir, { withFileTypes: true });
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "unable to read directory";
+    throw new RepositoryError(
+      "DB_MIGRATION_DIR_NOT_FOUND",
+      `Unable to read migrations directory "${resolvedDir}": ${detail}`
+    );
+  }
+
+  const entries = dirEntries
     .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
     .map((entry) => entry.name)
     .sort((a, b) => a.localeCompare(b));
@@ -96,7 +131,8 @@ export async function applyMigrations(
   db: TransactionalDatabase,
   options: { readonly migrationsDir?: string } = {}
 ): Promise<ApplyMigrationsResult> {
-  const migrations = discoverMigrations(options.migrationsDir);
+  const migrationsDir = resolveValidatedMigrationsDir(options.migrationsDir);
+  const migrations = discoverMigrations(migrationsDir);
 
   await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -152,7 +188,7 @@ export async function applyMigrations(
     }
   }
 
-  return { applied, skipped };
+  return { migrationsDir, applied, skipped };
 }
 
 /**
@@ -166,7 +202,7 @@ export async function inspectMigrationStatus(
     readonly requiredVersions?: readonly string[];
   } = {}
 ): Promise<MigrationInspectionResult> {
-  const migrationsDir = resolve(options.migrationsDir ?? resolveDefaultMigrationsDir());
+  const migrationsDir = resolveValidatedMigrationsDir(options.migrationsDir);
   const discovered = discoverMigrations(migrationsDir);
   const discoveredByVersion = new Map(discovered.map((m) => [m.version, m]));
 

@@ -11,6 +11,7 @@ export {
   type CsprojProjectCoverage,
   type OverallStaticCheckOutcome,
   type ProcessExecutionOutput,
+  type ProcessTerminationKind,
   type StaticCheckRunInput,
   type StaticCheckRunResult,
   type StaticCheckStageName,

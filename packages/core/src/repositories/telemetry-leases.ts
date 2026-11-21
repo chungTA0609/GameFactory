@@ -288,8 +288,37 @@ export class AuditUsageLeaseRepository {
     executor: SqlExecutor = this.#db
   ): Promise<readonly ToolUsageRecord[]> {
     const result = await executor.query<ToolUsageRow>(
-      "SELECT * FROM tool_usage_records WHERE task_id = $1 ORDER BY recorded_at ASC",
+      "SELECT * FROM tool_usage_records WHERE task_id = $1 ORDER BY recorded_at ASC, id ASC",
       [taskId]
+    );
+    return result.rows.map(mapUsageRow);
+  }
+
+  public async listToolUsageByAttempt(
+    attemptId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ToolUsageRecord[]> {
+    const result = await executor.query<ToolUsageRow>(
+      "SELECT * FROM tool_usage_records WHERE attempt_id = $1 ORDER BY recorded_at ASC, id ASC",
+      [attemptId]
+    );
+    return result.rows.map(mapUsageRow);
+  }
+
+  public async listToolUsageByAttemptIds(
+    attemptIds: readonly string[],
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ToolUsageRecord[]> {
+    if (attemptIds.length === 0) {
+      return [];
+    }
+    const result = await executor.query<ToolUsageRow>(
+      `
+      SELECT * FROM tool_usage_records
+      WHERE attempt_id = ANY($1::uuid[])
+      ORDER BY recorded_at ASC, id ASC
+      `,
+      [[...attemptIds]]
     );
     return result.rows.map(mapUsageRow);
   }

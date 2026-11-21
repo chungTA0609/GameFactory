@@ -16,6 +16,10 @@ export interface AttemptBudgetPolicy {
   readonly maxTokens: number;
   readonly maxTurns: number;
   readonly maxCompileRetries: number;
+  /** Optional explicitly approved task-lifetime token ceiling across all rework cycles. */
+  readonly taskLifetimeMaxTokens?: number;
+  /** Optional explicitly approved task-lifetime turn ceiling across all rework cycles. */
+  readonly taskLifetimeMaxTurns?: number;
 }
 
 export interface ProviderUsageMetrics {
@@ -37,9 +41,40 @@ export interface AccumulatedBudgetUsage {
   readonly hasUnknownTokenMetrics: boolean;
 }
 
+/**
+ * Deterministic initial/rework budget cycle boundary anchored to immutable task_attempts records:
+ * - An `initial` or `rework` attempt starts a cycle.
+ * - Subsequent `compile_retry` attempts belong to that cycle.
+ * - The next human-authorized `rework` attempt starts a new cycle.
+ */
+export interface BudgetCycleBoundary {
+  readonly taskId: string;
+  readonly specRevisionId: string;
+  readonly targetAttemptId: string;
+  readonly targetAttemptNumber: number;
+  readonly cycleStartAttemptId: string;
+  readonly cycleStartAttemptNumber: number;
+  readonly cycleOriginKind: "initial" | "rework";
+  readonly cycleAttemptIds: readonly string[];
+  readonly compileRetriesUsedInCycle: number;
+}
+
+export interface TaskBudgetUsageSummary {
+  readonly cycle: BudgetCycleBoundary;
+  /** LLM usage accumulated strictly within the active initial/rework cycle. */
+  readonly currentCycleUsage: AccumulatedBudgetUsage;
+  /** LLM usage accumulated across all historical attempts on this task. */
+  readonly taskLifetimeUsage: AccumulatedBudgetUsage;
+  /** Count of LLM usage rows on this task missing an attempt_id (incomplete attribution). */
+  readonly unattributedLlmUsageCount: number;
+}
+
 export interface PreCallBudgetCheckInput {
   readonly policy: AttemptBudgetPolicy;
+  /** Accumulated LLM usage for the current initial/rework cycle (or current attempt). */
   readonly accumulated: AccumulatedBudgetUsage;
+  /** Optional accumulated task-lifetime LLM usage across all cycles (required if taskLifetimeMax* is set). */
+  readonly taskLifetimeAccumulated?: AccumulatedBudgetUsage;
   readonly estimatedNextCallTokens?: number;
   /** False if lease, budget accounting, or prior recovery state is unknown/corrupted (fail-closed). */
   readonly stateHealthy?: boolean;
@@ -97,12 +132,21 @@ export interface HandleFailedAttemptInput {
   readonly failureReason: string;
   readonly retryAttemptIdempotencyKey?: string;
   readonly beforeTaskRef?: string | null;
+  /** Optional explicitly approved task-lifetime token ceiling across all rework cycles. */
+  readonly taskLifetimeMaxTokens?: number;
+  /** Optional explicitly approved task-lifetime turn ceiling across all rework cycles. */
+  readonly taskLifetimeMaxTurns?: number;
   /** Set false if lease/budget/worktree recovery state is uncertain -> forces Blocked. */
   readonly stateHealthy?: boolean;
 }
 
 export interface HandleFailedAttemptResult {
   readonly classification: FailureClassification;
+  /** Current initial/rework cycle accumulated LLM usage (does not include prior human-reviewed cycles). */
   readonly usage: AccumulatedBudgetUsage;
+  /** Deterministic cycle boundary used for retry and cycle budget accounting. */
+  readonly cycle: BudgetCycleBoundary;
+  /** Historical task-lifetime accumulated LLM usage across all attempts on this task. */
+  readonly taskLifetimeUsage: AccumulatedBudgetUsage;
   readonly workflowResult: ResolveFailedTaskResult;
 }

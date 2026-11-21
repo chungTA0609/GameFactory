@@ -1,3 +1,7 @@
+import {
+  aggregateToolUsageRecords,
+  resolveBudgetCycleAttempts
+} from "../budget/enforcer.js";
 import { validateTaskBudgetForReady } from "../config/policy.js";
 import {
   boundDiagnosticErrorSlice,
@@ -841,6 +845,12 @@ export class WorkflowEngine {
         }
 
         let decision: RetryPolicyDecision;
+        let cycleStartAttemptId: string | null = null;
+        let compileRetriesUsedInCycle: number | null = null;
+        let effectiveCycleTokensUsed: number | undefined = input.tokensUsed;
+        let effectiveCycleTurnsUsed: number | undefined = input.turnsUsed;
+        let cycleHasUnknownTokenMetrics = false;
+
         if (input.forceBlockReason !== undefined && input.forceBlockReason.trim().length > 0) {
           decision = {
             canRetry: false,
@@ -848,37 +858,130 @@ export class WorkflowEngine {
             reason: input.forceBlockReason.trim()
           };
         } else {
-          // Count compile_retry attempts since the latest initial/rework attempt cycle.
-          const retryCountResult = await tx.query<{ retry_count: string | number }>(
-            `
-            SELECT COUNT(*) AS retry_count
-            FROM task_attempts
-            WHERE task_id = $1
-              AND attempt_kind = 'compile_retry'
-              AND attempt_number > COALESCE(
-                (
-                  SELECT MAX(attempt_number)
-                  FROM task_attempts
-                  WHERE task_id = $1 AND attempt_kind IN ('initial', 'rework')
-                ),
-                0
-              )
-            `,
-            [task.id]
-          );
-          const compileRetriesUsed = Number(retryCountResult.rows[0]?.retry_count ?? 0);
+          // Resolve the active initial/rework cycle deterministically inside the locked
+          // transaction so compile_retry count and cycle LLM usage share identical boundaries
+          // and cannot miss concurrently persisted usage records (M-04).
+          const attempts = await this.#repos.tasks.listAttemptsByTask(task.id, tx);
+          let cycle;
+          try {
+            cycle = resolveBudgetCycleAttempts({
+              taskId: task.id,
+              targetAttemptId: failedAttempt.id,
+              expectedSpecRevisionId: task.specRevisionId,
+              attempts
+            });
+          } catch (cycleError) {
+            const detail =
+              cycleError instanceof Error ? cycleError.message : "Unable to resolve budget cycle.";
+            decision = {
+              canRetry: false,
+              targetState: "Blocked",
+              reason: `Unhealthy attempt cycle history; failing closed to Blocked: ${detail}`
+            };
+            cycle = undefined;
+          }
 
-          decision = evaluateFailedRetryPolicy({
-            handler: task.handler,
-            compileRetriesUsed,
-            maxCompileRetries: task.compileRetries,
-            maxTokens: task.maxTokens,
-            maxTurns: task.maxTurns,
-            staticCheckStatus: task.staticCheckStatus,
-            ...(input.tokensUsed !== undefined ? { tokensUsed: input.tokensUsed } : {}),
-            ...(input.turnsUsed !== undefined ? { turnsUsed: input.turnsUsed } : {}),
-            ...(input.recoverable !== undefined ? { recoverable: input.recoverable } : {})
-          });
+          if (cycle !== undefined) {
+            cycleStartAttemptId = cycle.cycleStartAttemptId;
+            compileRetriesUsedInCycle = cycle.compileRetriesUsedInCycle;
+
+            const unattributedResult = await tx.query<{ unattributed_count: string | number }>(
+              `
+              SELECT COUNT(*) AS unattributed_count
+              FROM tool_usage_records
+              WHERE task_id = $1 AND cost_category = 'llm' AND attempt_id IS NULL
+              `,
+              [task.id]
+            );
+            const unattributedLlmCount = Number(
+              unattributedResult.rows[0]?.unattributed_count ?? 0
+            );
+
+            if (unattributedLlmCount > 0) {
+              decision = {
+                canRetry: false,
+                targetState: "Blocked",
+                reason: `Found ${unattributedLlmCount} unattributed LLM tool_usage_records (attempt_id IS NULL) on task "${task.id}"; failing closed to Blocked.`
+              };
+            } else {
+              const cycleUsageRecords =
+                await this.#repos.telemetryLeases.listToolUsageByAttemptIds(
+                  cycle.cycleAttemptIds,
+                  tx
+                );
+              const hasPersistedCycleLlmUsage = cycleUsageRecords.some(
+                (record) => record.costCategory === "llm"
+              );
+              const persistedCycleUsage = aggregateToolUsageRecords(cycleUsageRecords);
+              cycleHasUnknownTokenMetrics = persistedCycleUsage.hasUnknownTokenMetrics;
+
+              effectiveCycleTokensUsed =
+                input.tokensUsed !== undefined
+                  ? Math.max(input.tokensUsed, persistedCycleUsage.knownTotalTokens)
+                  : hasPersistedCycleLlmUsage &&
+                      (!persistedCycleUsage.hasUnknownTokenMetrics ||
+                        persistedCycleUsage.knownTotalTokens > 0)
+                    ? persistedCycleUsage.knownTotalTokens
+                    : undefined;
+              effectiveCycleTurnsUsed =
+                input.turnsUsed !== undefined
+                  ? Math.max(input.turnsUsed, persistedCycleUsage.turnsUsed)
+                  : hasPersistedCycleLlmUsage
+                    ? persistedCycleUsage.turnsUsed
+                    : undefined;
+
+              let effectiveLifetimeTokensUsed = input.taskLifetimeTokensUsed;
+              let effectiveLifetimeTurnsUsed = input.taskLifetimeTurnsUsed;
+              if (
+                input.taskLifetimeMaxTokens !== undefined ||
+                input.taskLifetimeMaxTurns !== undefined
+              ) {
+                const taskUsageRecords = await this.#repos.telemetryLeases.listToolUsageByTask(
+                  task.id,
+                  tx
+                );
+                const persistedLifetimeUsage = aggregateToolUsageRecords(taskUsageRecords);
+                effectiveLifetimeTokensUsed =
+                  input.taskLifetimeTokensUsed !== undefined
+                    ? Math.max(input.taskLifetimeTokensUsed, persistedLifetimeUsage.knownTotalTokens)
+                    : persistedLifetimeUsage.knownTotalTokens;
+                effectiveLifetimeTurnsUsed =
+                  input.taskLifetimeTurnsUsed !== undefined
+                    ? Math.max(input.taskLifetimeTurnsUsed, persistedLifetimeUsage.turnsUsed)
+                    : persistedLifetimeUsage.turnsUsed;
+              }
+
+              decision = evaluateFailedRetryPolicy({
+                handler: task.handler,
+                compileRetriesUsed: cycle.compileRetriesUsedInCycle,
+                maxCompileRetries: task.compileRetries,
+                maxTokens: task.maxTokens,
+                maxTurns: task.maxTurns,
+                staticCheckStatus: task.staticCheckStatus,
+                ...(effectiveCycleTokensUsed !== undefined
+                  ? { tokensUsed: effectiveCycleTokensUsed }
+                  : {}),
+                ...(effectiveCycleTurnsUsed !== undefined
+                  ? { turnsUsed: effectiveCycleTurnsUsed }
+                  : {}),
+                ...(input.taskLifetimeMaxTokens !== undefined
+                  ? { taskLifetimeMaxTokens: input.taskLifetimeMaxTokens }
+                  : {}),
+                ...(effectiveLifetimeTokensUsed !== undefined
+                  ? { taskLifetimeTokensUsed: effectiveLifetimeTokensUsed }
+                  : {}),
+                ...(input.taskLifetimeMaxTurns !== undefined
+                  ? { taskLifetimeMaxTurns: input.taskLifetimeMaxTurns }
+                  : {}),
+                ...(effectiveLifetimeTurnsUsed !== undefined
+                  ? { taskLifetimeTurnsUsed: effectiveLifetimeTurnsUsed }
+                  : {}),
+                ...(input.recoverable !== undefined ? { recoverable: input.recoverable } : {})
+              });
+            }
+          } else {
+            decision = decision!;
+          }
         }
 
         assertTransitionAllowed("Failed", decision.targetState, {
@@ -958,6 +1061,14 @@ export class WorkflowEngine {
                 to_state: "Ready",
                 previous_attempt_id: failedAttempt.id,
                 new_attempt_id: newAttempt.id,
+                cycle_start_attempt_id: cycleStartAttemptId,
+                compile_retries_used_in_cycle: compileRetriesUsedInCycle,
+                cycle_tokens_used:
+                  cycleHasUnknownTokenMetrics && (effectiveCycleTokensUsed ?? 0) === 0
+                    ? "unknown"
+                    : (effectiveCycleTokensUsed ?? null),
+                cycle_has_unknown_token_metrics: cycleHasUnknownTokenMetrics,
+                cycle_turns_used: effectiveCycleTurnsUsed ?? null,
                 has_error_slice: inheritedErrorSlice !== null,
                 reason: decision.reason
               }
@@ -997,6 +1108,14 @@ export class WorkflowEngine {
               from_state: "Failed",
               to_state: "Blocked",
               failed_attempt_id: failedAttempt.id,
+              cycle_start_attempt_id: cycleStartAttemptId,
+              compile_retries_used_in_cycle: compileRetriesUsedInCycle,
+              cycle_tokens_used:
+                cycleHasUnknownTokenMetrics && (effectiveCycleTokensUsed ?? 0) === 0
+                  ? "unknown"
+                  : (effectiveCycleTokensUsed ?? null),
+              cycle_has_unknown_token_metrics: cycleHasUnknownTokenMetrics,
+              cycle_turns_used: effectiveCycleTurnsUsed ?? null,
               static_check_status: task.staticCheckStatus,
               reason: decision.reason
             }

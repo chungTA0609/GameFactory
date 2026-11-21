@@ -19,16 +19,30 @@ export type StaticCheckStageOutcome =
 
 export type OverallStaticCheckOutcome = "PASS" | "FAIL" | "BLOCKED" | "NOT_VERIFIED";
 
+export type ProcessTerminationKind =
+  | "succeeded"
+  | "non_zero_exit"
+  | "timed_out"
+  | "aborted"
+  | "spawn_failed"
+  | "signal_terminated";
+
 export interface CsprojProjectCoverage {
   readonly csprojFile: string;
   readonly readable: boolean;
   readonly usesExplicitCompileIncludes: boolean;
   readonly hasWildcardCompileIncludes: boolean;
+  /** True only when at least one UnityEngine/UnityEditor reference resolved to a verified file on disk and no Unity reference is unverified. */
   readonly hasUnityEngineRef: boolean;
+  readonly verifiedUnityRefCount?: number;
   readonly unresolvedHintPaths: readonly string[];
+  /** Assembly references lacking a verified on-disk HintPath (e.g., bare <Reference Include="UnityEngine" />). */
+  readonly unverifiedReferences?: readonly string[];
+  /** Non-standard or unexpanded <Import Project="..." /> declarations whose references cannot be statically verified. */
+  readonly unverifiedImports?: readonly string[];
   /** Changed .cs files explicitly owned/included by this .csproj. */
   readonly matchedCsFiles: readonly string[];
-  /** True only when this .csproj is readable, references Unity assemblies, and has zero broken HintPaths. */
+  /** True only when this .csproj is readable, has verified Unity assemblies, and has zero broken HintPaths or unverified references. */
   readonly buildable: boolean;
   readonly issues: readonly string[];
 }
@@ -49,9 +63,11 @@ export interface CsprojCoverageAnalysis {
   readonly uncoveredOrAmbiguousCsFiles: readonly string[];
   readonly missingUnityReferences: readonly string[];
   readonly unresolvedHintPaths: readonly string[];
+  readonly unverifiedReferences?: readonly string[];
+  readonly unverifiedImports?: readonly string[];
   readonly asmdefFilesDetected: readonly string[];
   readonly defineConstantsDetected: readonly string[];
-  /** False whenever coverage is incomplete, references are broken, or explicit includes omit new .cs files. */
+  /** False whenever coverage is incomplete, references are broken/unverified, or explicit includes omit new .cs files. */
   readonly canProduceCompleteRoslynCoverage: boolean;
   readonly coverageReasons: readonly string[];
 }
@@ -64,6 +80,10 @@ export interface StaticCheckStageResult {
   readonly durationMs: number;
   readonly reason: string;
   readonly nonExecutionReason?: string;
+  /** True when the underlying compiler/editor process started and was terminated due to timeout. */
+  readonly timedOut?: boolean;
+  /** Deterministic classification of how the underlying process ended, when applicable. */
+  readonly terminationKind?: ProcessTerminationKind;
   /** Exact .csproj project(s) compiled during roslyn_precheck when executed. */
   readonly builtProjects?: readonly string[];
   readonly coverage?: CsprojCoverageAnalysis;
@@ -125,6 +145,12 @@ export interface ProcessExecutionOutput {
   readonly spawnError?: string;
   /** True when the process was aborted via AbortSignal (e.g., lease renewal/fencing loss). */
   readonly aborted?: boolean;
+  /** True when the process started and was terminated due to timeoutMs expiration. */
+  readonly timedOut?: boolean;
+  /** OS termination signal when terminated by signal (e.g., SIGTERM). */
+  readonly signal?: string | null;
+  /** Explicit deterministic process termination classification. */
+  readonly terminationKind?: ProcessTerminationKind;
 }
 
 export interface CommandProcessRunner {

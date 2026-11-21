@@ -37,10 +37,20 @@ export interface RetryBudgetSnapshot {
   readonly handler: TaskRecord["handler"];
   readonly compileRetriesUsed: number;
   readonly maxCompileRetries: number;
+  /** LLM tokens accumulated within the active initial/rework cycle. */
   readonly tokensUsed?: number;
   readonly maxTokens: number;
+  /** LLM turns accumulated within the active initial/rework cycle. */
   readonly turnsUsed?: number;
   readonly maxTurns: number;
+  /** Optional historical task-lifetime LLM tokens across all cycles (enforced when taskLifetimeMaxTokens is set). */
+  readonly taskLifetimeTokensUsed?: number;
+  /** Optional explicitly approved task-lifetime token limit across all cycles. */
+  readonly taskLifetimeMaxTokens?: number;
+  /** Optional historical task-lifetime LLM turns across all cycles (enforced when taskLifetimeMaxTurns is set). */
+  readonly taskLifetimeTurnsUsed?: number;
+  /** Optional explicitly approved task-lifetime turn limit across all cycles. */
+  readonly taskLifetimeMaxTurns?: number;
   readonly recoverable?: boolean;
   /** When "blocked" (environment/verification/lease blocker), automatic compile retries are forbidden. */
   readonly staticCheckStatus?: StaticCheckStatus | null;
@@ -181,8 +191,18 @@ export interface ResolveFailedTaskInput {
   readonly expectedSnapshotHash: string;
   readonly actor: string;
   readonly retryAttemptIdempotencyKey?: string;
+  /** Current-cycle LLM tokens used (merged conservatively with persisted cycle usage in transaction). */
   readonly tokensUsed?: number;
+  /** Current-cycle LLM turns used (merged conservatively with persisted cycle usage in transaction). */
   readonly turnsUsed?: number;
+  /** Optional historical task-lifetime LLM tokens used (enforced when taskLifetimeMaxTokens is set). */
+  readonly taskLifetimeTokensUsed?: number;
+  /** Optional explicitly approved task-lifetime token ceiling across all rework cycles. */
+  readonly taskLifetimeMaxTokens?: number;
+  /** Optional historical task-lifetime LLM turns used (enforced when taskLifetimeMaxTurns is set). */
+  readonly taskLifetimeTurnsUsed?: number;
+  /** Optional explicitly approved task-lifetime turn ceiling across all rework cycles. */
+  readonly taskLifetimeMaxTurns?: number;
   readonly recoverable?: boolean;
   readonly forceBlockReason?: string;
   readonly beforeTaskRef?: string | null;
