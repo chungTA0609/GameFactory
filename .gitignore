@@ -1,0 +1,57 @@
+# Node.js / pnpm / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+.pnpm-store/
+npm-debug.log*
+pnpm-debug.log*
+
+# Local environment & signing secrets (never commit secrets)
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+*.pem
+*.key
+
+# Unity generated caches and IDE project files (retain Library/ locally per worktree, never commit)
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+[Mm]emoryCaptures/
+[Rr]ecordings/
+*.csproj
+*.unityproj
+*.sln
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+sysinfo.txt
+
+# Mobile build artifacts & packages
+*.apk
+*.aab
+*.ipa
+*.unitypackage
+
+# OS metadata
+.DS_Store
+Thumbs.db

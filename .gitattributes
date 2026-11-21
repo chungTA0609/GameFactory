@@ -1,0 +1,110 @@
+# Default: normalize text files to LF in repository and working tree to prevent
+# Windows core.autocrlf=true churn against Unity.exe and Node/TypeScript tooling.
+* text=auto eol=lf
+
+# Node.js / TypeScript / Config / Docs
+*.ts text eol=lf
+*.mts text eol=lf
+*.cts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.sql text eol=lf
+*.sh text eol=lf
+*.svg text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+.editorconfig text eol=lf
+
+# Windows native shell scripts require CRLF for Windows PowerShell 5.1 / cmd.exe
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Unity C#, shaders, UI Toolkit, and Unity YAML serialized files
+# Unity.exe serializes YAML (.unity, .prefab, .meta, .asset, etc.) with LF;
+# enforcing LF prevents CRLF/LF diff churn under Windows core.autocrlf=true.
+*.cs text eol=lf
+*.asmdef text eol=lf
+*.asmref text eol=lf
+*.shader text eol=lf
+*.cginc text eol=lf
+*.hlsl text eol=lf
+*.compute text eol=lf
+*.uxml text eol=lf
+*.uss text eol=lf
+*.unity text eol=lf
+*.prefab text eol=lf
+*.meta text eol=lf
+*.asset text eol=lf
+*.mat text eol=lf
+*.anim text eol=lf
+*.controller text eol=lf
+*.overrideController text eol=lf
+*.physicMaterial text eol=lf
+*.physicsMaterial2D text eol=lf
+*.lighting text eol=lf
+*.preset text eol=lf
+*.renderTexture text eol=lf
+*.terrainlayer text eol=lf
+*.signal text eol=lf
+*.playable text eol=lf
+*.mask text eol=lf
+*.mixer text eol=lf
+*.guiskin text eol=lf
+*.fontsettings text eol=lf
+
+# Binary assets, native libraries, archives, and mobile build artifacts
+*.png binary -eol
+*.jpg binary -eol
+*.jpeg binary -eol
+*.gif binary -eol
+*.bmp binary -eol
+*.tga binary -eol
+*.tif binary -eol
+*.tiff binary -eol
+*.psd binary -eol
+*.psb binary -eol
+*.exr binary -eol
+*.hdr binary -eol
+*.webp binary -eol
+*.ico binary -eol
+*.wav binary -eol
+*.mp3 binary -eol
+*.ogg binary -eol
+*.aif binary -eol
+*.aiff binary -eol
+*.flac binary -eol
+*.m4a binary -eol
+*.mp4 binary -eol
+*.mov binary -eol
+*.webm binary -eol
+*.avi binary -eol
+*.fbx binary -eol
+*.blend binary -eol
+*.ttf binary -eol
+*.otf binary -eol
+*.woff binary -eol
+*.woff2 binary -eol
+*.zip binary -eol
+*.7z binary -eol
+*.gz binary -eol
+*.tgz binary -eol
+*.unitypackage binary -eol
+*.apk binary -eol
+*.aab binary -eol
+*.ipa binary -eol
+*.dll binary -eol
+*.so binary -eol
+*.dylib binary -eol
+*.a binary -eol
+*.exe binary -eol
+*.pdb binary -eol
+*.keystore binary -eol
+*.jks binary -eol
+*.p12 binary -eol
+*.mobileprovision binary -eol

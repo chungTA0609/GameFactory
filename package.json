@@ -1,0 +1,20 @@
+{
+  "name": "mobile-game-agent-factory",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "description": "Mobile Game Agent Factory — Unity-first monorepo (Deterministic Control Plane + Stateless Worker).",
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "tsc -b --clean",
+    "typecheck": "tsc -b --force",
+    "factory": "node ./apps/cli/dist/bin.js"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}

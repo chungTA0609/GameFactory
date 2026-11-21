@@ -1,0 +1,86 @@
+# Mobile Game Agent Factory — Unity-first
+
+Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
+
+> **Current implementation stage:** `FCT-P0-01` (repository initialization, module boundaries, workspace configuration, line-ending policy, and placeholder CLI only). Operational commands (`doctor`, database, scheduler, routing, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+
+## Source of Truth Documents
+
+- **Approved Architecture (do not modify ADRs without an Architecture Change Request):** [docs/architecture/MOBILE_GAME_AGENT_FACTORY_UNITY_FIRST_ARCHITECTURE_APPROVED_v1.0.md](docs/architecture/MOBILE_GAME_AGENT_FACTORY_UNITY_FIRST_ARCHITECTURE_APPROVED_v1.0.md)
+- **Factory Implementation Backlog (Markdown):** [docs/implementation/MOBILE_GAME_AGENT_FACTORY_IMPLEMENTATION_BACKLOG_v1.0.md](docs/implementation/MOBILE_GAME_AGENT_FACTORY_IMPLEMENTATION_BACKLOG_v1.0.md)
+- **Factory Implementation Backlog (JSON tracking, not runtime `TASKS.json`):** [docs/implementation/FACTORY_IMPLEMENTATION_BACKLOG_v1.0.json](docs/implementation/FACTORY_IMPLEMENTATION_BACKLOG_v1.0.json)
+
+## Repository Layout & Module Boundaries
+
+`pnpm-workspace.yaml` declares `apps/*`, `packages/*`, and `integrations/*` upfront so `FCT-P1-04` can add `integrations/assets/` without modifying workspace configuration (`integrations/assets/` is intentionally not created in `FCT-P0-01`).
+
+| Path | Package | Layer | LLM Allowed | Notes |
+|---|---|---|---|---|
+| `apps/cli/` | `@game-factory/cli` | CLI | No (`0` tokens) | Deterministic CLI placeholder (`factory` bin). Operational CLI commands begin in `FCT-P0-11`. |
+| `packages/contracts/` | `@game-factory/contracts` | Contracts | No (`0` tokens) | Pure module boundary types; runtime schemas/validators are deferred to `FCT-P0-03`. |
+| `packages/core/` | `@game-factory/core` | Control Plane | No (`0` tokens) | 100% deterministic Control Plane core. Zero LLM dependencies; must not depend on `@game-factory/worker`. |
+| `packages/worker/` | `@game-factory/worker` | Worker / Execution | Reserved (P1 only; disabled in `FCT-P0-01`) | Stateless worker adapter boundary (Codex SDK, Antigravity MCP, Spec Generator, prompt caching in P1). Zero LLM SDKs or calls in `FCT-P0-01`. |
+| `integrations/unity/` | `@game-factory/integration-unity` | Engine Integration | No (`0` tokens) | Unity-first adapter boundary (`Unity.exe -batchmode` and C# Editor Builder templates deferred to `FCT-P1-03`). |
+| `docs/` | — | Documentation | — | Approved architecture and implementation backlog documents. |
+
+### Non-Negotiable Architectural Guardrails
+
+- **ADR-01 (0-LLM Control Plane):** Scheduling, workflow state, routing, guardrails, and CLI orchestration never invoke an LLM.
+- **ADR-02 (Unity-first):** Unity is the only game engine in P0–P2.
+- **ADR-04 (No Automated QA/Testing):** Do not add automated test runners, gameplay/visual test suites, or automated test reports/screenshots. Only static verification (dependency install, TypeScript typecheck/compile, C#/Unity build) is used; all QA is manual.
+- **ADR-08 (No Direct Unity YAML Edits):** Never string-patch `.unity` or `.prefab` YAML or hand-write `.meta` files; use Unity Editor API / C# Editor Builder Scripts / Unity MCP.
+- **Secrets:** Never commit `.env` files, API keys, or Android/iOS signing credentials.
+
+## Environment & Prerequisites (Native Windows PowerShell)
+
+Run installation, builds, and CLI commands **directly in Windows PowerShell** (do not mix WSL or containers with native Windows `node_modules` so dependency links and line endings stay consistent with `Unity.exe`).
+
+Detected environment verified during `FCT-P0-01`:
+
+- **OS / Shell:** Windows PowerShell `5.1.26100.9818`
+- **Node.js (LTS):** `v24.22.1`
+- **npm:** `11.19.1`
+- **Corepack / pnpm:** Corepack `0.36.0` -> `pnpm@12.21.0`
+- **Git:** `2.42.0.windows.2`
+- **TypeScript:** `5.9.3` (workspace devDependency)
+
+> If `pnpm` is not shimmed directly on `PATH`, either invoke commands via `corepack pnpm ...` (as shown below) or run `corepack enable pnpm` once in Windows PowerShell.
+
+## How to Install, Check, and Run (Windows PowerShell)
+
+```powershell
+# 1. Install workspace dependencies with native Windows Node.js / pnpm
+corepack pnpm install
+
+# 2. Static compile + strict typecheck across all workspace packages
+corepack pnpm run typecheck
+
+# 3. Build workspace packages (emits dist/ via TypeScript project references)
+corepack pnpm run build
+
+# 4. Run the placeholder CLI (0 LLM calls)
+corepack pnpm run factory help
+corepack pnpm run factory version
+corepack pnpm run factory boundaries
+```
+
+You can also invoke the compiled CLI directly with local Node.js:
+
+```powershell
+node .\apps\cli\dist\bin.js --help
+node .\apps\cli\dist\bin.js boundaries
+```
+
+To clean generated `dist/` and `*.tsbuildinfo` artifacts:
+
+```powershell
+corepack pnpm run clean
+```
+
+## Line-Ending Policy (`.gitattributes`)
+
+Because Git for Windows commonly defaults to `core.autocrlf=true`, [`.gitattributes`](.gitattributes) defines explicit line-ending rules compatible with both Windows PowerShell and `Unity.exe`:
+
+- **LF (`text eol=lf`):** TypeScript/JavaScript, JSON, YAML, Markdown, SQL, shell scripts, C# (`.cs`, `.asmdef`, shaders, UI Toolkit), and Unity YAML serialized files (`.unity`, `.prefab`, `.meta`, `.asset`, `.mat`, `.anim`, `.controller`, etc.) so `Unity.exe` does not produce false CRLF/LF diffs on Windows.
+- **CRLF (`text eol=crlf`):** Windows scripts (`.ps1`, `.cmd`, `.bat`) for compatibility with Windows PowerShell 5.1 and `cmd.exe`.
+- **Binary (`binary`):** Textures/images, audio, video, 3D models, fonts, native libraries, archives, signing keystores, and mobile packages (`.apk`, `.aab`, `.ipa`, `.unitypackage`).

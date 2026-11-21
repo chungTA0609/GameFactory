@@ -1,0 +1,38 @@
+import type { ControlPlaneBoundaryInfo, ModuleBoundary } from "@game-factory/contracts";
+
+export const CONTROL_PLANE_BOUNDARY: ModuleBoundary = {
+  packageName: "@game-factory/core",
+  workspacePath: "packages/core",
+  layer: "control-plane",
+  allowsLlm: false,
+  llmInvocationEnabled: false,
+  responsibility:
+    "Deterministic Control Plane boundary for configuration, persistence, workflow state, DAG scheduling, guardrails, context filtering, budgets, and static checks.",
+  constraints: [
+    "ADR-01: 100% deterministic code; 0 LLM tokens and zero LLM SDK dependencies.",
+    "ADR-04: No automated QA or test runner orchestration.",
+    "Must not depend on @game-factory/worker.",
+    "Concrete Control Plane modules are implemented in FCT-P0-02 through FCT-P0-12 and FCT-P1-09."
+  ]
+};
+
+const RESERVED_CONTROL_PLANE_SUBMODULES = [
+  "config (FCT-P0-02)",
+  "repositories (FCT-P0-04)",
+  "workflow (FCT-P0-05)",
+  "scheduler (FCT-P0-06)",
+  "worktrees (FCT-P0-07)",
+  "guardrails (FCT-P0-08)",
+  "context (FCT-P0-09)",
+  "budget & diagnostics (FCT-P0-10)",
+  "static-checks (FCT-P0-12)",
+  "dispatcher (FCT-P1-09)"
+] as const;
+
+export function getControlPlaneBoundaryInfo(): ControlPlaneBoundaryInfo {
+  return {
+    boundary: CONTROL_PLANE_BOUNDARY,
+    llmTokensUsed: 0,
+    reservedSubmodules: RESERVED_CONTROL_PLANE_SUBMODULES
+  };
+}

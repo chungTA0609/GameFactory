@@ -1,0 +1,30 @@
+{
+  "name": "@game-factory/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mobile Game Agent Factory CLI placeholder (0 LLM; operational commands start in FCT-P0-11).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "factory": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@game-factory/contracts": "workspace:*",
+    "@game-factory/core": "workspace:*",
+    "@game-factory/integration-unity": "workspace:*",
+    "@game-factory/worker": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "clean": "tsc -b --clean",
+    "start": "node ./dist/bin.js"
+  }
+}

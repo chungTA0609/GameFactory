@@ -1,0 +1,799 @@
+{
+  "document_type": "factory_implementation_backlog",
+  "status": "PROPOSED_IMPLEMENTATION_BREAKDOWN",
+  "architecture_baseline": "MOBILE_GAME_AGENT_FACTORY_UNITY_FIRST_ARCHITECTURE_APPROVED_v1.0.md",
+  "created_on": "2026-11-21",
+  "runtime_tasks_json_note": "This is the implementation backlog for the Factory itself, NOT a runtime feature TASKS.json.",
+  "recommended_start_task": "FCT-P0-01",
+  "execution_policy": {
+    "sequential_by_default": true,
+    "human_review_after_each_task": true,
+    "auto_QA_or_tests": false,
+    "LLM_control_plane": false,
+    "unity_first": true
+  },
+  "counts": {
+    "P0": 12,
+    "P1": 10,
+    "P2": 5,
+    "P3": 3
+  },
+  "tasks": [
+    {
+      "id": "FCT-P0-01",
+      "phase": "P0",
+      "title": "Initialize repository and module boundaries",
+      "depends_on": [],
+      "objective": "Create a TypeScript/Node.js monorepo for the Control Plane, contracts, worker adapter, Unity adapter, and CLI. Establish the structure and configuration only; do not invoke any LLM.",
+      "outputs": [
+        "package/workspace config",
+        "apps/cli/",
+        "packages/contracts/",
+        "packages/core/",
+        "packages/worker/",
+        "integrations/unity/",
+        "docs/",
+        "pnpm-workspace.yaml",
+        ".gitattributes"
+      ],
+      "acceptance": [
+        "Initialize packages and run a placeholder CLI command using local Node.js",
+        "Provide a README explaining installation, execution, and the location of the APPROVED architecture document",
+        "Do not add LLM dependencies to the Control Plane core",
+        "Declare integrations/* in pnpm-workspace.yaml now so FCT-P1-04 can add integrations/assets/ without changing workspace configuration",
+        "Install node_modules using native Windows Node.js/pnpm in PowerShell; define an LF/CRLF policy compatible with Unity.exe",
+        "Do not create a Git commit during FCT-P0-01; leave the working tree unchanged for the user to review the diff"
+      ],
+      "notes": "Working defaults: Node.js LTS + TypeScript + pnpm, running directly in Windows PowerShell (not WSL or a container for this task); record actual installed versions. pnpm-workspace.yaml must already list apps/*, packages/*, integrations/* although P0-01 creates only integrations/unity/. Define a consistent line-ending policy for Unity.exe via .gitattributes. When building the Factory, P0-01 MUST NOT create a Git commit; preserve the working tree for human diff review.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-02",
+      "phase": "P0",
+      "title": "Configure policies, environment, and secret boundaries",
+      "depends_on": [
+        "FCT-P0-01"
+      ],
+      "objective": "Design the configuration loader and policies for the Unity executable, repository paths, database, token/turn budgets, retries, routing, tool allowlists, and review_gate_mode (per_task or milestone_only). Supply secrets only through environment variables or a vault.",
+      "outputs": [
+        "factory.config.example.yaml",
+        "packages/core/src/config/",
+        ".env.example (no real values)"
+      ],
+      "acceptance": [
+        "Report missing required configuration with an explicit error code; do not silently fall back to arbitrary defaults",
+        "Never write API keys or signing secrets into logs or prompts",
+        "Do not hard-code model/provider choices into the workflow",
+        "Accept only per_task or milestone_only for review_gate_mode; both modes still require human approval of the spec revision before production"
+      ],
+      "notes": "LLM max_tokens/max_turns must be greater than zero before Ready. compile_retries must be 1 or 2 according to policy. review_gate_mode is a configurable runtime policy per feature/project, with a working default of per_task (not a new ADR).",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-03",
+      "phase": "P0",
+      "title": "Define JSON Schemas for runtime specs and TASKS.json",
+      "depends_on": [
+        "FCT-P0-01",
+        "FCT-P0-02"
+      ],
+      "objective": "Create versioned schemas for GDD/TECH_SPEC metadata, ASSET_MANIFEST.json, and TASKS.json. The validator must check dependencies, DAG cycles, path scopes, handler/complexity combinations, budgets, schema_version, and milestone/end-of-feature flags used by review_gate_mode.",
+      "outputs": [
+        "schemas/tasks.schema.json",
+        "schemas/asset-manifest.schema.json",
+        "packages/contracts/src/validators/"
+      ],
+      "acceptance": [
+        "Reject duplicate task IDs, cycles, missing dependencies, and path traversal outside the allowed scope",
+        "Deterministic handlers must consume zero LLM tokens; LLM handlers require valid budgets",
+        "Do not use AI to reclassify task complexity",
+        "Represent milestone/end-of-feature tasks explicitly in TASKS.json; milestone_only requires at least one human-reviewed milestone before the feature is considered finished"
+      ],
+      "notes": "GDD.md and TECH_SPEC.md must include a metadata header or manifest linking them to a specific revision.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-04",
+      "phase": "P0",
+      "title": "Implement PostgreSQL schema, migrations, and project/spec revisions",
+      "depends_on": [
+        "FCT-P0-02",
+        "FCT-P0-03"
+      ],
+      "objective": "Persist projects, features, immutable spec revisions, tasks, DAGs, task runs/attempts, approvals, audits, tool usage, and leases. Store review_actions.human_feedback (called review_note in the CLI/UI), task_attempts.human_feedback (a rework-attempt snapshot), and source_review_action_id linking an attempt to its originating review action. Use transactions for state changes.",
+      "outputs": [
+        "migrations/",
+        "packages/core/src/repositories/",
+        "docker-compose.dev.yml (if needed)"
+      ],
+      "acceptance": [
+        "Persist task state across process restarts",
+        "Bind approvals to immutable revision hashes, not an unstable latest pointer",
+        "Use unique keys to prevent duplicate runs/approvals",
+        "Store human_feedback/review_note with task_id, review_action_id, attempt_id, actor, revision, and timestamp on the review action; do not overwrite historical audit events",
+        "Store a snapshot of the most recent review action's human_feedback and source_review_action_id on the new rework attempt in the same state-transition transaction"
+      ],
+      "notes": "MVP uses PostgreSQL; Redis is not required. human_feedback is the canonical field; review_note is the CLI/UI parameter or label. Retain the original review event and a separate snapshot used only for a rework attempt.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-05",
+      "phase": "P0",
+      "title": "Implement state machine and human approval guards",
+      "depends_on": [
+        "FCT-P0-03",
+        "FCT-P0-04"
+      ],
+      "objective": "Implement Created -> Ready -> Running -> Static Check -> Human Review -> Completed, including Failed/Blocked/retry branches, an independent spec approval gate, Reject/Rework with human_feedback, and configurable review_gate_mode (per_task/milestone_only).",
+      "outputs": [
+        "packages/core/src/workflow/",
+        "event/audit transitions"
+      ],
+      "acceptance": [
+        "Reject invalid state transitions",
+        "Failed is reachable only from Running or Static Check; retry returns to Ready; exceeded limits lead to Blocked",
+        "Human Review reject/rework returns to Ready through a new attempt, or moves to Blocked",
+        "Do not add any QA/test runner to the workflow",
+        "Reject/Rework must persist nonempty human_feedback on both the review action and the new attempt, then set the new attempt to Ready; use Blocked when the user chooses block",
+        "per_task: every task waits for Human Review after Static Check PASS; milestone_only: a non-milestone task with Static Check PASS may release its dependencies without an individual review, while milestones/end-of-feature tasks wait at Human Review",
+        "Spec approval is mandatory before production in both review_gate_mode settings; a feature/release must not be Completed before its milestone receives human approval"
+      ],
+      "notes": "Human approval is a manual action and must never be inferred. Under milestone_only, intermediate tasks may have static_check=PASS without individual human approval; do not mistake this for feature approval. Manual rework always creates a new attempt.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-06",
+      "phase": "P0",
+      "title": "Implement DAG scheduler, dependencies, and resource leases",
+      "depends_on": [
+        "FCT-P0-03",
+        "FCT-P0-04",
+        "FCT-P0-05"
+      ],
+      "objective": "Implement a code-only scheduler that reads approved TASKS.json, schedules by dependencies/priority and review_gate_mode, and grants worktree/Unity Editor leases. Never use an LLM to schedule tasks.",
+      "outputs": [
+        "packages/core/src/scheduler/",
+        "lease expiration/recovery"
+      ],
+      "acceptance": [
+        "Mark a task Ready only when dependency requirements and spec revision approval are satisfied",
+        "Never assign one Unity Editor slot to two tasks simultaneously",
+        "Worker crashes or lease expiration must not allow concurrent writes to the same slot",
+        "per_task releases dependencies after Human Review approval; milestone_only releases dependencies of non-milestone tasks after Static Check PASS, but milestones/end-of-feature tasks must pass Human Review",
+        "Never run a production task against an unapproved spec revision, regardless of review_gate_mode"
+      ],
+      "notes": "MVP concurrency=1; up to two slots may be introduced in P3. Read milestone flags from approved TASKS.json. milestone_only does not remove human approval for the feature.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-07",
+      "phase": "P0",
+      "title": "Implement fixed Git worktree manager and Unity Library cache",
+      "depends_on": [
+        "FCT-P0-01",
+        "FCT-P0-04",
+        "FCT-P0-06"
+      ],
+      "objective": "Keep one fixed Git worktree for the MVP (concurrency=1), with a second slot deferred to P3. Use Option A: one feature branch feat/<feature-id> for the entire feature. Execute dependent tasks sequentially on the same branch/worktree, starting from HEAD containing previous task commits. Keep a separate Library/ per slot and guard reset/switch/merge operations.",
+      "outputs": [
+        "packages/core/src/worktrees/",
+        "git worktree management scripts"
+      ],
+      "acceptance": [
+        "Do not checkout a branch while the worktree is dirty, Unity is running, or its lease has not been released",
+        "Do not commit Library/; do commit source files and .meta files generated by Unity",
+        "Associate commit SHA with the task run; branch conflicts require Blocked/manual resolution",
+        "Record before_task_ref=HEAD before each task and commit to the same feat/<feature-id> branch only after Static Check PASS; the next task inherits that HEAD without a per-task branch or merge",
+        "On task failure, restore to the exact before_task_ref only inside an isolated worktree, after preserving the diff for review and confirming there are no user changes; do not delete Library/ or reset while Unity or its lease is active",
+        "Merge the feature branch into the base branch only after human milestone/feature approval; conflicts result in Blocked and manual resolution"
+      ],
+      "notes": "Option A applies to runtime Factory: one feat/<feature-id> branch with sequential commits; no merges between dependent tasks. MVP concurrency=1, with a separate Library/ cache per slot. Distinguish this from building the Factory with CODEX_START_FCT_P0_01.md, where Codex must not commit P0-01.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-08",
+      "phase": "P0",
+      "title": "Implement scope allowlists, diff guardrails, and commit policy",
+      "depends_on": [
+        "FCT-P0-03",
+        "FCT-P0-07"
+      ],
+      "objective": "Control file paths, symlinks, patches, and Git diffs. Prevent workers from editing out-of-scope files, secrets, or Unity .unity/.prefab YAML directly. Commit only after Static Check PASS.",
+      "outputs": [
+        "packages/core/src/guardrails/",
+        "allowlist denylist config"
+      ],
+      "acceptance": [
+        "Reject patches outside the allowlist and retain evidence explaining the rejection",
+        "Block direct YAML edits to .unity/.prefab, while recognizing changes written by a trusted Unity Editor step",
+        "Commit only approved changes and attach the task ID"
+      ],
+      "notes": "Do not use uncontrolled broad path wildcards.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-09",
+      "phase": "P0",
+      "title": "Build context file index, hashes, and scoped task packets",
+      "depends_on": [
+        "FCT-P0-02",
+        "FCT-P0-03"
+      ],
+      "objective": "Index files/interface signatures with content hashes and construct a minimal packet from task details, approved revision, and allowlist. For a rework attempt, attach only the latest human_feedback from the review action linked to that attempt; never load the full repository or conversation history.",
+      "outputs": [
+        "packages/core/src/context/",
+        "packet contract + stable prefix version"
+      ],
+      "acceptance": [
+        "Include the task, acceptance criteria, allowed files, related signatures, and relevant file slices in the packet",
+        "Invalidate related cache entries when file hashes or spec revisions change",
+        "Never send the full Project Memory unnecessarily",
+        "A rework packet must contain only the latest human_feedback for the task/revision, located via source_review_action_id; exclude earlier feedback, audit trails, and prior-attempt conversation history",
+        "Provide rework workers with a minimal task packet and a completely new session (stateless)"
+      ],
+      "notes": "Do not read outside the allowed scope merely because a keyword matches. Keep audit trails and older feedback in the database but NEVER include them in LLM context. Block rework when no valid originating review action can be found.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-10",
+      "phase": "P0",
+      "title": "Implement token/turn budgets, bounded retries, and error slicing",
+      "depends_on": [
+        "FCT-P0-02",
+        "FCT-P0-04",
+        "FCT-P0-05"
+      ],
+      "objective": "Implement budget policies, usage accounting, and stop-before-next-call enforcement when a budget is exceeded. Allow only 1–2 compile retries and extract only relevant diagnostic/stack-trace slices, capped by byte length.",
+      "outputs": [
+        "packages/core/src/budget/",
+        "packages/core/src/diagnostics/"
+      ],
+      "acceptance": [
+        "No unbounded retries; exceeding the limit results in Blocked",
+        "Never send the full Editor.log to an LLM",
+        "Store input/output/cache token usage when provided by the provider"
+      ],
+      "notes": "Do not promise an absolute cost hard cap if the provider reports usage only after a call finishes.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-12",
+      "phase": "P0",
+      "title": "Define Static Check runner contract: Roslyn before Unity",
+      "depends_on": [
+        "FCT-P0-02",
+        "FCT-P0-08"
+      ],
+      "objective": "Create a zero-LLM runner with stages: path/diff checks -> dotnet build/Roslyn when project references are valid -> Unity batchmode hook. Parse exit codes and diagnostics. For Unity-generated .csproj files with explicit Compile Include lists, verify every new .cs file is included in compilation.",
+      "outputs": [
+        "packages/core/src/static-checks/",
+        "check stages + result schema"
+      ],
+      "acceptance": [
+        "Roslyn precheck does not replace Unity compilation; mark it not-applicable when references are missing",
+        "Make the Unity CLI stage mandatory when the integration is available",
+        "Do not run unit, functional, or visual tests",
+        "If an explicit Compile Include list omits a new .cs file, mark Roslyn as not-applicable/partial (never a false PASS) and require Unity CLI -batchmode compilation as the decisive result",
+        "Unity CLI compilation/import is authoritative; when a required Unity stage is unavailable, use Blocked/NOT_VERIFIED, not a dotnet build PASS as a substitute"
+      ],
+      "notes": "P0 defines the contract and hook; real Unity integration is built in FCT-P1-03. If prechecks do not cover all files, asmdefs, or Unity references, mark partial/not-applicable and do not call them a full project compile PASS.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P0-11",
+      "phase": "P0",
+      "title": "Implement initial CLI and doctor command",
+      "depends_on": [
+        "FCT-P0-03",
+        "FCT-P0-04",
+        "FCT-P0-05",
+        "FCT-P0-06",
+        "FCT-P0-07",
+        "FCT-P0-10",
+        "FCT-P0-08",
+        "FCT-P0-12"
+      ],
+      "objective": "Implement the minimal P0 CLI flow without an LLM: doctor, project init, tasks import, tasks list/status, spec revision approval, deterministic run (through guardrails/static runner), review CLI, and basic state transitions. In P0, doctor must actually invoke Unity.exe -batchmode -quit with a valid -projectPath and check the Antigravity MCP bridge handshake/capabilities on the target machine.",
+      "outputs": [
+        "apps/cli commands",
+        "docs/cli-usage.md"
+      ],
+      "acceptance": [
+        "doctor detects missing Unity/Android/DB/tool dependencies and reports BLOCKED instead of fabricating PASS",
+        "Task imports never invoke a model",
+        "Status/review display states and blockers grounded in persisted data",
+        "factory doctor actually runs Unity.exe -batchmode -quit with a valid project path and temporary log file, records its exit code, and verifies an Antigravity MCP bridge connection/handshake rather than only checking file existence",
+        "P0 CLI review implements only minimal transitions; it accepts --decision rework --note \"<reason>\", persists the note, and creates a Ready attempt according to the P0 contract, without full Android manual QA audit/UI",
+        "factory run deterministic invokes FCT-P0-08 scope guardrails and FCT-P0-12 static runner whenever that command is enabled; neither may be skipped"
+      ],
+      "notes": "Implement after FCT-P0-12. Early P0 doctor must demonstrate real Unity batchmode execution and Antigravity connectivity on the target machine. Unavailable dependencies result in BLOCKED/NOT_VERIFIED, never a fabricated PASS. Full rework/audit workflow and Android manual QA checklist belong to FCT-P2-02.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-01",
+      "phase": "P1",
+      "title": "Implement Spec & Plan Generator: four outputs per feature",
+      "depends_on": [
+        "FCT-P0-03",
+        "FCT-P0-04",
+        "FCT-P0-09",
+        "FCT-P0-10"
+      ],
+      "objective": "Call one strong LLM per feature to produce concise GDD.md, TECH_SPEC.md, ASSET_MANIFEST.json, and TASKS.json. Prefer approximately 3–5 meaningful, verifiable tasks/milestones per feature unless there is a clear reason otherwise; mark milestones and validate before saving a revision.",
+      "outputs": [
+        "packages/worker/src/spec-generator/",
+        "4 generated files + manifest revision"
+      ],
+      "acceptance": [
+        "Produce all four schema-valid files without DAG cycles",
+        "Do not start asset or code production before human approval",
+        "Track budget and report token usage for spec generation",
+        "Prefer roughly 3–5 sufficiently coarse tasks in TASKS.json to make review meaningful, rather than splitting each small C# edit into a separate task; explain deviations",
+        "Clearly label milestone/end-of-feature tasks for the milestone_only review gate"
+      ],
+      "notes": "This step uses LLM reasoning; the orchestrator must not split tasks. The 3–5 tasks/feature guideline is a design recommendation, not a hard schema limit.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-02",
+      "phase": "P1",
+      "title": "Implement approval/rejection of exact spec revision snapshots",
+      "depends_on": [
+        "FCT-P0-05",
+        "FCT-P0-11",
+        "FCT-P1-01"
+      ],
+      "objective": "Create a snapshot hash for all four files. Let the user approve/reject through the CLI. Allow tasks to execute only against an approved immutable revision.",
+      "outputs": [
+        "feature approval command",
+        "revision hash binding"
+      ],
+      "acceptance": [
+        "Editing files after approval must produce a new revision and invalidate affected data",
+        "Rejection stops production",
+        "Store the approver, timestamp, and revision; approval must never be created by AI"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-03",
+      "phase": "P1",
+      "title": "Implement Unity-first CLI adapter and C# Editor Builder",
+      "depends_on": [
+        "FCT-P0-07",
+        "FCT-P0-12"
+      ],
+      "objective": "Invoke Unity.exe with -batchmode -quit -projectPath -executeMethod -logFile. Create Editor script entry points for importing assets/building scenes and check editor version and installed modules. Before evaluating Roslyn results, compare new .cs files against explicit Compile Include entries in Unity-generated .csproj files.",
+      "outputs": [
+        "integrations/unity/src/runner/",
+        "unity/Assets/Editor/FactoryBuilder.cs (template)"
+      ],
+      "acceptance": [
+        "Run Unity Editor CLI against the correct project path and capture its exit code",
+        "Let Unity generate .meta during import and use C# builders to create prefabs/scenes",
+        "Never directly modify .unity/.prefab YAML; never run two Unity processes against the same worktree concurrently",
+        "If new .cs files are not listed in the .csproj, mark dotnet build/Roslyn as partial/not-applicable and require Unity CLI -batchmode compilation as the decisive outcome rather than reporting a false PASS"
+      ],
+      "notes": "ProjectVersion.txt determines the Unity version. .NET precheck depends on references, asmdefs, and Compile Include coverage. Unity CLI compilation/import is authoritative. FCT-P0-11 doctor has already checked whether Unity Editor can run on the target machine.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-04",
+      "phase": "P1",
+      "title": "Implement zero-LLM Asset Pipeline worker: raw assets to Unity import",
+      "depends_on": [
+        "FCT-P1-01",
+        "FCT-P1-02",
+        "FCT-P1-03"
+      ],
+      "objective": "Use ordinary scripts to read ASSET_MANIFEST.json, fetch/copy/call APIs for raw sprite/texture/UI/audio assets, and save content hashes. Use Unity Editor to import assets, configure import settings, and build prefabs.",
+      "outputs": [
+        "integrations/assets/",
+        "Unity import handler",
+        "asset cache by content hash"
+      ],
+      "acceptance": [
+        "Drive deterministic asset operations from the manifest, including provenance/license fields",
+        "Never write .meta/.prefab YAML from an external script",
+        "Image/audio generation APIs may incur separate costs but do not require an LLM orchestrator"
+      ],
+      "notes": "Allow reuse of an existing asset pack instead of regenerating it; handle rate limits and artifact name/content collisions.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-05",
+      "phase": "P1",
+      "title": "Implement Codex SDK adapter for core_complex tasks",
+      "depends_on": [
+        "FCT-P0-08",
+        "FCT-P0-09",
+        "FCT-P0-10"
+      ],
+      "objective": "Build a one-task-one-session Codex executor. For core_complex tasks, Codex plans and implements the entire task, emitting a brief plan only when explicit handoff is required.",
+      "outputs": [
+        "packages/worker/src/codex/",
+        "provider result adapter"
+      ],
+      "acceptance": [
+        "Receive scoped task packets rather than the entire repository/history",
+        "Respect wrapper limits for streaming, usage, and stopping",
+        "Do not invoke Antigravity automatically after every Codex task"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-06",
+      "phase": "P1",
+      "title": "Implement Antigravity MCP adapter for small_local tasks",
+      "depends_on": [
+        "FCT-P0-08",
+        "FCT-P0-09",
+        "FCT-P0-10"
+      ],
+      "objective": "Check MCP bridge connectivity, tool schemas, file/size limits, and support for small patches. Route small_local tasks directly to Antigravity without a preceding Codex planning step.",
+      "outputs": [
+        "packages/worker/src/antigravity/",
+        "MCP capability check"
+      ],
+      "acceptance": [
+        "Unavailable bridge results in Blocked/capability error, not a fabricated success",
+        "Run a small_local task through Antigravity only",
+        "Do not mount unnecessary MCP tools or send the entire repository"
+      ],
+      "notes": "Do not assume the Windows bridge is running; doctor must verify the actual runtime connection.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-07",
+      "phase": "P1",
+      "title": "Implement prompt-prefix caching and basic model tiering",
+      "depends_on": [
+        "FCT-P0-02",
+        "FCT-P0-09",
+        "FCT-P1-05",
+        "FCT-P1-06"
+      ],
+      "objective": "Stabilize and version the system prompt prefix, Unity rules, and output contract; put task-specific data at the end. Measure cache usage when supported by the provider and map model tiers to task labels.",
+      "outputs": [
+        "packages/worker/src/prompts/",
+        "prompt-prefix version + config"
+      ],
+      "acceptance": [
+        "Keep changing task-specific data out of the stable prompt prefix",
+        "Continue to function correctly if the provider does not support caching",
+        "Do not chain two LLMs in the default routing path"
+      ],
+      "notes": "Model IDs are not locked; configure them according to actual provider availability.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-08",
+      "phase": "P1",
+      "title": "Implement Stateless Code & Scene Worker lifecycle",
+      "depends_on": [
+        "FCT-P0-06",
+        "FCT-P0-07",
+        "FCT-P0-08",
+        "FCT-P0-10",
+        "FCT-P1-03",
+        "FCT-P1-05",
+        "FCT-P1-06",
+        "FCT-P1-07"
+      ],
+      "objective": "For each task: acquire a fixed worktree lease -> build scoped packet with stable cached prefix and task-specific tools -> run exactly one provider/session -> apply C# patch or Editor Builder changes -> static checks -> commit on feat/<feature-id> -> destroy the session -> release lease. For rework attempts, add only the latest human_feedback from the new packet.",
+      "outputs": [
+        "packages/worker/src/executor/",
+        "run metadata + commit record"
+      ],
+      "acceptance": [
+        "Do not carry conversation history between tasks",
+        "Use diff-based C# edits; modify scenes/prefabs through Unity Editor/MCP",
+        "Failure results in bounded retry/Blocked; do not commit before static checks pass",
+        "Each rework attempt uses a fresh session with only the most recent human_feedback added to the standard task packet; do not include old history",
+        "Dependent tasks run on HEAD containing the preceding task's Static-Check-PASS commit; use before_task_ref for rollback on failure"
+      ],
+      "notes": "At runtime, workers commit after Static Check PASS per the approved architecture. This differs from FCT-P0-01 while building the Factory: Codex must not create a commit before the user reviews its diff.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-09",
+      "phase": "P1",
+      "title": "Implement end-to-end rule-based dispatch from TASKS.json",
+      "depends_on": [
+        "FCT-P0-06",
+        "FCT-P1-05",
+        "FCT-P1-06",
+        "FCT-P1-08",
+        "FCT-P1-04"
+      ],
+      "objective": "Connect the scheduler to handler mapping: deterministic=Asset Pipeline script (FCT-P1-04), small_local=Antigravity, core_complex=Codex. Enforce kind/handler constraints and review_gate_mode.",
+      "outputs": [
+        "packages/core/src/dispatcher/"
+      ],
+      "acceptance": [
+        "Routing decisions use zero LLM tokens and log the rule ID",
+        "small_local never uses Codex to read the codebase before Antigravity",
+        "Unknown labels/handlers result in Blocked before invoking any provider",
+        "Execute deterministic=script through FCT-P1-04 without creating an LLM session",
+        "Release dependencies according to review_gate_mode without bypassing spec approval"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P1-10",
+      "phase": "P1",
+      "title": "Deliver the first Unity vertical slice for human review",
+      "depends_on": [
+        "FCT-P1-01",
+        "FCT-P1-02",
+        "FCT-P1-03",
+        "FCT-P1-04",
+        "FCT-P1-07",
+        "FCT-P1-08",
+        "FCT-P1-09"
+      ],
+      "objective": "Run a small feature (for example, select an item and display an interaction state) through approved spec -> assets -> code/scene -> static check -> commit -> manual review.",
+      "outputs": [
+        "Unity sample project source",
+        "feature 4 files",
+        "git commit + manual approval"
+      ],
+      "acceptance": [
+        "Route at least one small_local task directly to Antigravity",
+        "If a core_complex task exists, let Codex handle it separately; do not require both workers for the same task",
+        "The human opens Unity, plays/builds, and evaluates the result manually; never run automated gameplay tests or capture test screenshots"
+      ],
+      "notes": "A feature from an actual game project may be used once the toolchain is stable.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P2-01",
+      "phase": "P2",
+      "title": "Implement CI/CD for internal Android APK/AAB builds",
+      "depends_on": [
+        "FCT-P1-03",
+        "FCT-P1-10"
+      ],
+      "objective": "Build Android through Unity CLI/scripts from an approved revision, run compile/import, and store artifact hashes. Do not perform production signing without authorization.",
+      "outputs": [
+        "scripts/build-android.*",
+        "CI job config",
+        "APK/AAB internal artifact"
+      ],
+      "acceptance": [
+        "Automatically collect build logs/status, but do not run tests",
+        "Have doctor verify target SDK/NDK/JDK/Unity modules",
+        "Build failure results in Failed/Blocked; send only relevant error slices to an LLM if retrying"
+      ],
+      "notes": "CI vendor is not locked; prefer getting local builds working first to reduce external dependencies.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P2-02",
+      "phase": "P2",
+      "title": "Implement Human Review, Rework, and Block actions",
+      "depends_on": [
+        "FCT-P0-05",
+        "FCT-P1-02",
+        "FCT-P1-10"
+      ],
+      "objective": "Expand the P0-11 review CLI/UI into a complete Human Review/Rework/Block flow. The user manually reviews Unity/game behavior on an Android device, enters human_feedback/review_note for reject/rework, persists detailed audit actions, creates a new Ready attempt, and receives a manual-only Android QA checklist.",
+      "outputs": [
+        "review commands + audit",
+        "manual QA checklist (human-readable only)"
+      ],
+      "acceptance": [
+        "Do not add a QA Agent, automated tests, or automatically generated test reports/screenshots",
+        "Reject creates a new Ready attempt for the correct revision, or moves the task to Blocked",
+        "A successful build must not automatically mark a task Completed",
+        "Reject/Rework requires --note \"<reason>\" or a nonempty UI note; persist human_feedback on the review action and new attempt, and pass only the latest review note through P0-09 on retry",
+        "Audit records actor, time, task, revision, attempt, decision, and human_feedback; retain immutable history even when Blocked",
+        "The Android manual QA checklist is instructions for humans only; never execute it, mark it PASS, or produce reports/screenshots automatically"
+      ],
+      "notes": "FCT-P0-11 provides only the minimal CLI and state transition; FCT-P2-02 adds complete rework, detailed audit, and an Android manual QA checklist. review_gate_mode still enforces Human Review at milestones/end-of-feature.",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P2-03",
+      "phase": "P2",
+      "title": "Implement production signing and release gate",
+      "depends_on": [
+        "FCT-P2-01",
+        "FCT-P2-02"
+      ],
+      "objective": "After human release approval, let CI securely access signing secrets to sign Android APK/AAB artifacts. Publishing requires a separate explicit user opt-in.",
+      "outputs": [
+        "CI signing scripts",
+        "signing policy config"
+      ],
+      "acceptance": [
+        "Do not expose signing secrets in source code, LLM prompts, or logs",
+        "Separate permissions for internal builds and release signing",
+        "Never publish to an app store without approval"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P2-04",
+      "phase": "P2",
+      "title": "Implement artifact storage, audit, and minimal status dashboard",
+      "depends_on": [
+        "FCT-P0-04",
+        "FCT-P0-11",
+        "FCT-P2-01",
+        "FCT-P2-02"
+      ],
+      "objective": "Store builds, source references, asset references, revisions, costs, states, and blockers. The UI may be limited to read/status and approve actions.",
+      "outputs": [
+        "artifact store/index",
+        "minimal dashboard or CLI views"
+      ],
+      "acceptance": [
+        "Product artifacts are only APK/AAB/IPA, source code, and assets/scenes; internal operational logs are not test reports",
+        "Display task/revision/commit/usage in the dashboard without launching an LLM",
+        "Do not automatically generate QA screenshots or videos"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P2-05",
+      "phase": "P2",
+      "title": "Implement optional iOS IPA path when a macOS runner exists",
+      "depends_on": [
+        "FCT-P2-01",
+        "FCT-P2-03"
+      ],
+      "objective": "Add Unity iOS export and Xcode archive/sign on macOS with provisioning. Keep the task conditional when the machine or certificates are unavailable.",
+      "outputs": [
+        "macOS runner job",
+        "IPA build process"
+      ],
+      "acceptance": [
+        "Do not assume a complete signed IPA can be produced on Windows",
+        "Missing Mac/Xcode/certificates results in Blocked/Deferred with a reason",
+        "Apply the same release approval gate as Android"
+      ],
+      "notes": "Optional; it must not block the Android MVP.",
+      "implementation_route": "Codex implementation",
+      "optional": true,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P3-01",
+      "phase": "P3",
+      "title": "Implement multi-project isolation and concurrent slots",
+      "depends_on": [
+        "FCT-P0-06",
+        "FCT-P0-07",
+        "FCT-P2-04"
+      ],
+      "objective": "Support multiple Unity projects, per-project/slot leases, and 1–2 isolated worktrees per project without mixing caches.",
+      "outputs": [
+        "multi-project scheduler configs",
+        "isolation policy"
+      ],
+      "acceptance": [
+        "Never share a mutable Library/ directory between projects or slots",
+        "Use explicit lease locks and project revision keys",
+        "Keep P1/P2 code paths usable for a single project"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P3-02",
+      "phase": "P3",
+      "title": "Implement advanced cost optimization and scheduling",
+      "depends_on": [
+        "FCT-P1-07",
+        "FCT-P2-04"
+      ],
+      "objective": "Measure spending/tokens per feature, prefix cache hits, context size, retry cost, and asset API fees. Optimize batching only when resources do not conflict.",
+      "outputs": [
+        "cost telemetry dashboard",
+        "policy tunables"
+      ],
+      "acceptance": [
+        "Report LLM, asset API, and build infrastructure costs separately",
+        "Do not include out-of-scope context just to increase cache hits",
+        "Never add an LLM to manage the workflow"
+      ],
+      "notes": "",
+      "implementation_route": "Codex implementation",
+      "optional": false,
+      "status": "todo"
+    },
+    {
+      "id": "FCT-P3-03",
+      "phase": "P3",
+      "title": "Define future engine adapter boundary (do not implement another engine)",
+      "depends_on": [
+        "FCT-P1-03",
+        "FCT-P3-01"
+      ],
+      "objective": "Standardize build/import/scene-runner contracts so Godot/Unreal adapters may be added in the future if the user approves. Unity remains the only default engine.",
+      "outputs": [
+        "adapter interfaces + docs"
+      ],
+      "acceptance": [
+        "Do not implement multi-engine support in this phase",
+        "Do not slow down the current Unity pipeline",
+        "Require an Architecture Change Request before adding another engine"
+      ],
+      "notes": "Optional if no engine expansion is needed.",
+      "implementation_route": "Codex implementation",
+      "optional": true,
+      "status": "todo"
+    }
+  ],
+  "runtime_working_defaults": {
+    "review_gate_mode": "per_task",
+    "allowed_review_gate_modes": [
+      "per_task",
+      "milestone_only"
+    ],
+    "mvp_concurrency": 1,
+    "git_feature_branch_pattern": "feat/<feature-id>",
+    "task_commit_strategy": "sequential_on_feature_branch",
+    "feature_merge_gate": "human_milestone_or_feature_approval"
+  }
+}
