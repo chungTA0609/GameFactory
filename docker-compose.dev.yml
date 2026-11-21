@@ -1,0 +1,24 @@
+# Optional local PostgreSQL container for development (FCT-P0-04).
+# NEVER commit credentials: all POSTGRES_* values must be supplied via your local
+# environment or ignored `.env` file (see `.env.example`).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${FACTORY_DEV_PG_USER:?Set FACTORY_DEV_PG_USER in local environment or .env}
+      POSTGRES_PASSWORD: ${FACTORY_DEV_PG_PASSWORD:?Set FACTORY_DEV_PG_PASSWORD in local environment or .env}
+      POSTGRES_DB: ${FACTORY_DEV_PG_DB:?Set FACTORY_DEV_PG_DB in local environment or .env}
+    ports:
+      - "127.0.0.1:${FACTORY_DEV_PG_PORT:-5432}:5432"
+    volumes:
+      - factory_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  factory_pg_data:

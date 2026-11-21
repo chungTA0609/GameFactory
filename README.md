@@ -2,7 +2,7 @@
 
 Monorepo for **Mobile Game Agent Factory — Unity-first**, built around a **Deterministic Control Plane (0 LLM tokens)** and **Stateless Workers** with human-in-the-loop approval gates.
 
-> **Current implementation stage:** `FCT-P0-03` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas, and deterministic contract/DAG/scope/spec-metadata validators). Operational runtime commands (`doctor`, database migrations, state machine, scheduler, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
+> **Current implementation stage:** `FCT-P0-04` (monorepo boundaries, typed configuration/policy loader, versioned runtime JSON Schemas/validators, and PostgreSQL schema, migrations, and repository/transaction layer). Operational runtime commands (`doctor`, state machine, scheduler, worktree manager, SDK/MCP workers, asset pipeline, and Unity runner) are implemented in subsequent backlog tasks.
 
 ## Source of Truth Documents
 
@@ -105,6 +105,12 @@ Versioned runtime schemas (for per-feature outputs, **not** `docs/implementation
 - **Runtime `TASKS.json` schema:** [`schemas/tasks.schema.json`](schemas/tasks.schema.json) — enforces `schema_version: "1.0"`, immutable `spec_revision`, unique task IDs, acyclic DAG dependencies, repository-relative scoped paths (rejecting absolute/drive/UNC paths, `..` traversal, overbroad wildcards, and direct `.unity`/`.prefab`/`.meta` YAML targets), handler/complexity/budget policies (`0` tokens/turns/retries for deterministic handlers; positive integers and `1–2` compile retries for LLM workers), and `milestone` / `end_of_feature` human-review gates aligned with `review_gate_mode`.
 - **Feature `ASSET_MANIFEST.json` schema:** [`schemas/asset-manifest.schema.json`](schemas/asset-manifest.schema.json) — enforces provenance/license metadata, credential-free source URIs, Unity import settings, relative non-YAML/non-`.meta` target paths, and acyclic asset dependencies.
 - **Revision-linked `GDD.md` / `TECH_SPEC.md` metadata schema:** [`schemas/spec-metadata.schema.json`](schemas/spec-metadata.schema.json) — validates leading Markdown frontmatter or companion metadata objects bound to an immutable `spec_revision` (forbidding mutable aliases such as `latest` and AI approvers) plus 4-file bundle consistency.
+
+## PostgreSQL Persistence & Migrations (`FCT-P0-04`)
+
+- **Versioned SQL migrations:** [`migrations/0001_initial_factory_schema.sql`](migrations/0001_initial_factory_schema.sql) defines tables, constraints, unique indexes, and append-only/immutability triggers for `projects`, `features`, immutable `spec_revisions`, `spec_approvals` (bound strictly to `spec_revision_id` + `spec_revision` + `snapshot_hash`), `tasks`, `task_dependencies`, `task_runs`, `task_attempts`, `review_actions`, `audit_events`, `tool_usage_records`, and `resource_leases`.
+- **Migration runner & repositories:** `packages/core/src/repositories/` uses `pg` (0 LLM dependencies), records applied migration SHA-256 checksums in `schema_migrations` under a PostgreSQL advisory lock, resolves DB credentials strictly through P0-02 `SecretRef`/`RedactedSecret`, and exposes `recordReworkReviewAndCreateAttempt(...)` to atomically persist `review_actions.human_feedback` and create the rework `task_attempts` row carrying `human_feedback` and `source_review_action_id` in one transaction.
+- **Optional local PostgreSQL:** [`docker-compose.dev.yml`](docker-compose.dev.yml) runs `postgres:16-alpine` bound to `127.0.0.1` with required environment placeholders (no committed credentials).
 
 ## Line-Ending Policy (`.gitattributes`)
 

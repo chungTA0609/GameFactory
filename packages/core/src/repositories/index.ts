@@ -1,0 +1,93 @@
+import { ProjectFeatureRepository } from "./projects.js";
+import { SpecRevisionRepository } from "./spec-revisions.js";
+import { TaskPersistenceRepository } from "./tasks.js";
+import { AuditUsageLeaseRepository } from "./telemetry-leases.js";
+import type { TransactionalDatabase } from "./types.js";
+
+export {
+  mapPostgresError,
+  RepositoryError,
+  type RepositoryErrorCode
+} from "./errors.js";
+
+export {
+  createPostgresDatabaseFromConfig,
+  PostgresDatabase,
+  type CreatePostgresDatabaseOptions
+} from "./database.js";
+
+export {
+  applyMigrations,
+  discoverMigrations,
+  resolveDefaultMigrationsDir,
+  type ApplyMigrationsResult,
+  type MigrationDescriptor
+} from "./migrations.js";
+
+export { ProjectFeatureRepository } from "./projects.js";
+
+export {
+  computeSpecSnapshotHash,
+  SpecRevisionRepository
+} from "./spec-revisions.js";
+
+export { TaskPersistenceRepository } from "./tasks.js";
+
+export { AuditUsageLeaseRepository } from "./telemetry-leases.js";
+
+export type {
+  AcquireLeaseInput,
+  AppendAuditEventInput,
+  AttemptKind,
+  AuditEventRecord,
+  CostCategory,
+  CreateFeatureInput,
+  CreateProjectInput,
+  CreateSpecRevisionInput,
+  CreateTaskAttemptInput,
+  CreateTaskRunInput,
+  FeatureRecord,
+  FeatureStatus,
+  LeaseResourceType,
+  LeaseStatus,
+  ProjectRecord,
+  RecordReviewActionInput,
+  RecordReworkReviewAndAttemptInput,
+  RecordSpecApprovalInput,
+  RecordToolUsageInput,
+  ResourceLeaseRecord,
+  ReviewActionRecord,
+  ReviewDecision,
+  ReworkPersistenceResult,
+  SpecApprovalDecision,
+  SpecApprovalRecord,
+  SpecRevisionRecord,
+  SqlExecutor,
+  SqlQueryResult,
+  StaticCheckStatus,
+  TaskAttemptRecord,
+  TaskDependencyRecord,
+  TaskRecord,
+  TaskRunRecord,
+  TaskRunStatus,
+  TaskState,
+  ToolExecutionStatus,
+  ToolUsageRecord,
+  TransactionalDatabase
+} from "./types.js";
+
+export interface FactoryRepositories {
+  readonly projects: ProjectFeatureRepository;
+  readonly specRevisions: SpecRevisionRepository;
+  readonly tasks: TaskPersistenceRepository;
+  readonly telemetryLeases: AuditUsageLeaseRepository;
+}
+
+export function createFactoryRepositories(db: TransactionalDatabase): FactoryRepositories {
+  return {
+    projects: new ProjectFeatureRepository(db),
+    specRevisions: new SpecRevisionRepository(db),
+    tasks: new TaskPersistenceRepository(db),
+    telemetryLeases: new AuditUsageLeaseRepository(db)
+  };
+}

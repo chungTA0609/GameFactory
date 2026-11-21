@@ -1,0 +1,148 @@
+import { Pool, type PoolClient, type PoolConfig } from "pg";
+import { resolveConfiguredSecret } from "../config/loader.js";
+import { RedactedSecret, SecretStoreRegistry } from "../config/secrets.js";
+import type { FactoryConfig } from "../config/types.js";
+import { mapPostgresError, RepositoryError } from "./errors.js";
+import type { SqlExecutor, SqlQueryResult, TransactionalDatabase } from "./types.js";
+
+export interface CreatePostgresDatabaseOptions {
+  readonly secretStores?: SecretStoreRegistry;
+  readonly connectionTimeoutMs?: number;
+}
+
+class PgClientExecutor implements SqlExecutor {
+  readonly #client: PoolClient;
+  readonly #knownSecrets: readonly RedactedSecret[];
+
+  public constructor(client: PoolClient, knownSecrets: readonly RedactedSecret[]) {
+    this.#client = client;
+    this.#knownSecrets = knownSecrets;
+  }
+
+  public async query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[]
+  ): Promise<SqlQueryResult<TRow>> {
+    try {
+      const result = await this.#client.query(sql, params ? [...params] : undefined);
+      return {
+        rows: result.rows as readonly TRow[],
+        rowCount: result.rowCount ?? result.rows.length
+      };
+    } catch (error) {
+      throw mapPostgresError(error, "PostgreSQL query failed", this.#knownSecrets);
+    }
+  }
+}
+
+export class PostgresDatabase implements TransactionalDatabase {
+  readonly #pool: Pool;
+  readonly #knownSecrets: readonly RedactedSecret[];
+
+  public constructor(pool: Pool, knownSecrets: readonly RedactedSecret[] = []) {
+    this.#pool = pool;
+    this.#knownSecrets = knownSecrets;
+  }
+
+  public async query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[]
+  ): Promise<SqlQueryResult<TRow>> {
+    try {
+      const result = await this.#pool.query(sql, params ? [...params] : undefined);
+      return {
+        rows: result.rows as readonly TRow[],
+        rowCount: result.rowCount ?? result.rows.length
+      };
+    } catch (error) {
+      throw mapPostgresError(error, "PostgreSQL query failed", this.#knownSecrets);
+    }
+  }
+
+  public async withTransaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+    let client: PoolClient;
+    try {
+      client = await this.#pool.connect();
+    } catch (error) {
+      throw mapPostgresError(error, "Failed to acquire PostgreSQL client", this.#knownSecrets);
+    }
+
+    try {
+      await client.query("BEGIN");
+      const executor = new PgClientExecutor(client, this.#knownSecrets);
+      const value = await fn(executor);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Preserve original failure while ensuring client is released safely.
+      }
+      throw mapPostgresError(error, "PostgreSQL transaction failed", this.#knownSecrets);
+    } finally {
+      client.release();
+    }
+  }
+
+  public async close(): Promise<void> {
+    await this.#pool.end();
+  }
+}
+
+export function createPostgresDatabaseFromConfig(
+  config: FactoryConfig,
+  options: CreatePostgresDatabaseOptions = {}
+): PostgresDatabase {
+  const secretStores = options.secretStores ?? new SecretStoreRegistry();
+  const knownSecrets: RedactedSecret[] = [];
+  const poolConfig: PoolConfig = {};
+
+  if (config.database.poolMax !== undefined) {
+    poolConfig.max = config.database.poolMax;
+  }
+  if (options.connectionTimeoutMs !== undefined) {
+    poolConfig.connectionTimeoutMillis = options.connectionTimeoutMs;
+  }
+  if (config.database.sslMode === "require") {
+    poolConfig.ssl = { rejectUnauthorized: true };
+  }
+
+  if (config.database.urlSecretRef !== undefined) {
+    const urlSecret = resolveConfiguredSecret(
+      config.database.urlSecretRef,
+      "database.urlSecretRef",
+      "control_plane_db",
+      secretStores
+    );
+    knownSecrets.push(urlSecret);
+    poolConfig.connectionString = urlSecret.expose();
+  } else {
+    if (
+      config.database.host === undefined ||
+      config.database.port === undefined ||
+      config.database.database === undefined ||
+      config.database.user === undefined
+    ) {
+      throw new RepositoryError(
+        "DB_CONFIG_INVALID",
+        'PostgreSQL configuration requires either "database.urlSecretRef" or discrete host/port/database/user/passwordSecretRef.'
+      );
+    }
+    const passwordSecret = resolveConfiguredSecret(
+      config.database.passwordSecretRef,
+      "database.passwordSecretRef",
+      "control_plane_db",
+      secretStores
+    );
+    knownSecrets.push(passwordSecret);
+    poolConfig.host = config.database.host;
+    poolConfig.port = config.database.port;
+    poolConfig.database = config.database.database;
+    poolConfig.user = config.database.user;
+    poolConfig.password = passwordSecret.expose();
+  }
+
+  const pool = new Pool(poolConfig);
+  return new PostgresDatabase(pool, knownSecrets);
+}

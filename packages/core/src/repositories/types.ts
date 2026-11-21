@@ -1,0 +1,427 @@
+import type {
+  AssetManifestDocument,
+  ReviewGateMode,
+  RuntimeTaskHandler,
+  RuntimeTasksDocument,
+  SpecDocumentMetadata,
+  TaskComplexity,
+  TaskKind
+} from "@game-factory/contracts";
+
+export type TaskState =
+  | "Created"
+  | "Ready"
+  | "Running"
+  | "Static Check"
+  | "Human Review"
+  | "Completed"
+  | "Failed"
+  | "Blocked";
+
+export type TaskRunStatus =
+  | "created"
+  | "ready"
+  | "running"
+  | "static_check"
+  | "human_review"
+  | "completed"
+  | "failed"
+  | "blocked";
+
+export type StaticCheckStatus =
+  | "pending"
+  | "pass"
+  | "fail"
+  | "not_applicable"
+  | "blocked";
+
+export type FeatureStatus =
+  | "spec_pending"
+  | "spec_approved"
+  | "in_progress"
+  | "human_review"
+  | "completed"
+  | "blocked";
+
+export type AttemptKind = "initial" | "compile_retry" | "rework";
+export type SpecApprovalDecision = "approved" | "rejected";
+export type ReviewDecision = "approve" | "rework" | "block";
+export type CostCategory = "llm" | "asset_api" | "build_infra";
+export type ToolExecutionStatus = "succeeded" | "failed" | "blocked";
+export type LeaseResourceType = "worktree_slot" | "unity_editor" | "feature_branch";
+export type LeaseStatus = "active" | "released" | "expired";
+
+export interface SqlQueryResult<TRow = Record<string, unknown>> {
+  readonly rows: readonly TRow[];
+  readonly rowCount: number;
+}
+
+export interface SqlExecutor {
+  query<TRow = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[]
+  ): Promise<SqlQueryResult<TRow>>;
+}
+
+export interface TransactionalDatabase extends SqlExecutor {
+  withTransaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+}
+
+export interface ProjectRecord {
+  readonly id: string;
+  readonly projectKey: string;
+  readonly name: string;
+  readonly repoRoot: string;
+  readonly unityProjectPath: string;
+  readonly unityEditorVersion: string | null;
+  readonly defaultReviewGateMode: ReviewGateMode;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateProjectInput {
+  readonly id?: string;
+  readonly projectKey: string;
+  readonly name: string;
+  readonly repoRoot: string;
+  readonly unityProjectPath: string;
+  readonly unityEditorVersion?: string | null;
+  readonly defaultReviewGateMode?: ReviewGateMode;
+}
+
+export interface FeatureRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureId: string;
+  readonly title: string;
+  readonly reviewGateMode: ReviewGateMode;
+  readonly gitBranch: string;
+  readonly status: FeatureStatus;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateFeatureInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureId: string;
+  readonly title: string;
+  readonly reviewGateMode?: ReviewGateMode;
+  readonly gitBranch?: string;
+}
+
+export interface SpecRevisionRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevision: string;
+  readonly snapshotHash: string;
+  readonly gddSha256: string;
+  readonly techSpecSha256: string;
+  readonly assetManifestSha256: string;
+  readonly tasksJsonSha256: string;
+  readonly gddMetadata: SpecDocumentMetadata;
+  readonly techSpecMetadata: SpecDocumentMetadata;
+  readonly assetManifest: AssetManifestDocument;
+  readonly tasksDocument: RuntimeTasksDocument;
+  readonly createdBy: string;
+  readonly createdAt: string;
+}
+
+export interface CreateSpecRevisionInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly gddContent: string;
+  readonly techSpecContent: string;
+  readonly assetManifest: unknown;
+  readonly tasksDocument: unknown;
+  readonly reviewGateMode?: ReviewGateMode;
+  readonly allowedScopePrefixes?: readonly string[];
+  readonly deniedScopePrefixes?: readonly string[];
+  readonly createdBy: string;
+}
+
+export interface SpecApprovalRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly snapshotHash: string;
+  readonly decision: SpecApprovalDecision;
+  readonly actor: string;
+  readonly note: string | null;
+  readonly idempotencyKey: string;
+  readonly decidedAt: string;
+}
+
+export interface RecordSpecApprovalInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly expectedSpecRevision: string;
+  readonly expectedSnapshotHash: string;
+  readonly decision: SpecApprovalDecision;
+  readonly actor: string;
+  readonly note?: string | null;
+  readonly idempotencyKey: string;
+}
+
+export interface TaskRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly taskKey: string;
+  readonly title: string | null;
+  readonly kind: TaskKind;
+  readonly complexity: TaskComplexity;
+  readonly handler: RuntimeTaskHandler;
+  readonly scope: readonly string[];
+  readonly acceptance: readonly string[];
+  readonly outputs: readonly string[] | null;
+  readonly maxTokens: number;
+  readonly maxTurns: number;
+  readonly compileRetries: number;
+  readonly priority: number;
+  readonly isMilestone: boolean;
+  readonly isEndOfFeature: boolean;
+  readonly requiresHumanReview: boolean;
+  readonly currentState: TaskState;
+  readonly staticCheckStatus: StaticCheckStatus | null;
+  readonly latestCommitSha: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TaskDependencyRecord {
+  readonly specRevisionId: string;
+  readonly taskId: string;
+  readonly dependsOnTaskId: string;
+  readonly createdAt: string;
+}
+
+export interface TaskRunRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly taskId: string;
+  readonly runNumber: number;
+  readonly idempotencyKey: string;
+  readonly status: TaskRunStatus;
+  readonly beforeTaskRef: string | null;
+  readonly commitSha: string | null;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateTaskRunInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly taskId: string;
+  readonly idempotencyKey: string;
+  readonly status?: TaskRunStatus;
+  readonly beforeTaskRef?: string | null;
+}
+
+export interface TaskAttemptRecord {
+  readonly id: string;
+  readonly taskRunId: string;
+  readonly taskId: string;
+  readonly specRevisionId: string;
+  readonly attemptNumber: number;
+  readonly attemptKind: AttemptKind;
+  readonly state: TaskState;
+  readonly idempotencyKey: string;
+  /** Canonical rework feedback snapshot copied from originating review_actions.human_feedback. */
+  readonly humanFeedback: string | null;
+  /** Links a rework attempt to its originating review_actions row. */
+  readonly sourceReviewActionId: string | null;
+  readonly errorSlice: string | null;
+  readonly beforeTaskRef: string | null;
+  readonly commitSha: string | null;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CreateTaskAttemptInput {
+  readonly id?: string;
+  readonly taskRunId: string;
+  readonly taskId: string;
+  readonly specRevisionId: string;
+  readonly attemptKind: AttemptKind;
+  readonly state: TaskState;
+  readonly idempotencyKey: string;
+  readonly humanFeedback?: string | null;
+  readonly sourceReviewActionId?: string | null;
+  readonly beforeTaskRef?: string | null;
+}
+
+export interface ReviewActionRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly actor: string;
+  readonly decision: ReviewDecision;
+  /** Canonical feedback column (CLI/UI may label this review_note). */
+  readonly humanFeedback: string | null;
+  readonly idempotencyKey: string;
+  readonly createdAt: string;
+}
+
+export interface RecordReviewActionInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly actor: string;
+  readonly decision: ReviewDecision;
+  /** Canonical feedback field (review_note in CLI/UI). Required non-empty for decision="rework". */
+  readonly humanFeedback?: string | null;
+  readonly idempotencyKey: string;
+}
+
+export interface RecordReworkReviewAndAttemptInput {
+  readonly reviewActionId?: string;
+  readonly reworkAttemptId?: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly taskId: string;
+  readonly taskRunId: string;
+  readonly reviewedAttemptId: string;
+  readonly actor: string;
+  /** Canonical latest feedback text (review_note in CLI/UI); persisted on both review_actions and task_attempts. */
+  readonly humanFeedback: string;
+  readonly reviewIdempotencyKey: string;
+  readonly attemptIdempotencyKey: string;
+  /** Target state for the new rework attempt (caller/P0-05 decides transition; defaults to 'Ready'). */
+  readonly newAttemptState?: TaskState;
+  /** Target state for the task row (defaults to 'Ready'). */
+  readonly nextTaskState?: TaskState;
+  /** Target status for the task_runs row (defaults to 'ready'). */
+  readonly nextRunStatus?: TaskRunStatus;
+  readonly beforeTaskRef?: string | null;
+}
+
+export interface ReworkPersistenceResult {
+  readonly reviewAction: ReviewActionRecord;
+  readonly reworkAttempt: TaskAttemptRecord;
+  readonly auditEvent: AuditEventRecord;
+}
+
+export interface AuditEventRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string | null;
+  readonly specRevisionId: string | null;
+  readonly taskId: string | null;
+  readonly attemptId: string | null;
+  readonly reviewActionId: string | null;
+  readonly eventType: string;
+  readonly actor: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly createdAt: string;
+}
+
+export interface AppendAuditEventInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureRecordId?: string | null;
+  readonly specRevisionId?: string | null;
+  readonly taskId?: string | null;
+  readonly attemptId?: string | null;
+  readonly reviewActionId?: string | null;
+  readonly eventType: string;
+  readonly actor: string;
+  readonly payload?: Readonly<Record<string, unknown>>;
+}
+
+export interface ToolUsageRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly taskId: string | null;
+  readonly attemptId: string | null;
+  readonly costCategory: CostCategory;
+  readonly handler: string;
+  readonly provider: string | null;
+  readonly model: string | null;
+  readonly toolName: string | null;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly turnsUsed: number;
+  readonly estimatedCostUsd: string | null;
+  readonly executionStatus: ToolExecutionStatus;
+  readonly durationMs: number | null;
+  readonly idempotencyKey: string;
+  readonly recordedAt: string;
+}
+
+export interface RecordToolUsageInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly taskId?: string | null;
+  readonly attemptId?: string | null;
+  readonly costCategory: CostCategory;
+  readonly handler: string;
+  readonly provider?: string | null;
+  readonly model?: string | null;
+  readonly toolName?: string | null;
+  readonly inputTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly outputTokens?: number;
+  readonly turnsUsed?: number;
+  readonly estimatedCostUsd?: number | null;
+  readonly executionStatus: ToolExecutionStatus;
+  readonly durationMs?: number | null;
+  readonly idempotencyKey: string;
+}
+
+export interface ResourceLeaseRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly resourceType: LeaseResourceType;
+  readonly resourceKey: string;
+  readonly holderId: string;
+  readonly taskId: string | null;
+  readonly attemptId: string | null;
+  readonly status: LeaseStatus;
+  readonly acquiredAt: string;
+  readonly heartbeatAt: string;
+  readonly expiresAt: string;
+  readonly releasedAt: string | null;
+}
+
+export interface AcquireLeaseInput {
+  readonly id?: string;
+  readonly projectId: string;
+  readonly resourceType: LeaseResourceType;
+  readonly resourceKey: string;
+  readonly holderId: string;
+  readonly taskId?: string | null;
+  readonly attemptId?: string | null;
+  readonly ttlMs: number;
+}

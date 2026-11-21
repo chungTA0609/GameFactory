@@ -1,0 +1,138 @@
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { mapPostgresError, RepositoryError } from "./errors.js";
+import type { TransactionalDatabase } from "./types.js";
+
+const MIGRATION_FILE_PATTERN = /^(\d{4}_[a-z0-9_]+)\.sql$/;
+// Fixed 64-bit advisory lock key for sequential migration application.
+const MIGRATION_ADVISORY_LOCK_KEY = "741908236140192837";
+
+export interface MigrationDescriptor {
+  readonly version: string;
+  readonly filename: string;
+  readonly filePath: string;
+  readonly checksumSha256: string;
+  readonly sql: string;
+}
+
+export interface ApplyMigrationsResult {
+  readonly applied: readonly string[];
+  readonly skipped: readonly string[];
+}
+
+export function resolveDefaultMigrationsDir(): string {
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  // packages/core/dist/repositories -> repo root /migrations
+  return resolve(currentDir, "..", "..", "..", "..", "migrations");
+}
+
+export function discoverMigrations(
+  migrationsDir: string = resolveDefaultMigrationsDir()
+): readonly MigrationDescriptor[] {
+  const resolvedDir = resolve(migrationsDir);
+  if (!existsSync(resolvedDir)) {
+    throw new RepositoryError(
+      "DB_MIGRATION_DIR_NOT_FOUND",
+      `Migrations directory not found at "${resolvedDir}".`
+    );
+  }
+
+  const entries = readdirSync(resolvedDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+
+  const descriptors: MigrationDescriptor[] = [];
+  for (const filename of entries) {
+    const match = MIGRATION_FILE_PATTERN.exec(filename);
+    if (match === null || match[1] === undefined) {
+      throw new RepositoryError(
+        "DB_MIGRATION_FAILED",
+        `Migration file "${filename}" does not match required naming pattern ${MIGRATION_FILE_PATTERN.source}.`
+      );
+    }
+    const filePath = resolve(resolvedDir, filename);
+    const sql = readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+    const checksumSha256 = createHash("sha256").update(sql, "utf8").digest("hex");
+
+    descriptors.push({
+      version: match[1],
+      filename,
+      filePath,
+      checksumSha256,
+      sql
+    });
+  }
+
+  return descriptors;
+}
+
+interface AppliedMigrationRow {
+  readonly version: string;
+  readonly checksum_sha256: string;
+}
+
+export async function applyMigrations(
+  db: TransactionalDatabase,
+  options: { readonly migrationsDir?: string } = {}
+): Promise<ApplyMigrationsResult> {
+  const migrations = discoverMigrations(options.migrationsDir);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      filename TEXT NOT NULL,
+      checksum_sha256 CHAR(64) NOT NULL CHECK (checksum_sha256 ~ '^[a-f0-9]{64}$'),
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  const applied: string[] = [];
+  const skipped: string[] = [];
+
+  for (const migration of migrations) {
+    try {
+      const wasApplied = await db.withTransaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [MIGRATION_ADVISORY_LOCK_KEY]);
+
+        const existing = await tx.query<AppliedMigrationRow>(
+          "SELECT version, checksum_sha256 FROM schema_migrations WHERE version = $1",
+          [migration.version]
+        );
+
+        const row = existing.rows[0];
+        if (row !== undefined) {
+          if (row.checksum_sha256 !== migration.checksumSha256) {
+            throw new RepositoryError(
+              "DB_MIGRATION_CHECKSUM_MISMATCH",
+              `Applied migration "${migration.version}" checksum mismatch (stored=${row.checksum_sha256}, disk=${migration.checksumSha256}). Never edit an already-applied migration.`
+            );
+          }
+          return false;
+        }
+
+        await tx.query(migration.sql);
+        await tx.query(
+          "INSERT INTO schema_migrations (version, filename, checksum_sha256) VALUES ($1, $2, $3)",
+          [migration.version, migration.filename, migration.checksumSha256]
+        );
+        return true;
+      });
+
+      if (wasApplied) {
+        applied.push(migration.version);
+      } else {
+        skipped.push(migration.version);
+      }
+    } catch (error) {
+      if (error instanceof RepositoryError) {
+        throw error;
+      }
+      throw mapPostgresError(error, `Migration "${migration.version}" failed`);
+    }
+  }
+
+  return { applied, skipped };
+}
