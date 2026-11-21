@@ -109,6 +109,7 @@ export async function handleDoctorCommand(args: ParsedCliArgs): Promise<number> 
   const unityProjectPath = getStringFlag(args, "unity-project");
   const unityExecutablePath = getStringFlag(args, "unity-exe");
   const antigravityStdioCommand = getStringFlag(args, "antigravity-cmd");
+  const migrationsDir = getStringFlag(args, "migrations-dir");
   const skipDb = getBooleanFlag(args, "skip-db");
 
   const report = await runFactoryDoctor({
@@ -116,6 +117,7 @@ export async function handleDoctorCommand(args: ParsedCliArgs): Promise<number> 
     ...(unityProjectPath !== undefined ? { unityProjectPath } : {}),
     ...(unityExecutablePath !== undefined ? { unityExecutablePath } : {}),
     ...(antigravityStdioCommand !== undefined ? { antigravityStdioCommand } : {}),
+    ...(migrationsDir !== undefined ? { migrationsDir } : {}),
     skipDb
   });
 
@@ -128,7 +130,8 @@ export async function handleDoctorCommand(args: ParsedCliArgs): Promise<number> 
     for (const c of report.checks) {
       const reqLabel = c.required ? "required" : "optional";
       const exitLabel = c.exitCode !== null ? ` exit=${c.exitCode}` : "";
-      lines.push(`[${c.status}] ${c.name} (${reqLabel}${exitLabel})`);
+      const codeLabel = c.errorCode !== undefined ? ` code=${c.errorCode}` : "";
+      lines.push(`[${c.status}] ${c.name} (${reqLabel}${exitLabel}${codeLabel})`);
       lines.push(`  ${c.summary}`);
       if (c.remediation !== undefined) {
         lines.push(`  remediation: ${c.remediation}`);

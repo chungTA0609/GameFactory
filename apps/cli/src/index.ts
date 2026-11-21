@@ -19,7 +19,16 @@ import {
   handleTasksListOrStatusCommand
 } from "./commands.js";
 
-export { runFactoryDoctor, type DoctorCheckResult, type DoctorReport } from "./doctor.js";
+export {
+  parseBridgeCommandLine,
+  runFactoryDoctor,
+  type DoctorCheckResult,
+  type DoctorCheckStatus,
+  type DoctorReport,
+  type ParsedBridgeCommand,
+  type RunDoctorOptions,
+  type StructuredStdioCommand
+} from "./doctor.js";
 export { parseCliArgs, type ParsedCliArgs } from "./args.js";
 
 export const CLI_VERSION = "0.1.0";

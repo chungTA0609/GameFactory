@@ -22,6 +22,24 @@ export interface ApplyMigrationsResult {
   readonly skipped: readonly string[];
 }
 
+export interface MigrationChecksumMismatch {
+  readonly version: string;
+  readonly storedChecksumSha256: string;
+  readonly expectedChecksumSha256: string;
+}
+
+export interface MigrationInspectionResult {
+  readonly migrationsDir: string;
+  readonly schemaMigrationsTableExists: boolean;
+  readonly expectedVersions: readonly string[];
+  readonly appliedVersions: readonly string[];
+  readonly missingVersions: readonly string[];
+  readonly missingRequiredOnDisk: readonly string[];
+  readonly unknownAppliedVersions: readonly string[];
+  readonly checksumMismatches: readonly MigrationChecksumMismatch[];
+  readonly upToDate: boolean;
+}
+
 export function resolveDefaultMigrationsDir(): string {
   const currentDir = dirname(fileURLToPath(import.meta.url));
   // packages/core/dist/repositories -> repo root /migrations
@@ -135,4 +153,97 @@ export async function applyMigrations(
   }
 
   return { applied, skipped };
+}
+
+/**
+ * Strictly read-only inspection of PostgreSQL `schema_migrations` against disk migrations
+ * discovered via `discoverMigrations`. Never creates tables or applies migrations.
+ */
+export async function inspectMigrationStatus(
+  db: TransactionalDatabase,
+  options: {
+    readonly migrationsDir?: string;
+    readonly requiredVersions?: readonly string[];
+  } = {}
+): Promise<MigrationInspectionResult> {
+  const migrationsDir = resolve(options.migrationsDir ?? resolveDefaultMigrationsDir());
+  const discovered = discoverMigrations(migrationsDir);
+  const discoveredByVersion = new Map(discovered.map((m) => [m.version, m]));
+
+  const expectedSet = new Set(discovered.map((m) => m.version));
+  for (const requiredVersion of options.requiredVersions ?? []) {
+    expectedSet.add(requiredVersion);
+  }
+  const expectedVersions = [...expectedSet].sort((a, b) => a.localeCompare(b));
+
+  const missingRequiredOnDisk = (options.requiredVersions ?? []).filter(
+    (requiredVersion) => !discoveredByVersion.has(requiredVersion)
+  );
+
+  const tableProbe = await db.query<{ table_name: string | null }>(
+    "SELECT to_regclass('schema_migrations')::text AS table_name"
+  );
+  const schemaMigrationsTableExists =
+    tableProbe.rows[0]?.table_name !== null && tableProbe.rows[0]?.table_name !== undefined;
+
+  if (!schemaMigrationsTableExists) {
+    return {
+      migrationsDir,
+      schemaMigrationsTableExists: false,
+      expectedVersions,
+      appliedVersions: [],
+      missingVersions: expectedVersions,
+      missingRequiredOnDisk,
+      unknownAppliedVersions: [],
+      checksumMismatches: [],
+      upToDate: false
+    };
+  }
+
+  const appliedRes = await db.query<AppliedMigrationRow>(
+    "SELECT version, checksum_sha256 FROM schema_migrations ORDER BY version ASC"
+  );
+
+  const appliedByVersion = new Map<string, string>();
+  const appliedVersions: string[] = [];
+  for (const row of appliedRes.rows) {
+    appliedByVersion.set(row.version, row.checksum_sha256);
+    appliedVersions.push(row.version);
+  }
+
+  const missingVersions: string[] = [];
+  const checksumMismatches: MigrationChecksumMismatch[] = [];
+  for (const expectedVersion of expectedVersions) {
+    const storedChecksum = appliedByVersion.get(expectedVersion);
+    if (storedChecksum === undefined) {
+      missingVersions.push(expectedVersion);
+      continue;
+    }
+    const descriptor = discoveredByVersion.get(expectedVersion);
+    if (descriptor !== undefined && storedChecksum !== descriptor.checksumSha256) {
+      checksumMismatches.push({
+        version: expectedVersion,
+        storedChecksumSha256: storedChecksum,
+        expectedChecksumSha256: descriptor.checksumSha256
+      });
+    }
+  }
+
+  const unknownAppliedVersions = appliedVersions.filter((version) => !discoveredByVersion.has(version));
+
+  return {
+    migrationsDir,
+    schemaMigrationsTableExists: true,
+    expectedVersions,
+    appliedVersions,
+    missingVersions,
+    missingRequiredOnDisk,
+    unknownAppliedVersions,
+    checksumMismatches,
+    upToDate:
+      missingVersions.length === 0 &&
+      missingRequiredOnDisk.length === 0 &&
+      unknownAppliedVersions.length === 0 &&
+      checksumMismatches.length === 0
+  };
 }

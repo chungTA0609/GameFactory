@@ -19,9 +19,12 @@ export {
 export {
   applyMigrations,
   discoverMigrations,
+  inspectMigrationStatus,
   resolveDefaultMigrationsDir,
   type ApplyMigrationsResult,
-  type MigrationDescriptor
+  type MigrationChecksumMismatch,
+  type MigrationDescriptor,
+  type MigrationInspectionResult
 } from "./migrations.js";
 
 export { ProjectFeatureRepository } from "./projects.js";
