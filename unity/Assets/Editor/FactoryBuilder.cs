@@ -326,10 +326,11 @@ public static class FactoryBuilder
         }
 
         ExecuteBuildScenePayload(projectRoot, job.buildScene, result);
-        summary = !string.IsNullOrEmpty(result.summary)
-            ? result.summary
-            : (result.errors.Count > 0 ? string.Join("; ", result.errors) : "BuildSceneFromJson completed.");
-        return result.succeeded && string.Equals(result.status, "PASS", StringComparison.Ordinal);
+        var built = result.Build();
+        summary = !string.IsNullOrEmpty(built.summary)
+            ? built.summary
+            : (built.errors != null && built.errors.Length > 0 ? string.Join("; ", built.errors) : "BuildSceneFromJson completed.");
+        return built.succeeded && string.Equals(built.status, "PASS", StringComparison.Ordinal);
     }
 
     private static void ExecuteBuildScenePayload(

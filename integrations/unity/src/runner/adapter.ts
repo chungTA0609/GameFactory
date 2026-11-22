@@ -453,6 +453,8 @@ export class UnityCliAdapter {
     const proc = await this.#processRunner.run(envReport.executablePath, args, {
       cwd: envReport.projectMetadata.canonicalProjectRoot,
       timeoutMs: context.timeoutMs,
+      envProfile: "unity_execution",
+      ...(this.#config.env !== undefined ? { sourceEnv: this.#config.env } : {}),
       ...(context.abortSignal !== undefined ? { abortSignal: context.abortSignal } : {})
     });
 
@@ -992,6 +994,11 @@ export class UnityCliAdapter {
     if (this.#config.noGraphics === true) {
       args.push("-nographics");
     }
+    if (input.operation === "build_android") {
+      args.push("-buildTarget", "Android");
+    } else if (input.operation === "export_ios") {
+      args.push("-buildTarget", "iOS");
+    }
     args.push(
       "-projectPath",
       projectMetadata.canonicalProjectRoot,
@@ -1012,6 +1019,8 @@ export class UnityCliAdapter {
       const proc = await this.#processRunner.run(envReport.executablePath, args, {
         cwd: projectMetadata.canonicalProjectRoot,
         timeoutMs,
+        envProfile: "unity_execution",
+        ...(this.#config.env !== undefined ? { sourceEnv: this.#config.env } : {}),
         ...(abortSignal !== undefined ? { abortSignal } : {})
       });
 
