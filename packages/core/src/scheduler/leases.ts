@@ -34,9 +34,19 @@ export function computeSafeLeaseHeartbeatIntervalMs(ttlMs: number): number {
   return Math.min(bounded, ttlMs - 1);
 }
 
+export function formatScopedSlotLeaseKey(projectId: string, slotId: string): string {
+  const cleanProjectId = projectId.trim();
+  const cleanSlotId = slotId.trim();
+  return cleanSlotId.startsWith(`${cleanProjectId}:`)
+    ? cleanSlotId
+    : `${cleanProjectId}:${cleanSlotId}`;
+}
+
 export interface AcquireSlotLeaseInput {
   readonly projectId: string;
   readonly slotId: string;
+  /** Optional explicit DB resourceKey; defaults to project-scoped `<projectId>:<slotId>` (FCR-004). */
+  readonly resourceKey?: string;
   readonly resourceType?: LeaseResourceType;
   readonly holderId: string;
   readonly taskId: string;
@@ -101,6 +111,10 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
       });
     }
     const resourceType = input.resourceType ?? DEFAULT_SLOT_RESOURCE_TYPE;
+    const scopedResourceKey =
+      input.resourceKey !== undefined && input.resourceKey.trim().length > 0
+        ? input.resourceKey.trim()
+        : formatScopedSlotLeaseKey(input.projectId, input.slotId);
 
     const run = async (tx: SqlExecutor): Promise<ResourceLeaseRecord> => {
       try {
@@ -108,7 +122,7 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
           {
             projectId: input.projectId,
             resourceType,
-            resourceKey: input.slotId,
+            resourceKey: scopedResourceKey,
             slotId: input.slotId,
             holderId: input.holderId,
             taskId: input.taskId,

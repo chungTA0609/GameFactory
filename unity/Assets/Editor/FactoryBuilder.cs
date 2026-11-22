@@ -298,9 +298,25 @@ public static class FactoryBuilder
                 return;
             }
 
-            var setupMode = string.Equals(payload.setup, "default_camera_and_light", StringComparison.OrdinalIgnoreCase)
-                ? NewSceneSetup.DefaultGameObjects
-                : NewSceneSetup.EmptyScene;
+            NewSceneSetup setupMode;
+            var rawSetup = (payload.setup ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(rawSetup) ||
+                string.Equals(rawSetup, "empty", StringComparison.OrdinalIgnoreCase))
+            {
+                setupMode = NewSceneSetup.EmptyScene;
+            }
+            else if (string.Equals(rawSetup, "default_camera_and_light", StringComparison.OrdinalIgnoreCase))
+            {
+                setupMode = NewSceneSetup.DefaultGameObjects;
+            }
+            else
+            {
+                result.Fail(string.Format(
+                    "Unsupported buildScene.setup \"{0}\" (allowed: \"empty\", \"default_camera_and_light\").",
+                    rawSetup
+                ));
+                return;
+            }
 
             var scene = EditorSceneManager.NewScene(setupMode, NewSceneMode.Single);
 
@@ -1347,6 +1363,21 @@ public static class FactoryBuilder
                 }
             }
 
+            if (node.scriptComponents != null)
+            {
+                foreach (var scriptSpec in node.scriptComponents)
+                {
+                    string scriptError;
+                    if (!TryAttachProjectScriptComponent(go, scriptSpec, out scriptError))
+                    {
+                        error = scriptError;
+                        created.Add(go);
+                        DestroyRoots(created);
+                        return false;
+                    }
+                }
+            }
+
             go.SetActive(node.active);
             created.Add(go);
         }
@@ -1387,9 +1418,107 @@ public static class FactoryBuilder
                 if (go.GetComponent<RectTransform>() == null) go.AddComponent<RectTransform>();
                 return true;
             default:
-                error = "Unsupported built-in component \"" + componentName + "\" on GameObject \"" + go.name + "\".";
+                error = "Unsupported built-in component \"" + componentName + "\" on GameObject \"" + go.name + "\". Custom runtime MonoBehaviours must use scriptComponents with an Assets/Scripts/.../*.cs scriptPath.";
                 return false;
         }
+    }
+
+    private static bool TryAttachProjectScriptComponent(
+        GameObject go,
+        ScriptComponentDto spec,
+        out string error
+    )
+    {
+        error = string.Empty;
+        if (spec == null || string.IsNullOrWhiteSpace(spec.scriptPath))
+        {
+            error = "Encountered empty scriptComponent specification on GameObject \"" + go.name + "\".";
+            return false;
+        }
+
+        string normalizedScriptPath;
+        string pathError;
+        if (!TryValidateUnityAssetPath(spec.scriptPath, ".cs", out normalizedScriptPath, out pathError))
+        {
+            error = pathError;
+            return false;
+        }
+
+        var segments = normalizedScriptPath.Split('/');
+        if (segments.Length < 3 ||
+            !string.Equals(segments[0], "Assets", StringComparison.Ordinal) ||
+            !string.Equals(segments[1], "Scripts", StringComparison.Ordinal))
+        {
+            error = "Project script component \"" + normalizedScriptPath + "\" on GameObject \"" + go.name + "\" must reside strictly under Assets/Scripts/.";
+            return false;
+        }
+
+        foreach (var seg in segments)
+        {
+            if (string.Equals(seg, "Editor", StringComparison.OrdinalIgnoreCase))
+            {
+                error = "Editor script \"" + normalizedScriptPath + "\" cannot be attached to runtime GameObject \"" + go.name + "\".";
+                return false;
+            }
+        }
+
+        var monoScript = AssetDatabase.LoadAssetAtPath<MonoScript>(normalizedScriptPath);
+        if (monoScript == null)
+        {
+            error = "Project MonoScript asset not found at \"" + normalizedScriptPath + "\" for GameObject \"" + go.name + "\".";
+            return false;
+        }
+
+        var scriptType = monoScript.GetClass();
+        if (scriptType == null)
+        {
+            error = "MonoScript at \"" + normalizedScriptPath + "\" did not resolve to a compiled class (verify class name matches file name and scripts compiled cleanly).";
+            return false;
+        }
+
+        if (!typeof(MonoBehaviour).IsAssignableFrom(scriptType) ||
+            scriptType.IsAbstract ||
+            scriptType.IsInterface ||
+            scriptType.IsGenericTypeDefinition)
+        {
+            error = "Script type \"" + scriptType.FullName + "\" at \"" + normalizedScriptPath + "\" is not a concrete UnityEngine.MonoBehaviour subclass.";
+            return false;
+        }
+
+        var assemblyName = scriptType.Assembly != null ? scriptType.Assembly.GetName().Name : string.Empty;
+        if (string.Equals(assemblyName, "UnityEditor", StringComparison.OrdinalIgnoreCase) ||
+            assemblyName.EndsWith("-Editor", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Refusing to attach editor-assembly type \"" + scriptType.FullName + "\" to runtime GameObject \"" + go.name + "\".";
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(spec.typeName))
+        {
+            var expectedTypeName = spec.typeName.Trim();
+            if (!string.Equals(scriptType.FullName, expectedTypeName, StringComparison.Ordinal))
+            {
+                error = string.Format(
+                    "Script \"{0}\" resolved to type \"{1}\", which does not match expected typeName \"{2}\".",
+                    normalizedScriptPath,
+                    scriptType.FullName,
+                    expectedTypeName
+                );
+                return false;
+            }
+        }
+
+        if (go.GetComponent(scriptType) == null)
+        {
+            var attached = go.AddComponent(scriptType);
+            if (attached == null)
+            {
+                error = "Unity failed to attach MonoBehaviour \"" + scriptType.FullName + "\" onto GameObject \"" + go.name + "\".";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static void DestroyRoots(List<GameObject> objects)
@@ -1760,6 +1889,13 @@ public static class FactoryBuilder
     }
 
     [Serializable]
+    private sealed class ScriptComponentDto
+    {
+        public string scriptPath;
+        public string typeName;
+    }
+
+    [Serializable]
     private sealed class SceneNodeDto
     {
         public string name;
@@ -1774,6 +1910,7 @@ public static class FactoryBuilder
         public bool hasScale;
         public Vector3Dto scale;
         public string[] components;
+        public ScriptComponentDto[] scriptComponents;
     }
 
     [Serializable]

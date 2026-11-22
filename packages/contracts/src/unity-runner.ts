@@ -1,4 +1,7 @@
-import type { UnityImporterKind } from "./validators/asset-manifest.js";
+import type {
+  AssetTextureCompression,
+  UnityImporterKind
+} from "./validators/asset-manifest.js";
 
 /**
  * Narrow shared contracts for FCT-P1-03 (Unity-first CLI Adapter & C# Editor Builder),
@@ -133,6 +136,22 @@ export const UNITY_BUILTIN_COMPONENT_TYPES = [
 export type UnityBuiltinComponentType = (typeof UNITY_BUILTIN_COMPONENT_TYPES)[number];
 
 /**
+ * Allowlisted project runtime MonoBehaviour script attachment descriptor.
+ * Scripts MUST reside strictly under `Assets/Scripts/.../*.cs` (never `Assets/Editor/`),
+ * are resolved via `AssetDatabase.LoadAssetAtPath<MonoScript>` (never arbitrary `Type.GetType`),
+ * and must compile to a concrete `UnityEngine.MonoBehaviour` subclass.
+ */
+export interface UnityProjectScriptComponentSpec {
+  readonly scriptPath: string;
+  readonly typeName?: string;
+}
+
+export interface SerializedUnityScriptComponent {
+  readonly scriptPath: string;
+  readonly typeName: string;
+}
+
+/**
  * Hierarchical scene / prefab GameObject specification accepted by TypeScript callers.
  * Serialized into a flat parent-indexed node array for Unity JsonUtility compatibility.
  */
@@ -143,6 +162,7 @@ export interface UnitySceneObjectSpec {
   readonly primitiveType?: UnityPrimitiveType;
   readonly transform?: UnityTransformSpec;
   readonly components?: readonly UnityBuiltinComponentType[];
+  readonly scriptComponents?: readonly UnityProjectScriptComponentSpec[];
   readonly children?: readonly UnitySceneObjectSpec[];
 }
 
@@ -165,6 +185,7 @@ export interface SerializedUnitySceneNode {
   readonly hasScale: boolean;
   readonly scale: UnityVector3Spec;
   readonly components: readonly UnityBuiltinComponentType[];
+  readonly scriptComponents: readonly SerializedUnityScriptComponent[];
 }
 
 export interface VerifyEnvironmentJobInput {
@@ -201,6 +222,40 @@ export const UNITY_TEXTURE_COMPRESSIONS = [
 export type UnityTextureCompressionName = (typeof UNITY_TEXTURE_COMPRESSIONS)[number];
 
 /**
+ * Deterministic canonical translation from P0-03 `ASSET_MANIFEST.json` compression values
+ * (`none | low | normal | high`) to Unity `TextureImporterCompression` enum names.
+ */
+export const MANIFEST_TO_UNITY_TEXTURE_COMPRESSION: Readonly<
+  Record<AssetTextureCompression, UnityTextureCompressionName>
+> = {
+  none: "Uncompressed",
+  low: "CompressedLQ",
+  normal: "Compressed",
+  high: "CompressedHQ"
+};
+
+export function mapManifestTextureCompressionToUnity(
+  compression: AssetTextureCompression
+): UnityTextureCompressionName {
+  switch (compression) {
+    case "none":
+      return "Uncompressed";
+    case "low":
+      return "CompressedLQ";
+    case "normal":
+      return "Compressed";
+    case "high":
+      return "CompressedHQ";
+    default: {
+      const exhaustive: never = compression;
+      throw new Error(
+        `Unsupported manifest texture compression "${String(exhaustive)}" (expected one of: none, low, normal, high).`
+      );
+    }
+  }
+}
+
+/**
  * Per-asset Unity Editor importer settings mapped strictly from P0-03
  * `ASSET_MANIFEST.json` `import_config` fields (applied inside Unity via
  * `AssetImporter` / `TextureImporter` / `AudioImporter` APIs, never raw `.meta` edits).
@@ -210,7 +265,7 @@ export interface UnityAssetImportSettingSpec {
   readonly importer: UnityImporterKind;
   readonly textureType?: string;
   readonly pixelsPerUnit?: number;
-  readonly compression?: string;
+  readonly compression?: UnityTextureCompressionName;
   readonly filterMode?: UnityTextureFilterMode;
   readonly generateMipmaps?: boolean;
   readonly audioLoadType?: UnityAudioLoadType;
@@ -222,7 +277,7 @@ export interface SerializedUnityAssetImportSetting {
   readonly textureType: string;
   readonly hasPixelsPerUnit: boolean;
   readonly pixelsPerUnit: number;
-  readonly compression: string;
+  readonly compression: UnityTextureCompressionName | "";
   readonly filterMode: string;
   readonly hasGenerateMipmaps: boolean;
   readonly generateMipmaps: boolean;

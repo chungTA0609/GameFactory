@@ -5,44 +5,43 @@ import { resolve } from "node:path";
 import {
   ContractValidationError,
   type ReviewGateMode,
-  type RuntimeTaskHandler
+  type RuntimeTaskHandler,
+  type UnityAndroidOutputFormat
 } from "@game-factory/contracts";
 import {
+  aggregateCostTelemetry,
   applyMigrations,
   createFactoryRepositories,
   createPostgresDatabaseFromConfig,
   DagScheduler,
   DEFAULT_GUARDRAIL_POLICY,
+  DEFAULT_RELEASE_SIGNING_POLICY,
+  DEFAULT_SLOT_RESOURCE_TYPE,
+  evaluateReleaseSigningGate,
+  type VersionedPricingTable,
   FactoryConfigError,
-  FixedWorktreeManager,
-  GuardedCommitPolicy,
   loadFactoryConfig,
-  loadGuardrailPolicyFromYaml,
+  resolveAndLoadGuardrailPolicy,
   redactSecretsFromText,
   RepositoryError,
   resolveDefaultMigrationsDir,
   resolveFeatureBranchName,
   resolveUnityProjectRelativePath,
   SchedulerError,
-  ScopeDiffGuardrails,
   SecretStoreRegistry,
   SpecRevisionGovernanceService,
-  StaticCheckRunner,
   WorkflowEngine,
   WorkflowError,
   WorktreeError,
   type DiskSpecArtifactPaths,
   type FactoryConfig,
   type FactoryRepositories,
-  type LeaseHeartbeatHandle,
   type PostgresDatabase,
   type ProjectRecord,
-  type SpecRevisionGovernanceStatus,
-  type StaticCheckStatus,
-  type TaskAttemptRecord,
-  type TaskRecord
+  type SpecRevisionGovernanceStatus
 } from "@game-factory/core";
 import { CliArgError, getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
+import { createProductionFactoryRuntime } from "./composition/index.js";
 import { runFactoryDoctor } from "./doctor.js";
 
 interface RuntimeContext {
@@ -113,10 +112,12 @@ function resolveProjectSpecScopePrefixes(
   readonly allowedScopePrefixes?: readonly string[];
   readonly deniedScopePrefixes: readonly string[];
 } {
+  const resolvedGuardrails = resolveAndLoadGuardrailPolicy({
+    ...(guardrailPolicyPath !== undefined ? { explicitPath: guardrailPolicyPath } : {}),
+    searchRoots: [project.repoRoot, process.cwd()]
+  });
   const explicitGuardrailPolicy =
-    guardrailPolicyPath !== undefined
-      ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
-      : undefined;
+    resolvedGuardrails.source !== "default" ? resolvedGuardrails.policy : undefined;
 
   let unityRelPath = "";
   try {
@@ -350,16 +351,18 @@ export async function handleTasksImportCommand(args: ParsedCliArgs): Promise<num
     return 1;
   }
 
-  const explicitGuardrailPolicy =
-    guardrailPolicyPath !== undefined
-      ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
-      : undefined;
-
   return withControlPlaneDb(args, async ({ config, repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found. Run \`factory project init\` first.`);
     }
+
+    const resolvedGuardrails = resolveAndLoadGuardrailPolicy({
+      ...(guardrailPolicyPath !== undefined ? { explicitPath: guardrailPolicyPath } : {}),
+      searchRoots: [project.repoRoot, process.cwd()]
+    });
+    const explicitGuardrailPolicy =
+      resolvedGuardrails.source !== "default" ? resolvedGuardrails.policy : undefined;
 
     const gitBranch = resolveFeatureBranchName(featureId, config.paths.gitFeatureBranchPattern);
 
@@ -911,7 +914,33 @@ export async function handleTasksListOrStatusCommand(
   });
 }
 
+async function resolveAuthorizedProjectScope(
+  repos: FactoryRepositories,
+  explicitProjectKey: string | undefined
+): Promise<ProjectRecord> {
+  if (explicitProjectKey !== undefined) {
+    const project = await repos.projects.getProjectByKey(explicitProjectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${explicitProjectKey}" not found.`);
+    }
+    return project;
+  }
+
+  const allProjects = await repos.projects.listProjects();
+  if (allProjects.length === 0) {
+    throw new Error("No projects exist in the Control Plane database. Run `factory project init` first.");
+  }
+  if (allProjects.length > 1) {
+    const keys = allProjects.map((p) => p.projectKey).join(", ");
+    throw new Error(
+      `Multiple projects are registered (${keys}); pass --project <project-key> to enforce explicit project scoping and prevent cross-project access.`
+    );
+  }
+  return allProjects[0]!;
+}
+
 export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
   const taskId = getStringFlag(args, "task");
   const rawDecision = getStringFlag(args, "decision");
   const actor = getStringFlag(args, "actor");
@@ -933,7 +962,7 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
       normalizedDecision !== "block")
   ) {
     process.stderr.write(
-      'Usage: factory review --task <task-id> --decision <approve|rework|reject|block> --actor <human-actor> [--attempt <attempt-id>] [--revision <spec-revision>] [--note "<reason>"] [--idempotency-key <key>]\n'
+      'Usage: factory review [--project <key>] --task <task-id> --decision <approve|rework|reject|block> --actor <human-actor> [--attempt <attempt-id>] [--revision <spec-revision>] [--note "<reason>"] [--idempotency-key <key>]\n'
     );
     return 1;
   }
@@ -951,9 +980,15 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
   const identityBoundary = "trusted_local_cli_unauthenticated" as const;
 
   return withControlPlaneDb(args, async ({ repos, workflow }) => {
+    const scopedProject = await resolveAuthorizedProjectScope(repos, projectKey);
     const task = await repos.tasks.getTaskById(taskId);
     if (task === undefined) {
       throw new Error(`Task "${taskId}" not found.`);
+    }
+    if (task.projectId !== scopedProject.id) {
+      throw new Error(
+        `Cross-project access denied: task "${taskId}" does not belong to project "${scopedProject.projectKey}".`
+      );
     }
     const revision = await repos.specRevisions.getSpecRevisionById(task.specRevisionId);
     if (revision === undefined) {
@@ -1082,18 +1117,25 @@ export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> 
 }
 
 export async function handleReviewHistoryCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
   const taskId = getStringFlag(args, "task");
   const asJson = getBooleanFlag(args, "json");
 
   if (taskId === undefined) {
-    process.stderr.write("Usage: factory review history --task <task-id> [--json]\n");
+    process.stderr.write("Usage: factory review history [--project <key>] --task <task-id> [--json]\n");
     return 1;
   }
 
   return withControlPlaneDb(args, async ({ repos }) => {
+    const scopedProject = await resolveAuthorizedProjectScope(repos, projectKey);
     const task = await repos.tasks.getTaskById(taskId);
     if (task === undefined) {
       throw new Error(`Task "${taskId}" not found.`);
+    }
+    if (task.projectId !== scopedProject.id) {
+      throw new Error(
+        `Cross-project access denied: task "${taskId}" does not belong to project "${scopedProject.projectKey}".`
+      );
     }
     const [attempts, reviewActions, auditEvents] = await Promise.all([
       repos.tasks.listAttemptsByTask(task.id),
@@ -1206,18 +1248,25 @@ export async function handleArtifactsListCommand(args: ParsedCliArgs): Promise<n
 }
 
 export async function handleArtifactsShowCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
   const artifactId = getStringFlag(args, "artifact");
   const asJson = getBooleanFlag(args, "json");
 
   if (artifactId === undefined) {
-    process.stderr.write("Usage: factory artifacts show --artifact <artifact-id> [--json]\n");
+    process.stderr.write("Usage: factory artifacts show [--project <key>] --artifact <artifact-id> [--json]\n");
     return 1;
   }
 
   return withControlPlaneDb(args, async ({ repos }) => {
+    const scopedProject = await resolveAuthorizedProjectScope(repos, projectKey);
     const artifact = await repos.artifactsRelease.getArtifactById(artifactId);
     if (artifact === undefined) {
       throw new Error(`Artifact "${artifactId}" not found.`);
+    }
+    if (artifact.projectId !== scopedProject.id) {
+      throw new Error(
+        `Cross-project access denied: artifact "${artifactId}" does not belong to project "${scopedProject.projectKey}".`
+      );
     }
     writeJsonOrText(asJson, { artifact, llmTokensUsed: 0 }, () =>
       [
@@ -1345,6 +1394,210 @@ export async function handleReleaseStatusCommand(args: ParsedCliArgs): Promise<n
   });
 }
 
+function loadOptionalPricingTable(pricingPath: string | undefined): VersionedPricingTable | undefined {
+  if (pricingPath === undefined) {
+    return undefined;
+  }
+  const abs = resolve(pricingPath);
+  const raw = readFileSync(abs, "utf8");
+  return JSON.parse(raw) as VersionedPricingTable;
+}
+
+export async function handleCostsCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const pricingPath = getStringFlag(args, "pricing");
+  const breakdown = getBooleanFlag(args, "breakdown");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined) {
+    process.stderr.write(
+      "Usage: factory costs --project <key> [--feature <feature-id>] [--breakdown] [--pricing <pricing.json>] [--json]\n"
+    );
+    return 1;
+  }
+
+  const pricingTable = loadOptionalPricingTable(pricingPath);
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+
+    let featureRecordId: string | undefined;
+    let scopeLabel = `project:${project.projectKey}`;
+    let usageRecords;
+    let builds: Awaited<ReturnType<typeof repos.artifactsRelease.listBuildsByFeature>> = [];
+
+    if (featureId !== undefined) {
+      const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+      if (feature === undefined) {
+        throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+      }
+      featureRecordId = feature.id;
+      scopeLabel = `feature:${project.projectKey}/${feature.featureId}`;
+      usageRecords = await repos.telemetryLeases.listToolUsageByFeature(feature.id);
+      builds = await repos.artifactsRelease.listBuildsByFeature(feature.id).catch(() => []);
+    } else {
+      usageRecords = await repos.telemetryLeases.listToolUsageByProject(project.id);
+    }
+
+    const report = aggregateCostTelemetry({
+      scopeLabel,
+      projectId: project.id,
+      ...(featureRecordId !== undefined ? { featureRecordId } : {}),
+      usageRecords,
+      builds,
+      ...(pricingTable !== undefined ? { pricingTable } : {})
+    });
+
+    writeJsonOrText(asJson, report, () => {
+      const fmtUsd = (val: number | null, complete: boolean, est: boolean): string =>
+        val === null
+          ? "unknown"
+          : `$${val.toFixed(6)}${est ? " (estimate)" : ""}${complete ? "" : " (incomplete)"}`;
+      const lines = [
+        `Cost & Telemetry Report — ${report.scopeLabel} (0 LLM tokens used for report)`,
+        `  Pricing Table: ${report.pricingVersion ?? "none (provider-reported only)"} | Currency: ${report.currency}`,
+        `  LLM Cost:         ${fmtUsd(report.llm.knownUsd, report.llm.complete, report.llm.isEstimate)} | records=${report.llm.recordCount} | knownTokens=${report.llm.knownTotalTokens} (unknownTokenRecords=${report.llm.recordsWithUnknownTokens})`,
+        `  Asset API Cost:   ${fmtUsd(report.assetApi.knownUsd, report.assetApi.complete, report.assetApi.isEstimate)} | calls=${report.assetApi.recordCount}`,
+        `  Build Infra Cost: ${fmtUsd(report.buildInfra.knownUsd, report.buildInfra.complete, report.buildInfra.isEstimate)} | durationMs=${report.buildInfra.totalMeasuredDurationMs} (android=${report.buildInfra.androidBuildCount}, ios=${report.buildInfra.iosBuildCount})`,
+        `  Known Subtotal:   ${report.knownSubtotalUsd !== null ? `$${report.knownSubtotalUsd.toFixed(6)}` : "unknown"} | overallComplete=${String(report.overallComplete)}${report.missingCategories.length > 0 ? ` | missing=[${report.missingCategories.join(", ")}]` : ""}`,
+        `  Prompt Cache:     observedRatio=${String(report.promptCache.observedCacheHitRatio)} | observedCached=${report.promptCache.observedCachedInputTokens}/${report.promptCache.observedInputTokens} | estSavingsUsd=${String(report.promptCache.estimatedCacheSavingsUsd)}`,
+        `  Retry Cost:       compileRetries=${report.retryCost.compileRetryRecords} | reworkRecords=${report.retryCost.reworkAttemptRecords} | retryKnownTokens=${report.retryCost.retryKnownTokens}`
+      ];
+      if (breakdown && report.llm.byProviderModel.length > 0) {
+        lines.push("", "  LLM Provider/Model Breakdown:");
+        for (const row of report.llm.byProviderModel) {
+          lines.push(
+            `    - ${row.provider}/${row.model}: calls=${row.recordCount} in=${row.knownInputTokens} cached=${row.knownCachedInputTokens} out=${row.knownOutputTokens} cost=${row.knownUsd !== null ? `$${row.knownUsd.toFixed(6)}` : "unknown"} (${row.measurementSource})`
+          );
+        }
+      }
+      if (report.recommendations.length > 0) {
+        lines.push("", "  Deterministic Recommendations (0 LLM):");
+        for (const rec of report.recommendations) {
+          lines.push(`    - [${rec.severity.toUpperCase()} ${rec.ruleId}] ${rec.summary}`);
+        }
+      }
+      return lines.join("\n");
+    });
+    return 0;
+  });
+}
+
+export async function handleUsageCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined || featureId === undefined) {
+    process.stderr.write(
+      "Usage: factory usage --project <key> --feature <feature-id> [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+
+    const usageRecords = await repos.telemetryLeases.listToolUsageByFeature(feature.id);
+    const payload = {
+      projectKey,
+      featureId,
+      recordCount: usageRecords.length,
+      llmTokensUsedForQuery: 0,
+      usageRecords
+    };
+    writeJsonOrText(asJson, payload, () => {
+      if (usageRecords.length === 0) {
+        return `No tool usage records found for ${projectKey}/${featureId}.`;
+      }
+      const lines = [`Usage Telemetry Records for ${projectKey}/${featureId} (${usageRecords.length}):`];
+      for (const u of usageRecords.slice(0, 50)) {
+        lines.push(
+          `  ${u.recordedAt} | ${u.costCategory} | handler=${u.handler} | ${u.provider ?? "n/a"}/${u.model ?? "n/a"} | in=${u.inputTokens ?? "unknown"} cached=${u.cachedInputTokens ?? "unknown"} out=${u.outputTokens ?? "unknown"} turns=${u.turnsUsed} status=${u.executionStatus}`
+        );
+      }
+      return lines.join("\n");
+    });
+    return 0;
+  });
+}
+
+export async function handleSchedulerStatusCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const asJson = getBooleanFlag(args, "json");
+
+  return withControlPlaneDb(args, async ({ config, repos }) => {
+    const projects =
+      projectKey !== undefined
+        ? (() => [projectKey])()
+        : (await repos.projects.listProjects()).map((p) => p.projectKey);
+
+    const resolvedProjects = [];
+    for (const key of projects) {
+      const rec = await repos.projects.getProjectByKey(key);
+      if (rec !== undefined) {
+        resolvedProjects.push(rec);
+      }
+    }
+
+    const holdingLeases = await repos.telemetryLeases.listAllHoldingLeases(
+      DEFAULT_SLOT_RESOURCE_TYPE
+    );
+    const payload = {
+      checkedAtUtc: new Date().toISOString(),
+      llmTokensUsed: 0,
+      configuredMvpConcurrency: config.paths.mvpConcurrency,
+      registeredProjectsCount: resolvedProjects.length,
+      totalHoldingLeases: holdingLeases.length,
+      recoveryBlockedLeases: holdingLeases.filter((l) => l.status === "recovery_blocked").length,
+      projects: resolvedProjects.map((p) => {
+        const leases = holdingLeases.filter((l) => l.projectId === p.id);
+        return {
+          projectId: p.id,
+          projectKey: p.projectKey,
+          name: p.name,
+          unityProjectPath: p.unityProjectPath,
+          holdingLeases: leases.map((l) => ({
+            leaseId: l.id,
+            slotId: l.slotId,
+            status: l.status,
+            fencingToken: l.fencingToken,
+            taskId: l.taskId,
+            expiresAt: l.expiresAt
+          }))
+        };
+      })
+    };
+
+    writeJsonOrText(asJson, payload, () => {
+      const lines = [
+        `Scheduler & Multi-Project Slot Status (0 LLM tokens)`,
+        `  Configured MVP Concurrency: ${payload.configuredMvpConcurrency}`,
+        `  Registered Projects:        ${payload.registeredProjectsCount}`,
+        `  Holding Slot Leases:        ${payload.totalHoldingLeases} (recovery_blocked=${payload.recoveryBlockedLeases})`
+      ];
+      for (const p of payload.projects) {
+        lines.push(
+          `  - ${p.projectKey} (${p.projectId}): leases=${p.holdingLeases.length} [${p.holdingLeases.map((l) => `${l.slotId}:${l.status}:token=${l.fencingToken}`).join(", ") || "free"}]`
+        );
+      }
+      return lines.join("\n");
+    });
+    return 0;
+  });
+}
+
 /**
  * Zero-LLM deterministic run command (`factory run deterministic`):
  * - Verifies exact human spec revision approval via P0-05/P0-06.
@@ -1362,6 +1615,26 @@ const DETERMINISTIC_RUN_ALLOWED_HANDLERS: readonly RuntimeTaskHandler[] = [
 ];
 
 export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promise<number> {
+  return executeDispatchedRunCommand(args, {
+    commandName: "run deterministic",
+    allowedHandlers: DETERMINISTIC_RUN_ALLOWED_HANDLERS
+  });
+}
+
+export async function handleRunNextCommand(args: ParsedCliArgs): Promise<number> {
+  return executeDispatchedRunCommand(args, {
+    commandName: "run",
+    allowedHandlers: undefined
+  });
+}
+
+async function executeDispatchedRunCommand(
+  args: ParsedCliArgs,
+  mode: {
+    readonly commandName: "run" | "run deterministic";
+    readonly allowedHandlers: readonly RuntimeTaskHandler[] | undefined;
+  }
+): Promise<number> {
   const projectKey = getStringFlag(args, "project");
   const featureId = getStringFlag(args, "feature");
   const specRevisionKey = getStringFlag(args, "revision");
@@ -1370,6 +1643,8 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
   const commitChanges = getBooleanFlag(args, "commit");
   const dryRun = getBooleanFlag(args, "dry-run");
   const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
+  const sceneBuildJobPath = getStringFlag(args, "scene-job");
+  const rawFormat = getStringFlag(args, "format");
   const asJson = getBooleanFlag(args, "json");
 
   if (
@@ -1380,12 +1655,21 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
     actor === undefined
   ) {
     process.stderr.write(
-      "Usage: factory run deterministic --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--commit] [--dry-run] [--guardrails-policy <yaml>]\n"
+      `Usage: factory ${mode.commandName} --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--commit] [--dry-run] [--format apk|aab] [--scene-job <json>] [--guardrails-policy <yaml>] [--json]\n`
     );
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ config, db, repos, workflow, scheduler }) => {
+  let androidOutputFormat: UnityAndroidOutputFormat | undefined;
+  if (rawFormat !== undefined) {
+    if (rawFormat !== "apk" && rawFormat !== "aab") {
+      process.stderr.write('ERROR: --format must be "apk" or "aab".\n');
+      return 1;
+    }
+    androidOutputFormat = rawFormat;
+  }
+
+  return withControlPlaneDb(args, async ({ config, db, repos, workflow }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -1399,592 +1683,520 @@ export async function handleRunDeterministicCommand(args: ParsedCliArgs): Promis
       throw new Error(`Spec revision "${specRevisionKey}" not found for feature "${featureId}".`);
     }
 
-    // Mandatory human spec-approval check before any deterministic run.
-    await workflow.assertSpecRevisionApproved(revision.id, specRevisionKey, expectedHash);
+    // Mandatory human spec-approval check before any run.
+    await workflow.assertSpecRevisionApproved(revision.id, specRevisionKey, expectedHash, undefined, {
+      expectedProjectId: project.id,
+      expectedFeatureRecordId: feature.id
+    });
+
+    const runtime = createProductionFactoryRuntime({
+      config,
+      db,
+      repos,
+      project,
+      ...(guardrailPolicyPath !== undefined ? { guardrailPolicyPath } : {}),
+      commitChanges,
+      dryRun,
+      ...(androidOutputFormat !== undefined ? { androidOutputFormat } : {}),
+      ...(sceneBuildJobPath !== undefined ? { sceneBuildJobPath } : {})
+    });
 
     if (dryRun) {
-      const evaluation = await scheduler.evaluateFeatureSchedule({
+      const evaluation = await runtime.scheduler.evaluateFeatureSchedule({
         projectId: project.id,
         featureRecordId: feature.id,
         specRevisionId: revision.id,
         expectedSpecRevision: specRevisionKey,
         expectedSnapshotHash: expectedHash,
-        allowedHandlers: DETERMINISTIC_RUN_ALLOWED_HANDLERS
+        allowedScopePrefixes: runtime.guardrailPolicy.globalAllowlist,
+        deniedScopePrefixes: runtime.guardrailPolicy.additionalDenylist,
+        ...(mode.allowedHandlers !== undefined ? { allowedHandlers: mode.allowedHandlers } : {})
       });
-      writeJsonOrText(asJson, { dryRun: true, llmTokensUsed: 0, evaluation }, () =>
-        [
-          `Dry-run schedule evaluation for "${feature.featureId}" (${specRevisionKey}, handlers=[${DETERMINISTIC_RUN_ALLOWED_HANDLERS.join(", ")}], 0 LLM tokens):`,
-          `  promotableToReady: ${evaluation.promotableToReady.map((t) => t.taskKey).join(", ") || "none"}`,
-          `  claimableReady:    ${evaluation.claimableReady.map((t) => `${t.taskKey}(${t.handler})`).join(", ") || "none"}`,
-          `  waitingReview:     ${evaluation.waitingForHumanReview.map((t) => t.taskKey).join(", ") || "none"}`
-        ].join("\n")
-      );
-      return 0;
-    }
-
-    const worktreesRoot = config.paths.worktreesRoot;
-    const baseBranch = config.paths.gitBaseBranch;
-    if (worktreesRoot === undefined || baseBranch === undefined) {
-      const msg =
-        "BLOCKED: paths.worktreesRoot and paths.gitBaseBranch must be configured before running deterministic tasks.";
-      writeJsonOrText(asJson, { status: "BLOCKED", reason: msg }, () => msg);
-      return 2;
-    }
-
-    // Derive and validate repository-relative Unity project directory (root "" or subdirectory like "unity").
-    let unityProjectRelativePath: string;
-    try {
-      unityProjectRelativePath = resolveUnityProjectRelativePath(
-        project.repoRoot,
-        project.unityProjectPath
-      );
-    } catch (error) {
-      const msg = `BLOCKED: Invalid Unity project path configuration: ${formatCliError(error)}`;
-      writeJsonOrText(asJson, { status: "BLOCKED", reason: msg }, () => msg);
-      return 2;
-    }
-
-    const guardrailPolicy =
-      guardrailPolicyPath !== undefined
-        ? loadGuardrailPolicyFromYaml(resolve(guardrailPolicyPath))
-        : undefined;
-    const guardrails = new ScopeDiffGuardrails({
-      ...(guardrailPolicy !== undefined ? { policy: guardrailPolicy } : {}),
-      repos
-    });
-    const staticRunner = new StaticCheckRunner({ guardrails });
-
-    const worktreeManager = new FixedWorktreeManager(
-      {
-        repoRoot: project.repoRoot,
-        worktreesRoot,
-        baseBranch,
-        featureBranchPattern: config.paths.gitFeatureBranchPattern,
-        unityProjectRelativePath
-      },
-      { db, repos, workflow, leaseGuard: scheduler.leases }
-    );
-
-    // Pre-claim fixed worktree slot initialization (H-08A):
-    // Safely initializes slot-1 if not yet registered; refuses while Unity is active,
-    // while any lease is held, or if an unregistered directory exists on disk.
-    const slotInspection = await worktreeManager.inspectSlot(project.id);
-    if (!slotInspection.registeredInGit) {
-      try {
-        await worktreeManager.ensureSlotInitialized({
-          projectId: project.id,
-          actor
-        });
-      } catch (initError) {
-        const msg = `BLOCKED: Failed to initialize persistent worktree slot "${worktreeManager.slotId}": ${formatCliError(initError)}`;
-        writeJsonOrText(
-          asJson,
-          { status: "BLOCKED", slotId: worktreeManager.slotId, reason: msg },
-          () => msg
-        );
-        return 2;
-      }
-    }
-
-    const leaseTtlMs = scheduler.defaultLeaseTtlMs;
-    const cycle = await scheduler.scheduleNextTask({
-      projectId: project.id,
-      featureRecordId: feature.id,
-      specRevisionId: revision.id,
-      expectedSpecRevision: specRevisionKey,
-      expectedSnapshotHash: expectedHash,
-      holderId: `cli:${hostname()}:${process.pid}`,
-      actor,
-      leaseTtlMs,
-      ownerPid: process.pid,
-      ownerHostname: hostname(),
-      allowedHandlers: DETERMINISTIC_RUN_ALLOWED_HANDLERS
-    });
-
-    if (cycle.status !== "claimed") {
-      writeJsonOrText(asJson, cycle, () => `Scheduler status: ${cycle.status} — ${cycle.reason}`);
-      return cycle.status === "blocked_for_recovery" ? 2 : 0;
-    }
-
-    // P0 CLI deterministic run NEVER invokes an LLM worker.
-    if (cycle.task.handler !== "asset_script" && cycle.task.handler !== "ci_build") {
-      await scheduler.leases.releaseClaimedLease(cycle.slot.lease, actor);
-      const msg = `BLOCKED: Claimed task "${cycle.task.taskKey}" requires LLM handler "${cycle.task.handler}"; \`factory run deterministic\` executes only 0-LLM deterministic tasks (LLM worker execution begins in Phase P1).`;
-      writeJsonOrText(asJson, { status: "BLOCKED", taskKey: cycle.task.taskKey, reason: msg }, () => msg);
-      return 2;
-    }
-
-    // Start deterministic lease renewal heartbeat immediately after claim (H-09)
-    // so long-running Unity batchmode compilations retain valid ownership without expiry.
-    const heartbeat: LeaseHeartbeatHandle = scheduler.leases.startLeaseHeartbeat(
-      cycle.slot.lease,
-      { ttlMs: leaseTtlMs }
-    );
-
-    let taskLifecycleState: "Ready" | "Running" | "Static Check" | "Terminal" = "Ready";
-    let activeTask: TaskRecord = cycle.task;
-    let activeAttempt: TaskAttemptRecord = cycle.attempt;
-    let unityExecutionStarted = false;
-    let commitSha: string | null = null;
-    let reconcileRecoveryRequired = false;
-
-    const isBlockerFailure = (error: unknown): boolean => {
-      if (heartbeat.failed) {
-        return true;
-      }
-      if (error instanceof SchedulerError) {
-        return (
-          error.code === "SCH_LEASE_EXPIRED" ||
-          error.code === "SCH_STALE_LEASE_FENCING" ||
-          error.code === "SCH_SLOT_CONFLICT" ||
-          error.code === "SCH_SLOT_RECOVERY_BLOCKED"
-        );
-      }
-      if (error instanceof WorktreeError) {
-        return (
-          error.code === "WT_STALE_LEASE_FENCING" ||
-          error.code === "WT_UNITY_PROCESS_ACTIVE" ||
-          error.code === "WT_UNITY_PROBE_UNCERTAIN" ||
-          error.code === "WT_ACTIVE_LEASE_BLOCKS_OP" ||
-          error.code === "WT_OWNERSHIP_UNCERTAIN" ||
-          error.code === "WT_NOT_ISOLATED_WORKTREE" ||
-          error.code === "WT_DIRTY_WORKING_TREE" ||
-          error.code === "WT_INVALID_INPUT"
-        );
-      }
-      return false;
-    };
-
-    const recordFailureAndBlockSafely = async (params: {
-      readonly fromState: "Running" | "Static Check";
-      readonly staticCheckStatus?: Extract<StaticCheckStatus, "fail" | "blocked">;
-      readonly reason: string;
-      readonly errorSlice?: string;
-    }): Promise<void> => {
-      await workflow.recordFailure({
-        taskId: activeTask.id,
-        attemptId: activeAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        expectedFromState: params.fromState,
-        actor,
-        ...(params.staticCheckStatus !== undefined
-          ? { staticCheckStatus: params.staticCheckStatus }
-          : {}),
-        ...(config.budgets.errorSliceMaxBytes !== undefined
-          ? { errorSliceMaxBytes: config.budgets.errorSliceMaxBytes }
-          : {}),
-        failureReason: params.reason,
-        errorSlice: params.errorSlice ?? params.reason
-      });
-      await workflow.resolveFailedTask({
-        taskId: activeTask.id,
-        failedAttemptId: activeAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        expectedSpecRevision: specRevisionKey,
-        expectedSnapshotHash: expectedHash,
-        actor,
-        recoverable: false,
-        forceBlockReason: params.reason
-      });
-      taskLifecycleState = "Terminal";
-    };
-
-    try {
-      heartbeat.assertHealthy();
-
-      const prepared = await worktreeManager.prepareTaskOnFeatureBranch({
-        slot: { ...cycle.slot, lease: heartbeat.currentClaim },
-        featureId: feature.featureId,
-        taskRunId: cycle.attempt.taskRunId,
-        actor,
-        ownerPid: process.pid,
-        ownerHostname: hostname()
-      });
-
-      // Validate canonical Unity project root inside the prepared worktree BEFORE Ready -> Running (H-08B).
-      const verifiedUnityProjectPath = worktreeManager.resolveVerifiedUnityProjectPath();
-
-      heartbeat.assertHealthy();
-
-      const started = await scheduler.startClaimedTask({
-        claim: {
-          ...cycle,
-          slot: { ...cycle.slot, lease: heartbeat.currentClaim }
-        },
-        actor,
-        beforeTaskRef: prepared.beforeTaskRef
-      });
-      activeTask = started.task;
-      activeAttempt = started.attempt;
-      taskLifecycleState = "Running";
-
-      heartbeat.assertHealthy();
-
-      await workflow.enterStaticCheck({
-        taskId: activeTask.id,
-        attemptId: activeAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        actor
-      });
-      taskLifecycleState = "Static Check";
-
-      heartbeat.assertHealthy();
-
-      // Mandatory P0-08 guardrails + P0-12 Static Check runner (never bypassed),
-      // wired with heartbeat.signal so lease loss immediately aborts/isolates Unity execution.
-      unityExecutionStarted = true;
-      const checkResult = await staticRunner.run({
-        projectId: project.id,
-        featureRecordId: feature.id,
-        specRevisionId: revision.id,
-        taskId: activeTask.id,
-        taskKey: activeTask.taskKey,
-        attemptId: activeAttempt.id,
-        worktreePath: prepared.worktreePath,
-        unityProjectPath: verifiedUnityProjectPath,
-        taskScope: activeTask.scope,
-        actor,
-        abortSignal: heartbeat.signal,
-        ...(config.unity.dotnetExecutablePath !== undefined
-          ? { dotnetExecutablePath: config.unity.dotnetExecutablePath }
-          : {}),
-        ...(config.unity.executablePath !== undefined
-          ? { unityExecutablePath: config.unity.executablePath }
-          : {}),
-        ...(config.unity.batchmodeTimeoutMs !== undefined
-          ? { unityBatchmodeTimeoutMs: config.unity.batchmodeTimeoutMs }
-          : {}),
-        ...(config.unity.logDirectory !== undefined
-          ? { unityLogDirectory: config.unity.logDirectory }
-          : {}),
-        ...(config.budgets.errorSliceMaxBytes !== undefined
-          ? { errorSliceMaxBytes: config.budgets.errorSliceMaxBytes }
-          : {}),
-        requireUnityCompile: true
-      });
-
-      // If lease renewal failed while static checks / Unity ran, block execution & refuse commit (H-09 + H-10).
-      if (heartbeat.failed) {
-        const leaseReason = `Lease heartbeat failed during Static Check execution; refusing commit authorization: ${formatCliError(heartbeat.failureError ?? new Error("lease lost"))}`;
-        try {
-          await recordFailureAndBlockSafely({
-            fromState: "Static Check",
-            staticCheckStatus: "blocked",
-            reason: leaseReason,
-            errorSlice: leaseReason
-          });
-        } catch {
-          // Preserve original lease failure if DB is also unreachable.
-        }
-        writeJsonOrText(
-          asJson,
-          {
-            status: "BLOCKED",
-            taskKey: activeTask.taskKey,
-            persistedStaticCheckStatus: "blocked",
-            reason: leaseReason,
-            checkResult
-          },
-          () => `BLOCKED: ${leaseReason}`
-        );
-        return 2;
-      }
-
-      if (checkResult.overallOutcome === "BLOCKED" || checkResult.overallOutcome === "NOT_VERIFIED") {
-        // Persist static_check_status="blocked" (NOT "fail") for environment/verification blockers (H-10).
-        const persistedStaticStatus: Extract<StaticCheckStatus, "fail" | "blocked"> =
-          checkResult.persistedStatus === "fail" ? "fail" : "blocked";
-        await recordFailureAndBlockSafely({
-          fromState: "Static Check",
-          staticCheckStatus: persistedStaticStatus,
-          reason: checkResult.summary,
-          errorSlice: checkResult.diagnostics?.formattedPayload ?? checkResult.summary
-        });
-        writeJsonOrText(
-          asJson,
-          {
-            status: checkResult.overallOutcome,
-            taskKey: activeTask.taskKey,
-            persistedStaticCheckStatus: persistedStaticStatus,
-            checkResult
-          },
-          () => `${checkResult.overallOutcome}: ${checkResult.summary}`
-        );
-        return 2;
-      }
-
-      if (checkResult.overallOutcome === "FAIL") {
-        await recordFailureAndBlockSafely({
-          fromState: "Static Check",
-          staticCheckStatus: "fail",
-          reason: checkResult.summary,
-          errorSlice: checkResult.diagnostics?.formattedPayload ?? checkResult.summary
-        });
-        writeJsonOrText(
-          asJson,
-          {
-            status: "FAIL",
-            taskKey: activeTask.taskKey,
-            persistedStaticCheckStatus: "fail",
-            checkResult
-          },
-          () => `FAIL: ${checkResult.summary}`
-        );
-        return 1;
-      }
-
-      heartbeat.assertHealthy();
-
-      // Step 1: Record Static Check PASS while keeping the task in "Static Check"
-      // (NOT yet entering Human Review and NOT releasing milestone_only dependencies — H-05).
-      await workflow.recordStaticCheckPass({
-        taskId: activeTask.id,
-        attemptId: activeAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        actor,
-        staticCheckStatus: "pass",
-        summary: checkResult.summary
-      });
-
-      const hasChangedFiles = checkResult.guardrailEvaluation.diff.allChangedPaths.length > 0;
-
-      if (hasChangedFiles && !commitChanges) {
-        const uncommittedReason = `Worktree contains ${checkResult.guardrailEvaluation.diff.allChangedPaths.length} verified changed file(s) but --commit was not passed; refusing to enter Human Review or release dependencies without a committed SHA.`;
-        await recordFailureAndBlockSafely({
-          fromState: "Static Check",
-          staticCheckStatus: "blocked",
-          reason: uncommittedReason,
-          errorSlice: uncommittedReason
-        });
-        writeJsonOrText(
-          asJson,
-          {
-            status: "BLOCKED",
-            taskKey: activeTask.taskKey,
-            persistedStaticCheckStatus: "blocked",
-            reason: uncommittedReason,
-            checkResult
-          },
-          () => `BLOCKED: ${uncommittedReason}`
-        );
-        return 2;
-      }
-
-      // Step 2: Execute guarded Git commit strictly BEFORE transitioning to Human Review (H-05).
-      if (hasChangedFiles && commitChanges) {
-        heartbeat.assertHealthy();
-        const commitPolicy = new GuardedCommitPolicy({
-          repos,
-          worktreeManager,
-          guardrails
-        });
-        try {
-          const committed = await commitPolicy.commitAuthorizedTaskChanges({
-            slot: { ...cycle.slot, lease: heartbeat.currentClaim },
-            taskId: activeTask.id,
-            taskKey: activeTask.taskKey,
-            taskRunId: activeAttempt.taskRunId,
-            attemptId: activeAttempt.id,
-            specRevisionId: revision.id,
-            specRevision: specRevisionKey,
-            staticCheckPassed: true,
-            commitSummary: activeTask.title ?? `deterministic task ${activeTask.taskKey}`,
-            actor
-          });
-          commitSha = committed.commit.commitSha;
-        } catch (commitError) {
-          const commitReason = formatCliError(commitError);
-          const isPersistencePartialFailure =
-            commitError instanceof WorktreeError &&
-            commitError.code === "WT_COMMIT_PERSISTENCE_FAILED";
-          const isDuplicateCommit =
-            commitError instanceof WorktreeError &&
-            commitError.code === "WT_DUPLICATE_COMMIT";
-          const requiresReconcile = isPersistencePartialFailure || isDuplicateCommit;
-          const partialCommitSha =
-            commitError instanceof WorktreeError ? (commitError.details.commitSha ?? null) : null;
-
-          // If Git commit already exists on disk (WT_COMMIT_PERSISTENCE_FAILED or
-          // WT_DUPLICATE_COMMIT), preserve Group 1 H-05 recoverability in "Static Check"
-          // (never discarding the commit or overwriting static_check_status="pass").
-          if (requiresReconcile) {
-            reconcileRecoveryRequired = true;
-          } else {
-            const commitBlocker = isBlockerFailure(commitError);
-            try {
-              await recordFailureAndBlockSafely({
-                fromState: "Static Check",
-                staticCheckStatus: commitBlocker ? "blocked" : "fail",
-                reason: commitReason,
-                errorSlice: commitReason
-              });
-            } catch {
-              // If DB is unavailable, task remains in "Static Check" (never Human Review).
-            }
-          }
-
-          const blocker = requiresReconcile || isBlockerFailure(commitError);
-          const statusLabel = blocker ? "BLOCKED" : "FAIL";
-          writeJsonOrText(
-            asJson,
-            {
-              status: statusLabel,
-              taskKey: activeTask.taskKey,
-              commitSha: partialCommitSha,
-              recoveryRequired: requiresReconcile,
-              reason: commitReason,
-              checkResult
-            },
-            () => `${statusLabel}: ${commitReason}`
-          );
-          return blocker ? 2 : 1;
-        }
-      }
-
-      heartbeat.assertHealthy();
-
-      // Step 3: Transition Static Check -> Human Review ONLY AFTER verified commit succeeds (H-05).
-      const transitioned = await workflow.completeStaticCheckPass({
-        taskId: activeTask.id,
-        attemptId: activeAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        actor,
-        staticCheckStatus: "pass",
-        commitSha,
-        requireCommittedSha: hasChangedFiles
-      });
-      taskLifecycleState = "Terminal";
-
       writeJsonOrText(
         asJson,
         {
-          status: "PASS",
-          llmTokensUsed: 0,
-          taskKey: activeTask.taskKey,
-          state: transitioned.task.currentState,
-          unityProjectPath: verifiedUnityProjectPath,
-          commitSha,
-          leaseRenewals: heartbeat.renewalCount,
-          dependencyEligibility: transitioned.dependencyEligibility,
-          checkResult
+          dryRun: true,
+          llmTokensUsedForRouting: 0,
+          guardrailPolicySource: runtime.guardrailPolicySource,
+          evaluation
         },
         () =>
           [
-            `PASS: Deterministic task "${activeTask.taskKey}" cleared P0-08 guardrails and P0-12 static checks (0 LLM tokens).`,
-            `  state: ${transitioned.task.currentState}`,
-            `  unity_project_path: ${verifiedUnityProjectPath}`,
-            `  commit_sha: ${commitSha ?? "(no worktree file changes to commit)"}`,
-            `  dependency_releasable: ${String(transitioned.dependencyEligibility.dependencyReleasable)} (${transitioned.dependencyEligibility.reason})`
+            `Dry-run schedule evaluation for "${feature.featureId}" (${specRevisionKey}, handlers=[${(mode.allowedHandlers ?? ["asset_script", "ci_build", "antigravity", "codex"]).join(", ")}], 0 routing LLM tokens):`,
+            `  promotableToReady: ${evaluation.promotableToReady.map((t) => t.taskKey).join(", ") || "none"}`,
+            `  claimableReady:    ${evaluation.claimableReady.map((t) => `${t.taskKey}(${t.handler})`).join(", ") || "none"}`,
+            `  waitingReview:     ${evaluation.waitingForHumanReview.map((t) => t.taskKey).join(", ") || "none"}`
           ].join("\n")
       );
       return 0;
-    } catch (unexpectedError) {
-      const effectiveError =
-        heartbeat.failed && heartbeat.failureError !== null
-          ? heartbeat.failureError
-          : unexpectedError;
-      const reason = formatCliError(effectiveError);
-      const blocker = isBlockerFailure(effectiveError);
-
-      // Preserve H-05 recovery semantics if a Git commit already succeeded before an error.
-      if (reconcileRecoveryRequired || commitSha !== null) {
-        const recoveryMsg = `Post-commit transition error after verified commit "${commitSha ?? "unknown"}"; preserving recoverable "Static Check" state without discarding commit: ${reason}`;
-        writeJsonOrText(
-          asJson,
-          {
-            status: "BLOCKED",
-            taskKey: activeTask.taskKey,
-            state: "Static Check",
-            commitSha,
-            recoveryRequired: true,
-            reason: recoveryMsg
-          },
-          () => `BLOCKED: ${recoveryMsg}`
-        );
-        return 2;
-      }
-
-      // Recover in-flight attempts in Running or Static Check so scheduler is never permanently stuck (H-08C).
-      // Errors before Running (taskLifecycleState === "Ready") NEVER trigger invalid Ready -> Failed transitions.
-      if (taskLifecycleState === "Running" || taskLifecycleState === "Static Check") {
-        const persistedStaticStatus: Extract<StaticCheckStatus, "fail" | "blocked"> | undefined =
-          taskLifecycleState === "Static Check"
-            ? (blocker ? "blocked" : "fail")
-            : (blocker ? "blocked" : undefined);
-        try {
-          await recordFailureAndBlockSafely({
-            fromState: taskLifecycleState,
-            ...(persistedStaticStatus !== undefined
-              ? { staticCheckStatus: persistedStaticStatus }
-              : {}),
-            reason,
-            errorSlice: reason
-          });
-        } catch {
-          // Preserve original failure even if PostgreSQL recovery persistence also fails.
-        }
-      }
-
-      const statusLabel = blocker ? "BLOCKED" : "FAIL";
-      writeJsonOrText(
-        asJson,
-        {
-          status: statusLabel,
-          taskKey: activeTask.taskKey,
-          state: taskLifecycleState === "Terminal" ? "Blocked" : taskLifecycleState,
-          reason
-        },
-        () => `${statusLabel}: ${reason}`
-      );
-      return blocker ? 2 : 1;
-    } finally {
-      // Always stop heartbeat and await any in-flight renewal before evaluating lease release (H-09).
-      await heartbeat.stop();
-
-      // Never release a lease whose heartbeat failed (preserve recovery_blocked / fencing safety),
-      // and never release while an active Unity process may still be writing to the slot (H-08C + H-09).
-      if (!heartbeat.failed) {
-        let safeToRelease = true;
-        if (unityExecutionStarted) {
-          try {
-            const unityProbe = await worktreeManager.probeActiveUnityInSlot();
-            safeToRelease = unityProbe.probeReliable && unityProbe.activeProcesses.length === 0;
-            if (!safeToRelease) {
-              try {
-                await repos.telemetryLeases.appendAuditEvent({
-                  projectId: project.id,
-                  featureRecordId: feature.id,
-                  specRevisionId: revision.id,
-                  taskId: activeTask.id,
-                  attemptId: activeAttempt.id,
-                  eventType: "lease.release_deferred_active_unity",
-                  actor,
-                  payload: {
-                    lease_id: heartbeat.currentClaim.leaseId,
-                    slot_id: worktreeManager.slotId,
-                    probe_reliable: unityProbe.probeReliable,
-                    active_unity_pids: unityProbe.activeProcesses.map((p) => p.pid),
-                    reason: unityProbe.reason ?? "active Unity process detected"
-                  }
-                });
-              } catch {
-                // Best-effort audit record; lease remains safely unreleased.
-              }
-            }
-          } catch {
-            safeToRelease = false;
-          }
-        }
-
-        if (safeToRelease) {
-          try {
-            await scheduler.leases.releaseClaimedLease(heartbeat.currentClaim, actor);
-          } catch {
-            // Lease may already be released (e.g., by startClaimedTask on failure) or expired/recovery_blocked.
-          }
-        }
-      }
     }
+
+    const holderId = `cli-${mode.commandName.replace(/\s+/g, "-")}-${process.pid}-${randomUUID().slice(0, 8)}`;
+    const dispatchResult = await runtime.dispatcher.dispatchNextTask({
+      projectId: project.id,
+      featureRecordId: feature.id,
+      featureId: feature.featureId,
+      specRevisionId: revision.id,
+      expectedSpecRevision: specRevisionKey,
+      expectedSnapshotHash: expectedHash,
+      holderId,
+      actor,
+      ownerPid: process.pid,
+      ownerHostname: hostname(),
+      allowedScopePrefixes: runtime.guardrailPolicy.globalAllowlist,
+      deniedScopePrefixes: runtime.guardrailPolicy.additionalDenylist,
+      ...(mode.allowedHandlers !== undefined ? { allowedHandlers: mode.allowedHandlers } : {})
+    });
+
+    writeJsonOrText(asJson, dispatchResult, () => {
+      if (dispatchResult.status === "dispatched") {
+        return [
+          `DISPATCHED [${dispatchResult.routingDecision.ruleId}] task "${dispatchResult.claim.task.taskKey}" -> ${dispatchResult.routingDecision.targetRoute}`,
+          `  outcome:         ${dispatchResult.outcome.status} (task_state=${dispatchResult.outcome.finalTaskState})`,
+          `  commit_sha:      ${dispatchResult.outcome.commitSha ?? "none"}`,
+          `  lease_released:  ${String(dispatchResult.leaseReleased)}`,
+          `  human_review:    required (humanReviewCompleted=false)`,
+          `  summary:         ${dispatchResult.outcome.summary}`
+        ].join("\n");
+      }
+      if (dispatchResult.status === "blocked") {
+        return [
+          `BLOCKED [${dispatchResult.routingDecision.ruleId}] task "${dispatchResult.claim.task.taskKey}"`,
+          `  task_state:      ${dispatchResult.finalTaskState}`,
+          `  reason:          ${dispatchResult.reason}`
+        ].join("\n");
+      }
+      return `${dispatchResult.status.toUpperCase()}: ${dispatchResult.reason}`;
+    });
+
+    if (dispatchResult.status === "idle") {
+      return 0;
+    }
+    if (dispatchResult.status === "dispatched") {
+      if (
+        dispatchResult.outcome.status === "HUMAN_REVIEW_PENDING" ||
+        dispatchResult.outcome.status === "RETRY_SCHEDULED"
+      ) {
+        return 0;
+      }
+      return dispatchResult.outcome.status === "BLOCKED" ? 2 : 1;
+    }
+    return 2;
+  });
+}
+
+export async function handleSpecGenerateCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const title = getStringFlag(args, "title");
+  const specRevision = getStringFlag(args, "revision");
+  const featureRequest = getStringFlag(args, "request");
+  const actor = getStringFlag(args, "actor");
+  const outputDirectory = getStringFlag(args, "output-dir");
+  const reviewGateModeRaw = getStringFlag(args, "review-gate-mode");
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    title === undefined ||
+    specRevision === undefined ||
+    featureRequest === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      'Usage: factory spec generate --project <key> --feature <feature-id> --title "<title>" --revision <rev> --request "<requirements>" --actor <actor> [--output-dir <dir>] [--review-gate-mode per_task|milestone_only] [--guardrails-policy <yaml>] [--json]\n'
+    );
+    return 1;
+  }
+
+  let reviewGateMode: ReviewGateMode | undefined;
+  if (reviewGateModeRaw !== undefined) {
+    if (reviewGateModeRaw !== "per_task" && reviewGateModeRaw !== "milestone_only") {
+      process.stderr.write('ERROR: --review-gate-mode must be "per_task" or "milestone_only".\n');
+      return 1;
+    }
+    reviewGateMode = reviewGateModeRaw;
+  }
+
+  return withControlPlaneDb(args, async ({ config, db, repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found. Run \`factory project init\` first.`);
+    }
+
+    const runtime = createProductionFactoryRuntime({
+      config,
+      db,
+      repos,
+      project,
+      ...(guardrailPolicyPath !== undefined ? { guardrailPolicyPath } : {})
+    });
+
+    const result = await runtime.specGenerator.generateDraftSpecBundle({
+      projectId: project.id,
+      featureId,
+      featureTitle: title,
+      specRevision,
+      featureRequest,
+      unityConstraints: {
+        unityEditorVersion: config.unity.editorVersion ?? project.unityEditorVersion ?? "unspecified",
+        targetPlatform: config.unity.targetPlatform,
+        unityProjectRelativePath: runtime.unityProjectRelativePath
+      },
+      ...(reviewGateMode !== undefined ? { reviewGateMode } : {}),
+      defaultReviewGateMode: project.defaultReviewGateMode,
+      actor,
+      config,
+      secretStores: runtime.secretStores,
+      allowedScopePrefixes: runtime.guardrailPolicy.globalAllowlist,
+      deniedScopePrefixes: runtime.guardrailPolicy.additionalDenylist,
+      ...(outputDirectory !== undefined ? { outputDirectory: resolve(outputDirectory) } : {})
+    });
+
+    writeJsonOrText(asJson, result, () => {
+      if (result.status === "DRAFT_CREATED") {
+        return [
+          `Created DRAFT spec revision "${result.artifacts.specRevision}" for feature "${result.artifacts.featureId}" (NOT approved; production NOT started).`,
+          `  provider/model: ${result.provider} / ${result.model}`,
+          `  snapshot_hash:  ${result.persistedDraft.revision.snapshotHash}`,
+          `  tasks_created:  ${result.persistedDraft.taskCount}`,
+          `  next_step:      ${result.nextRequiredStep}`
+        ].join("\n");
+      }
+      return `${result.status} [${result.errorCode}]: ${result.reason}`;
+    });
+
+    return result.status === "DRAFT_CREATED" ? 0 : 2;
+  });
+}
+
+export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const artifactId = getStringFlag(args, "artifact");
+  const releaseChannel = getStringFlag(args, "channel");
+  const actor = getStringFlag(args, "actor");
+  const decisionRaw = getStringFlag(args, "decision") ?? "approved";
+  const note = getStringFlag(args, "note") ?? null;
+  const idempotencyKey = getStringFlag(args, "idempotency-key");
+  const asJson = getBooleanFlag(args, "json");
+
+  const decision =
+    decisionRaw === "approve" || decisionRaw === "approved"
+      ? "approved"
+      : decisionRaw === "reject" || decisionRaw === "rejected"
+        ? "rejected"
+        : undefined;
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    artifactId === undefined ||
+    releaseChannel === undefined ||
+    actor === undefined ||
+    decision === undefined
+  ) {
+    process.stderr.write(
+      'Usage: factory release approve --project <key> --feature <feature-id> --artifact <artifact-id> --channel <channel> --actor <human-actor> [--decision approved|rejected] [--note "<note>"] [--idempotency-key <key>] [--json]\n'
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+    const artifact = await repos.artifactsRelease.getArtifactById(artifactId);
+    if (artifact === undefined) {
+      throw new Error(`Artifact "${artifactId}" not found.`);
+    }
+    if (artifact.projectId !== project.id || artifact.featureRecordId !== feature.id) {
+      throw new Error(
+        `Cross-project/feature access denied: artifact "${artifactId}" does not belong to ${projectKey}/${featureId}.`
+      );
+    }
+
+    // Security invariant (FCR-001/FCR-008): Local CLI ALWAYS records honest
+    // `trusted_local_cli_unauthenticated`; never allows spoofing verified OIDC/signed identity.
+    const approval = await repos.artifactsRelease.recordReleaseApproval({
+      projectId: project.id,
+      featureRecordId: feature.id,
+      specRevisionId: artifact.specRevisionId,
+      specRevision: artifact.specRevision,
+      snapshotHash: artifact.snapshotHash,
+      artifactId: artifact.id,
+      artifactSha256: artifact.sha256,
+      releaseChannel,
+      decision,
+      actor,
+      identityAssuranceLevel: "trusted_local_cli_unauthenticated",
+      note,
+      idempotencyKey:
+        idempotencyKey ??
+        `cli:release-approval:${artifact.id}:${releaseChannel}:${decision}:${randomUUID()}`
+    });
+
+    const payload = {
+      approval,
+      publishAuthorized: false,
+      identityBoundary: "trusted_local_cli_unauthenticated",
+      noteOnSigningPolicy:
+        "Local CLI records trusted_local_cli_unauthenticated. Production signing policies with requireVerifiedApproverIdentity=true still block until a verified_ci_oidc or verified_signed_approver approval exists."
+    };
+    writeJsonOrText(asJson, payload, () =>
+      [
+        `Recorded immutable Release ${approval.decision.toUpperCase()} (${approval.id}).`,
+        `  artifact_id:      ${approval.artifactId}`,
+        `  artifact_sha256:  ${approval.artifactSha256}`,
+        `  release_channel:  ${approval.releaseChannel}`,
+        `  actor:            ${approval.actor}`,
+        `  identity_level:   ${approval.identityAssuranceLevel} (unauthenticated local CLI; does NOT bypass verified CI signing gates)`,
+        `  publish_allowed:  false (requires separate PublishApprovalRecord)`
+      ].join("\n")
+    );
+    return 0;
+  });
+}
+
+export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const artifactId = getStringFlag(args, "artifact");
+  const releaseChannel = getStringFlag(args, "channel");
+  const actor = getStringFlag(args, "actor");
+  const outputPath = getStringFlag(args, "output");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    artifactId === undefined ||
+    releaseChannel === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      "Usage: factory release sign --project <key> --feature <feature-id> --artifact <artifact-id> --channel <channel> --actor <human-actor> [--output <signed-path>] [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ config, db, repos, workflow }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+    const artifact = await repos.artifactsRelease.getArtifactById(artifactId);
+    if (artifact === undefined) {
+      throw new Error(`Artifact "${artifactId}" not found.`);
+    }
+    if (artifact.projectId !== project.id || artifact.featureRecordId !== feature.id) {
+      throw new Error(
+        `Cross-project/feature access denied: artifact "${artifactId}" does not belong to ${projectKey}/${featureId}.`
+      );
+    }
+    if (artifact.artifactType !== "apk" && artifact.artifactType !== "aab") {
+      throw new Error(
+        `Android release signing supports only "apk" or "aab" artifacts (received "${artifact.artifactType}").`
+      );
+    }
+
+    const runtime = createProductionFactoryRuntime({ config, db, repos, project });
+    const releaseApproval = await repos.artifactsRelease.getApprovedReleaseForArtifact(
+      artifact.id,
+      releaseChannel
+    );
+
+    let specApproved = false;
+    try {
+      await workflow.assertSpecRevisionApproved(
+        artifact.specRevisionId,
+        artifact.specRevision,
+        artifact.snapshotHash,
+        undefined,
+        { expectedProjectId: project.id, expectedFeatureRecordId: feature.id }
+      );
+      specApproved = true;
+    } catch {
+      specApproved = false;
+    }
+
+    const completion = await workflow.checkFeatureCompletionEligibility({
+      featureRecordId: feature.id,
+      specRevisionId: artifact.specRevisionId,
+      expectedSpecRevision: artifact.specRevision,
+      expectedSnapshotHash: artifact.snapshotHash
+    });
+
+    // Policy stays strictly fail-closed: signingEnabled defaults to false (DEFAULT_RELEASE_SIGNING_POLICY)
+    // and requireVerifiedApproverIdentity ALWAYS remains true for production signing.
+    const policy = {
+      ...DEFAULT_RELEASE_SIGNING_POLICY,
+      signingEnabled: process.env["FACTORY_RELEASE_SIGNING_ENABLED"] === "true",
+      requireVerifiedApproverIdentity: true as const
+    };
+
+    const sourceArtifactPath =
+      runtime.artifactStore !== null && artifact.storageBackend === "local_fs"
+        ? resolve(config.paths.artifactsRoot!, artifact.storageRef)
+        : resolve(artifact.storageRef);
+
+    const outputSignedPath =
+      outputPath !== undefined
+        ? resolve(outputPath)
+        : resolve(
+            config.paths.artifactsRoot ?? resolve(project.repoRoot, ".factory-artifacts"),
+            "signed",
+            project.projectKey,
+            feature.featureId,
+            `${artifact.id}-signed.${artifact.artifactType}`
+          );
+
+    // Pre-evaluate gate cleanly for truthful reporting even if source file is absent on disk.
+    const preGate = evaluateReleaseSigningGate({
+      policy,
+      projectId: project.id,
+      featureRecordId: feature.id,
+      specRevisionId: artifact.specRevisionId,
+      specRevision: artifact.specRevision,
+      snapshotHash: artifact.snapshotHash,
+      specApproved,
+      humanReviewCompleted: completion.eligibleForCompletion,
+      artifactId: artifact.id,
+      artifactFormat: artifact.artifactType,
+      actualArtifactSha256: artifact.sha256,
+      releaseChannel,
+      releaseApproval
+    });
+
+    const signResult = preGate.allowed
+      ? await runtime.releaseSigner.signApprovedAndroidRelease({
+          policy,
+          factoryConfig: config,
+          secretStores: runtime.secretStores,
+          projectId: project.id,
+          featureRecordId: feature.id,
+          specRevisionId: artifact.specRevisionId,
+          specRevision: artifact.specRevision,
+          snapshotHash: artifact.snapshotHash,
+          specApproved,
+          humanReviewCompleted: completion.eligibleForCompletion,
+          sourceArtifactId: artifact.id,
+          sourceArtifactPath,
+          outputSignedPath,
+          artifactFormat: artifact.artifactType,
+          releaseChannel,
+          releaseApproval,
+          actor
+        })
+      : {
+          status: "BLOCKED" as const,
+          executed: false,
+          errorCode: preGate.errorCode,
+          summary: preGate.reason,
+          signingTool: preGate.requiredSigningTool as "apksigner" | "jarsigner",
+          sourceArtifactId: artifact.id,
+          sourceArtifactSha256: artifact.sha256,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false,
+          releaseApprovalId: releaseApproval?.id ?? null,
+          releaseChannel,
+          published: false as const,
+          publishAuthorizationRequired: true as const,
+          completedAtUtc: new Date().toISOString()
+        };
+
+    let signedArtifactId: string | null = null;
+    if (
+      signResult.status === "PASS" &&
+      signResult.signedArtifactPath !== null &&
+      signResult.signedArtifactSha256 !== null
+    ) {
+      let storageRef = signResult.signedArtifactPath;
+      let fileName = `${artifact.id}-signed.${artifact.artifactType}`;
+      let byteLength: number | null = null;
+      if (runtime.artifactStore !== null) {
+        const stored = await runtime.artifactStore.storeArtifactFile({
+          projectKey: project.projectKey,
+          featureId: feature.featureId,
+          artifactType: artifact.artifactType,
+          sourceFilePath: signResult.signedArtifactPath,
+          preferredFileName: fileName,
+          expectedSha256: signResult.signedArtifactSha256
+        });
+        storageRef = stored.storageRef;
+        fileName = stored.fileName;
+        byteLength = stored.byteLength;
+      }
+      const signedRecord = await repos.artifactsRelease.registerProductArtifact({
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: artifact.specRevisionId,
+        specRevision: artifact.specRevision,
+        snapshotHash: artifact.snapshotHash,
+        taskId: artifact.taskId,
+        attemptId: artifact.attemptId,
+        buildRecordId: artifact.buildRecordId,
+        gitCommitSha: artifact.gitCommitSha,
+        artifactType: artifact.artifactType,
+        storageBackend: "local_fs",
+        storageRef,
+        fileName,
+        byteLength,
+        sha256: signResult.signedArtifactSha256,
+        buildTarget: "android",
+        unityVersion: artifact.unityVersion,
+        buildConfiguration: "production_signed",
+        signingStatus: "production_signed",
+        metadata: {
+          sourceArtifactId: artifact.id,
+          releaseApprovalId: releaseApproval?.id ?? null,
+          releaseChannel
+        },
+        createdBy: actor
+      });
+      signedArtifactId = signedRecord.id;
+    }
+
+    await repos.artifactsRelease.recordSigningEvent({
+      projectId: project.id,
+      featureRecordId: feature.id,
+      specRevisionId: artifact.specRevisionId,
+      releaseApprovalId: releaseApproval?.id ?? null,
+      sourceArtifactId: artifact.id,
+      sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
+      signedArtifactId,
+      signedArtifactSha256: signResult.signedArtifactSha256,
+      releaseChannel,
+      signingTool: signResult.signingTool,
+      status: signResult.status,
+      actor,
+      summary: signResult.summary
+    });
+
+    writeJsonOrText(asJson, { signResult, signedArtifactId }, () =>
+      [
+        `Release Signing ${signResult.status} [${signResult.signingTool}] (${projectKey}/${featureId})`,
+        `  source_artifact:  ${artifact.id} (${artifact.sha256.slice(0, 12)}...)`,
+        `  signed_artifact:  ${signedArtifactId ?? "none"}`,
+        `  error_code:       ${signResult.errorCode ?? "none"}`,
+        `  published:        false (separate PublishApprovalRecord required)`,
+        `  summary:          ${signResult.summary}`
+      ].join("\n")
+    );
+
+    return signResult.status === "PASS" ? 0 : signResult.status === "BLOCKED" ? 2 : 1;
   });
 }
 

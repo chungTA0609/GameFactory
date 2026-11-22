@@ -35,6 +35,7 @@ export { evaluateDagSchedule } from "./dag-evaluator.js";
 
 export {
   computeSafeLeaseHeartbeatIntervalMs,
+  formatScopedSlotLeaseKey,
   ResourceLeaseManager,
   toLeaseClaimToken,
   type AcquireSlotLeaseInput

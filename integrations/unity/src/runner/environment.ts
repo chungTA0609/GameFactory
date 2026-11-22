@@ -566,7 +566,8 @@ export function discoverUnityEditors(
  */
 export function inspectInstalledUnityModules(
   executablePath: string | null,
-  targets: readonly UnityBuildTarget[]
+  targets: readonly UnityBuildTarget[],
+  platformOverride?: NodeJS.Platform
 ): readonly UnityBuildTargetModuleStatus[] {
   const uniqueTargets = [...new Set(targets)];
   if (executablePath === null || executablePath.trim().length === 0 || !existsSync(executablePath)) {
@@ -578,9 +579,10 @@ export function inspectInstalledUnityModules(
     }));
   }
 
+  const effectivePlatform = platformOverride ?? process.platform;
   const editorDir = dirname(resolve(executablePath));
   const playbackBaseCandidates =
-    process.platform === "darwin"
+    effectivePlatform === "darwin"
       ? [
           resolve(editorDir, "..", "..", "..", "PlaybackEngines"),
           resolve(editorDir, "..", "PlaybackEngines")

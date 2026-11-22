@@ -32,9 +32,10 @@
    - Inspect all four files in `samples/item-selection-slice/spec/`.
    - Persist the draft revision and approve the exact `rev-0001` + 4-artifact `snapshot_hash`:
      ```bash
-     factory spec approve --feature item-selection-state --revision rev-0001 --snapshot-hash <EXACT_SNAPSHOT_HASH> --actor <your-name>
+     factory spec approve --project <project-key> --feature item-selection-state --revision rev-0001 --hash <EXACT_SNAPSHOT_HASH> --actor <your-name>
      ```
 2. **Run Deterministic & Rule-Based Dispatch (`FCT-P1-09` + `FCT-P1-04` + `FCT-P1-08`):**
+   - Dispatch tasks sequentially via `factory run --project <project-key> --feature item-selection-state --revision rev-0001 --hash <EXACT_SNAPSHOT_HASH> --actor <your-name> --commit` (pass `--scene-job samples/item-selection-slice/scene-build-job.json` for `TASK-SCENE-001`):
    - `TASK-ASSET-001` routes via `ROUTE_ASSET_SCRIPT` (0 LLM tokens) -> verifies `item_icon.png` SHA-256 and imports via `FactoryBuilder.ImportAssets` (generating `.meta` via Unity `AssetDatabase`).
    - `TASK-CODE-001` routes via `ROUTE_CORE_COMPLEX_CODEX` -> single Codex session -> Roslyn + Unity batchmode compile -> guarded commit -> `Human Review`.
    - `TASK-CODE-002` routes via `ROUTE_SMALL_LOCAL_ANTIGRAVITY` -> single Antigravity MCP call on `ItemInteractionLabel.cs` -> Roslyn + Unity batchmode compile -> guarded commit -> `Human Review`.
@@ -50,9 +51,9 @@
 4. **Record Explicit Human Review Decision:**
    - Approve task/milestone:
      ```bash
-     factory review approve --task <TASK_ID> --attempt <ATTEMPT_ID> --actor <your-name> --note "Verified Play Mode item selection toggle"
+     factory review --project <project-key> --task <TASK_ID> --attempt <ATTEMPT_ID> --decision approve --actor <your-name> --note "Verified Play Mode item selection toggle"
      ```
    - Or request focused single-feedback rework (fresh stateless worker session):
      ```bash
-     factory review rework --task <TASK_ID> --attempt <ATTEMPT_ID> --actor <your-name> --feedback "<specific change requested>"
+     factory review --project <project-key> --task <TASK_ID> --attempt <ATTEMPT_ID> --decision rework --actor <your-name> --note "<specific change requested>"
      ```

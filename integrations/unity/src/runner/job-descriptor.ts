@@ -24,11 +24,13 @@ import {
   type SerializedBuildPrefabItem,
   type SerializedUnityAssetImportSetting,
   type SerializedUnitySceneNode,
+  type SerializedUnityScriptComponent,
   type UnityBuildTarget,
   type UnityBuilderOperation,
   type UnityBuiltinComponentType,
   type UnityPrimitiveType,
   type UnitySceneObjectSpec,
+  type UnityTextureCompressionName,
   type UnityVector3Spec,
   type VerifyEnvironmentJobInput
 } from "@game-factory/contracts";
@@ -37,6 +39,7 @@ import { UnityRunnerError } from "./errors.js";
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
+const CSHARP_TYPE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const MAX_SCENE_OBJECT_DEPTH = 16;
 const MAX_SCENE_NODES_PER_BUILD = 256;
 const MAX_ASSETS_PER_IMPORT_JOB = 256;
@@ -77,7 +80,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function validateUnityAssetRelativePath(
   rawPath: string,
   options: {
-    readonly requiredExtension?: ".unity" | ".prefab";
+    readonly requiredExtension?: ".unity" | ".prefab" | ".cs";
     readonly disallowMeta?: boolean;
   } = {}
 ): string {
@@ -254,8 +257,74 @@ function validateVector3(
   return { present: true, value: { x: vec.x, y: vec.y, z: vec.z } };
 }
 
+function validateProjectScriptComponent(
+  rawScriptPath: string,
+  rawTypeName: string | undefined,
+  nodeName: string,
+  canonicalProjectRoot?: string
+): SerializedUnityScriptComponent {
+  const scriptPath = validateUnityAssetRelativePath(rawScriptPath, {
+    requiredExtension: ".cs",
+    disallowMeta: true
+  });
+  const segments = scriptPath.split("/");
+  if (segments.length < 3 || segments[0] !== "Assets" || segments[1] !== "Scripts") {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      `Project script component "${scriptPath}" on GameObject "${nodeName}" must reside strictly under "Assets/Scripts/".`,
+      { invalidPaths: [scriptPath] }
+    );
+  }
+  if (segments.some((seg) => seg.toLowerCase() === "editor")) {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      `Editor script "${scriptPath}" cannot be attached as a runtime scene/prefab component on GameObject "${nodeName}".`,
+      { invalidPaths: [scriptPath] }
+    );
+  }
+
+  let typeName = "";
+  if (rawTypeName !== undefined && rawTypeName.trim().length > 0) {
+    const trimmed = rawTypeName.trim();
+    if (!CSHARP_TYPE_NAME_PATTERN.test(trimmed)) {
+      throw new UnityRunnerError(
+        "UNITY_JOB_INVALID",
+        "FAIL",
+        `Invalid C# script typeName "${rawTypeName}" on GameObject "${nodeName}".`,
+        { invalidPaths: [scriptPath] }
+      );
+    }
+    typeName = trimmed;
+  }
+
+  if (canonicalProjectRoot !== undefined) {
+    const diskCheck = inspectRelativePathInCanonicalRoot(canonicalProjectRoot, scriptPath);
+    if (!diskCheck.safe) {
+      throw new UnityRunnerError(
+        "UNITY_JOB_INVALID",
+        "FAIL",
+        diskCheck.reason ?? `Unsafe script component path "${scriptPath}".`,
+        { invalidPaths: [scriptPath] }
+      );
+    }
+    if (!diskCheck.exists || diskCheck.leafKind !== "file") {
+      throw new UnityRunnerError(
+        "UNITY_JOB_INVALID",
+        "FAIL",
+        `Project script component "${scriptPath}" on GameObject "${nodeName}" does not exist on disk in Unity project "${canonicalProjectRoot}".`,
+        { invalidPaths: [scriptPath] }
+      );
+    }
+  }
+
+  return { scriptPath, typeName };
+}
+
 function flattenSceneObjects(
-  roots: readonly UnitySceneObjectSpec[]
+  roots: readonly UnitySceneObjectSpec[],
+  canonicalProjectRoot?: string
 ): readonly SerializedUnitySceneNode[] {
   const flattened: SerializedUnitySceneNode[] = [];
 
@@ -311,11 +380,27 @@ function flattenSceneObjects(
         throw new UnityRunnerError(
           "UNITY_JOB_INVALID",
           "FAIL",
-          `Unsupported built-in component "${String(comp)}" on GameObject "${name}".`
+          `Unsupported built-in component "${String(comp)}" on GameObject "${name}". Custom project scripts must be declared via scriptComponents with an Assets/Scripts/.../*.cs scriptPath.`
         );
       }
       if (!components.includes(comp)) {
         components.push(comp);
+      }
+    }
+
+    const scriptComponents: SerializedUnityScriptComponent[] = [];
+    const seenScriptPaths = new Set<string>();
+    for (const sc of spec.scriptComponents ?? []) {
+      const validatedScript = validateProjectScriptComponent(
+        sc.scriptPath,
+        sc.typeName,
+        name,
+        canonicalProjectRoot
+      );
+      const key = normalizePathKey(validatedScript.scriptPath);
+      if (!seenScriptPaths.has(key)) {
+        seenScriptPaths.add(key);
+        scriptComponents.push(validatedScript);
       }
     }
 
@@ -340,7 +425,8 @@ function flattenSceneObjects(
       rotationEuler: rot.value,
       hasScale: scl.present,
       scale: scl.value,
-      components
+      components,
+      scriptComponents
     });
 
     for (const child of spec.children ?? []) {
@@ -513,9 +599,9 @@ export function buildImportAssetsJobDescriptor(input: {
       pixelsPerUnit = setting.pixelsPerUnit;
     }
 
-    let compression = "";
+    let compression: UnityTextureCompressionName | "" = "";
     if (setting.compression !== undefined) {
-      const comp = setting.compression.trim();
+      const comp = String(setting.compression).trim();
       const matched = UNITY_TEXTURE_COMPRESSIONS.find(
         (v) => v.toLowerCase() === comp.toLowerCase()
       );
@@ -523,7 +609,7 @@ export function buildImportAssetsJobDescriptor(input: {
         throw new UnityRunnerError(
           "UNITY_JOB_INVALID",
           "FAIL",
-          `Unsupported texture compression "${setting.compression}" for "${validatedSettingPath}" (allowed: ${UNITY_TEXTURE_COMPRESSIONS.join(", ")}).`,
+          `Unsupported Unity texture compression "${String(setting.compression)}" for "${validatedSettingPath}" (allowed: ${UNITY_TEXTURE_COMPRESSIONS.join(", ")}). Translate manifest values (none|low|normal|high) via mapManifestTextureCompressionToUnity first.`,
           { invalidPaths: [validatedSettingPath] }
         );
       }
@@ -634,7 +720,7 @@ export function buildSceneJobDescriptor(input: {
     );
   }
 
-  const nodes = flattenSceneObjects(input.payload.objects ?? []);
+  const nodes = flattenSceneObjects(input.payload.objects ?? [], input.canonicalProjectRoot);
 
   return {
     schemaVersion: UNITY_BUILDER_JOB_SCHEMA_VERSION,
@@ -721,7 +807,7 @@ export function buildPrefabsJobDescriptor(input: {
       );
     }
 
-    const nodes = flattenSceneObjects([item.rootObject]);
+    const nodes = flattenSceneObjects([item.rootObject], input.canonicalProjectRoot);
     serializedPrefabs.push({
       prefabPath,
       allowOverwrite,

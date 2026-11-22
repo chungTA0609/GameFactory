@@ -46,6 +46,9 @@ export const UNITY_IMPORTERS = [
 ] as const;
 export type UnityImporterKind = (typeof UNITY_IMPORTERS)[number];
 
+export const ASSET_TEXTURE_COMPRESSIONS = ["none", "low", "normal", "high"] as const;
+export type AssetTextureCompression = (typeof ASSET_TEXTURE_COMPRESSIONS)[number];
+
 const FILTER_MODES = ["point", "bilinear", "trilinear"] as const;
 const AUDIO_LOAD_TYPES = [
   "decompress_on_load",
@@ -88,7 +91,7 @@ export interface AssetImportConfig {
   readonly importer: UnityImporterKind;
   readonly texture_type?: string;
   readonly pixels_per_unit?: number;
-  readonly compression?: string;
+  readonly compression?: AssetTextureCompression;
   readonly filter_mode?: (typeof FILTER_MODES)[number];
   readonly generate_mipmaps?: boolean;
   readonly audio_load_type?: (typeof AUDIO_LOAD_TYPES)[number];
@@ -556,21 +559,22 @@ export function validateAssetManifestDocument(
         }
       }
 
-      let compression: string | undefined;
+      let compression: AssetTextureCompression | undefined;
       if (rawImport["compression"] !== undefined) {
+        const comp = rawImport["compression"];
         if (
-          typeof rawImport["compression"] !== "string" ||
-          rawImport["compression"].trim().length === 0
+          typeof comp !== "string" ||
+          !(ASSET_TEXTURE_COMPRESSIONS as readonly string[]).includes(comp)
         ) {
           diagnostics.push(
             createDiagnostic(
               "CTR_INVALID_VALUE",
               `${pathPrefix}.import_config.compression`,
-              "compression must be a non-empty string."
+              `compression must be one of: ${ASSET_TEXTURE_COMPRESSIONS.join(", ")}.`
             )
           );
         } else {
-          compression = rawImport["compression"].trim();
+          compression = comp as AssetTextureCompression;
         }
       }
 

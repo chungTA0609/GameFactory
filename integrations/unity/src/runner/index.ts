@@ -66,6 +66,11 @@ export {
 } from "./ios-build.js";
 
 export {
+  createUnityEngineAdapterBoundary,
+  UNITY_ENGINE_IDENTITY
+} from "./engine-adapter.js";
+
+export {
   DefaultUnityProcessRunner,
   DefaultWindowsUnityProcessDetector
 } from "./process-runner.js";

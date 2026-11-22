@@ -18,6 +18,7 @@
   "dependencies": {
     "@game-factory/contracts": "workspace:*",
     "@game-factory/core": "workspace:*",
+    "@game-factory/integration-assets": "workspace:*",
     "@game-factory/integration-unity": "workspace:*",
     "@game-factory/worker": "workspace:*"
   },

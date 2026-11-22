@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import {
+  mapManifestTextureCompressionToUnity,
   validateAssetManifestDocument,
   type AssetManifestItem,
   type UnityAssetImportOutcome,
@@ -48,7 +49,9 @@ function mapImportConfigToUnitySetting(
     importer: cfg.importer,
     ...(cfg.texture_type !== undefined ? { textureType: cfg.texture_type } : {}),
     ...(cfg.pixels_per_unit !== undefined ? { pixelsPerUnit: cfg.pixels_per_unit } : {}),
-    ...(cfg.compression !== undefined ? { compression: cfg.compression } : {}),
+    ...(cfg.compression !== undefined
+      ? { compression: mapManifestTextureCompressionToUnity(cfg.compression) }
+      : {}),
     ...(cfg.filter_mode !== undefined ? { filterMode: cfg.filter_mode } : {}),
     ...(cfg.generate_mipmaps !== undefined ? { generateMipmaps: cfg.generate_mipmaps } : {}),
     ...(cfg.audio_load_type !== undefined ? { audioLoadType: cfg.audio_load_type } : {})
@@ -633,7 +636,9 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
           }
         }
 
+        let scriptApiAttemptStartedAt: number | null = null;
         if (acquired === undefined) {
+          scriptApiAttemptStartedAt = Date.now();
           acquired = await this.#sourceResolver.acquireRawAsset({
             projectId: input.projectId,
             featureId: input.featureId,
@@ -644,6 +649,33 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
             asset,
             ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
           });
+
+          if (asset.source.kind === "script_api" && this.#deps.usageRecorder !== undefined) {
+            try {
+              await this.#deps.usageRecorder.recordAssetApiUsage({
+                projectId: input.projectId,
+                featureRecordId: input.featureRecordId,
+                specRevisionId: input.specRevisionId,
+                taskId: input.taskId,
+                attemptId: input.attemptId,
+                assetId: asset.id,
+                provider:
+                  acquired.providerCost?.billedProvider ??
+                  acquired.provider ??
+                  asset.source.provider ??
+                  "script_api",
+                toolName: "asset_pipeline.script_api",
+                executionStatus: "succeeded",
+                estimatedCostUsd: acquired.providerCost?.reportedUsd ?? null,
+                durationMs: Math.max(0, Date.now() - scriptApiAttemptStartedAt),
+                idempotencyKey: `asset_api:${input.attemptId}:${asset.id}:${acquired.sha256.slice(0, 12)}`
+              });
+            } catch (usageErr) {
+              recoveryHints.push(
+                `Warning: failed to persist asset_api usage telemetry for "${asset.id}": ${usageErr instanceof Error ? usageErr.message : "unknown error"}`
+              );
+            }
+          }
 
           if (this.#cache !== undefined) {
             await this.#cache.putVerifiedBlob({
@@ -745,6 +777,44 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
           firstFailureErrorCode = err.code;
           firstFailureStatus = err.status === "BLOCKED" ? "BLOCKED" : "FAIL";
           firstFailureMessage = err.message;
+        }
+
+        if (
+          asset.source.kind === "script_api" &&
+          cacheDecision !== "hit" &&
+          this.#deps.usageRecorder !== undefined
+        ) {
+          const isUnconfiguredBlock =
+            err.code === "ASSET_PROVIDER_UNAVAILABLE" && err.status === "BLOCKED";
+          const executionStatus = isUnconfiguredBlock
+            ? "blocked"
+            : err.status === "BLOCKED"
+              ? "failed_non_billable"
+              : "failed_billable";
+          try {
+            await this.#deps.usageRecorder.recordAssetApiUsage({
+              projectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              taskId: input.taskId,
+              attemptId: input.attemptId,
+              assetId: asset.id,
+              provider:
+                acquired?.providerCost?.billedProvider ??
+                acquired?.provider ??
+                asset.source.provider ??
+                "script_api",
+              toolName: "asset_pipeline.script_api",
+              executionStatus,
+              estimatedCostUsd: acquired?.providerCost?.reportedUsd ?? null,
+              durationMs: 0,
+              idempotencyKey: `asset_api:${input.attemptId}:${asset.id}:${executionStatus}:${err.code}`
+            });
+          } catch (usageErr) {
+            recoveryHints.push(
+              `Warning: failed to persist failed asset_api usage telemetry for "${asset.id}": ${usageErr instanceof Error ? usageErr.message : "unknown error"}`
+            );
+          }
         }
 
         outcomes.push({

@@ -5,12 +5,13 @@
   "buildScene": {
     "scenePath": "Assets/Scenes/ItemSelectionSlice.unity",
     "allowOverwrite": true,
-    "setup": "default_game_objects",
+    "setup": "default_camera_and_light",
     "nodes": [
       {
         "name": "SelectableItemCube",
         "parentIndex": -1,
         "active": true,
+        "tag": "",
         "primitiveType": "Cube",
         "hasPosition": true,
         "position": { "x": 0, "y": 0, "z": 0 },
@@ -18,29 +19,47 @@
         "hasScale": true,
         "scale": { "x": 1.2, "y": 1.2, "z": 1.2 },
         "components": [
-          "GameFactory.ItemSelection.SelectableItem"
+          "BoxCollider"
+        ],
+        "scriptComponents": [
+          {
+            "scriptPath": "Assets/Scripts/ItemSelection/SelectableItem.cs",
+            "typeName": "GameFactory.ItemSelection.SelectableItem"
+          }
         ]
       },
       {
         "name": "ItemInteractionStateUI",
         "parentIndex": -1,
         "active": true,
+        "tag": "",
+        "primitiveType": "",
         "hasPosition": false,
         "hasRotationEuler": false,
         "hasScale": false,
-        "components": [
-          "GameFactory.ItemSelection.ItemInteractionLabel"
+        "components": [],
+        "scriptComponents": [
+          {
+            "scriptPath": "Assets/Scripts/ItemSelection/ItemInteractionLabel.cs",
+            "typeName": "GameFactory.ItemSelection.ItemInteractionLabel"
+          }
         ]
       },
       {
         "name": "ItemSelectionController",
         "parentIndex": -1,
         "active": true,
+        "tag": "",
+        "primitiveType": "",
         "hasPosition": false,
         "hasRotationEuler": false,
         "hasScale": false,
-        "components": [
-          "GameFactory.ItemSelection.ItemSelectionController"
+        "components": [],
+        "scriptComponents": [
+          {
+            "scriptPath": "Assets/Scripts/ItemSelection/ItemSelectionController.cs",
+            "typeName": "GameFactory.ItemSelection.ItemSelectionController"
+          }
         ]
       }
     ]

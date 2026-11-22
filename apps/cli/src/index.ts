@@ -4,6 +4,7 @@ import {
   type ModuleBoundary
 } from "@game-factory/contracts";
 import { getControlPlaneBoundaryInfo } from "@game-factory/core";
+import { getAssetsIntegrationBoundaryInfo } from "@game-factory/integration-assets";
 import { getUnityIntegrationBoundaryInfo } from "@game-factory/integration-unity";
 import { getWorkerBoundaryInfo } from "@game-factory/worker";
 import {
@@ -22,20 +23,35 @@ import {
   handleArtifactsListCommand,
   handleArtifactsShowCommand,
   handleBuildsListCommand,
+  handleCostsCommand,
   handleDbMigrateCommand,
   handleDoctorCommand,
   handleProjectInitCommand,
+  handleReleaseApproveCommand,
+  handleReleaseSignCommand,
   handleReleaseStatusCommand,
   handleReviewChecklistCommand,
   handleReviewCommand,
   handleReviewHistoryCommand,
   handleRunDeterministicCommand,
+  handleRunNextCommand,
+  handleSchedulerStatusCommand,
   handleSpecApproveCommand,
+  handleSpecGenerateCommand,
   handleSpecInspectCommand,
   handleSpecRejectCommand,
   handleTasksImportCommand,
-  handleTasksListOrStatusCommand
+  handleTasksListOrStatusCommand,
+  handleUsageCommand
 } from "./commands.js";
+
+export {
+  createProductionFactoryRuntime,
+  HttpFeatureSpecLlmClient,
+  type CreateProductionRuntimeOptions,
+  type HttpFeatureSpecLlmClientOptions,
+  type ProductionFactoryRuntime
+} from "./composition/index.js";
 
 export {
   parseBridgeCommandLine,
@@ -81,12 +97,14 @@ export function listWorkspaceBoundaries(): readonly ModuleBoundary[] {
   const controlPlane = getControlPlaneBoundaryInfo();
   const worker = getWorkerBoundaryInfo();
   const unity = getUnityIntegrationBoundaryInfo();
+  const assets = getAssetsIntegrationBoundaryInfo();
 
   return [
     CONTRACTS_BOUNDARY,
     controlPlane.boundary,
     worker.boundary,
     unity.boundary,
+    assets.boundary,
     CLI_BOUNDARY
   ];
 }
@@ -106,10 +124,12 @@ function formatHelp(): string {
     "  factory tasks import [options]      Validate and import a runtime feature spec bundle (GDD, TECH_SPEC, ASSET_MANIFEST, TASKS.json)",
     "  factory tasks list [options]        List persisted tasks and states for a feature revision",
     "  factory status [options]            Show feature approval, tasks, active leases, and completion blockers",
+    "  factory spec generate [options]     Generate immutable DRAFT 4-artifact spec via configured strong LLM (never self-approves)",
     "  factory spec inspect [options]      Inspect a draft/persisted immutable spec revision, 4-file hashes, and approval state",
     "  factory spec approve [options]      Record mandatory human approval bound to exact revision & snapshot hash",
     "  factory spec reject [options]       Record explicit human rejection with mandatory reason (blocks production, 0 LLM)",
-    "  factory run deterministic [options] Run a 0-LLM deterministic task through P0-08 guardrails & P0-12 static checks",
+    "  factory run [next] [options]        Dispatch & execute next ready task via deterministic rule-based router (Asset/CI/Antigravity/Codex)",
+    "  factory run deterministic [options] Dispatch & execute next 0-LLM deterministic task (Asset Pipeline / Android Build + Static Check)",
     "  factory review [options]            Record Human Review decision (approve | rework/reject --note | block --note)",
     "  factory review history [options]    Inspect immutable review, attempt, and audit history for a task",
     "  factory review checklist [options]  Show path/policy for human-readable Android manual QA checklist",
@@ -117,6 +137,11 @@ function formatHelp(): string {
     "  factory artifacts show [options]    Show full metadata & SHA-256 for a registered product artifact",
     "  factory builds list [options]       List internal/release build records for a feature",
     "  factory release status [options]    Read-only view of release signing & publishing approval status",
+    "  factory release approve [options]   Record immutable local human release decision bound to exact artifact SHA-256",
+    "  factory release sign [options]      Evaluate release signing gate & sign approved Android APK/AAB (fail-closed; never auto-publishes)",
+    "  factory costs [options]             Read-only LLM/Asset/Build cost & cache/retry report (0 LLM)",
+    "  factory usage [options]             List raw tool_usage_records for a feature (0 LLM)",
+    "  factory scheduler status [options]  Inspect multi-project concurrency and active/blocked slot leases",
     "",
     "See docs/cli-usage.md for full command flags and Windows PowerShell examples."
   ].join("\n");
@@ -149,7 +174,7 @@ function formatBoundaries(): string {
   lines.push(
     "",
     "Workspace globs (pnpm-workspace.yaml): apps/*, packages/*, integrations/*",
-    "Note: integrations/assets/ is reserved for FCT-P1-04."
+    "All 6 workspace packages (contracts, core, worker, integration-unity, integration-assets, cli) are wired via apps/cli/src/composition/."
   );
 
   return lines.join("\n");
@@ -197,6 +222,21 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   "tasks list": new Set(["help", "json", "config", "project", "feature", "revision"]),
   status: new Set(["help", "json", "config", "project", "feature", "revision"]),
+  "spec generate": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "title",
+    "revision",
+    "request",
+    "actor",
+    "output-dir",
+    "review-gate-mode",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
   "spec inspect": new Set([
     "help",
     "json",
@@ -253,6 +293,38 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "guardrail-policy",
     "idempotency-key"
   ]),
+  run: new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "commit",
+    "dry-run",
+    "format",
+    "scene-job",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
+  "run next": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "commit",
+    "dry-run",
+    "format",
+    "scene-job",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
   "run deterministic": new Set([
     "help",
     "json",
@@ -264,6 +336,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "actor",
     "commit",
     "dry-run",
+    "format",
     "guardrails-policy",
     "guardrail-policy"
   ]),
@@ -271,6 +344,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "help",
     "json",
     "config",
+    "project",
     "task",
     "attempt",
     "revision",
@@ -280,12 +354,39 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "review-note",
     "idempotency-key"
   ]),
-  "review history": new Set(["help", "json", "config", "task"]),
+  "review history": new Set(["help", "json", "config", "project", "task"]),
   "review checklist": new Set(["help", "json"]),
   "artifacts list": new Set(["help", "json", "config", "project", "feature", "type"]),
-  "artifacts show": new Set(["help", "json", "config", "artifact"]),
+  "artifacts show": new Set(["help", "json", "config", "project", "artifact"]),
   "builds list": new Set(["help", "json", "config", "project", "feature"]),
-  "release status": new Set(["help", "json", "config", "project", "feature"])
+  "release status": new Set(["help", "json", "config", "project", "feature"]),
+  "release approve": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "artifact",
+    "channel",
+    "actor",
+    "decision",
+    "note",
+    "idempotency-key"
+  ]),
+  "release sign": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "artifact",
+    "channel",
+    "actor",
+    "output"
+  ]),
+  costs: new Set(["help", "json", "config", "project", "feature", "breakdown", "pricing"]),
+  usage: new Set(["help", "json", "config", "project", "feature"]),
+  "scheduler status": new Set(["help", "json", "config", "project"])
 };
 
 function assertExactPositionalCount(
@@ -365,6 +466,16 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return await handleTasksListOrStatusCommand(parsed, true);
     }
 
+    if (cmd === "spec" && subcmd === "generate") {
+      assertExactPositionalCount(parsed, 2, "spec generate");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "spec generate",
+        COMMAND_ALLOWED_FLAGS["spec generate"]!
+      );
+      return await handleSpecGenerateCommand(parsed);
+    }
+
     if (cmd === "spec" && subcmd === "inspect") {
       assertExactPositionalCount(parsed, 2, "spec inspect");
       assertAllowedFlagsForCommand(parsed, "spec inspect", COMMAND_ALLOWED_FLAGS["spec inspect"]!);
@@ -391,6 +502,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         COMMAND_ALLOWED_FLAGS["run deterministic"]!
       );
       return await handleRunDeterministicCommand(parsed);
+    }
+
+    if (cmd === "run" && (subcmd === undefined || subcmd === "next")) {
+      const label = subcmd === "next" ? "run next" : "run";
+      assertExactPositionalCount(parsed, subcmd === "next" ? 2 : 1, label);
+      assertAllowedFlagsForCommand(parsed, label, COMMAND_ALLOWED_FLAGS[label]!);
+      return await handleRunNextCommand(parsed);
     }
 
     if (cmd === "review" && subcmd === "history") {
@@ -453,6 +571,44 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         COMMAND_ALLOWED_FLAGS["release status"]!
       );
       return await handleReleaseStatusCommand(parsed);
+    }
+
+    if (cmd === "release" && subcmd === "approve") {
+      assertExactPositionalCount(parsed, 2, "release approve");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "release approve",
+        COMMAND_ALLOWED_FLAGS["release approve"]!
+      );
+      return await handleReleaseApproveCommand(parsed);
+    }
+
+    if (cmd === "release" && subcmd === "sign") {
+      assertExactPositionalCount(parsed, 2, "release sign");
+      assertAllowedFlagsForCommand(parsed, "release sign", COMMAND_ALLOWED_FLAGS["release sign"]!);
+      return await handleReleaseSignCommand(parsed);
+    }
+
+    if (cmd === "costs") {
+      assertExactPositionalCount(parsed, 1, "costs");
+      assertAllowedFlagsForCommand(parsed, "costs", COMMAND_ALLOWED_FLAGS["costs"]!);
+      return await handleCostsCommand(parsed);
+    }
+
+    if (cmd === "usage") {
+      assertExactPositionalCount(parsed, 1, "usage");
+      assertAllowedFlagsForCommand(parsed, "usage", COMMAND_ALLOWED_FLAGS["usage"]!);
+      return await handleUsageCommand(parsed);
+    }
+
+    if (cmd === "scheduler" && subcmd === "status") {
+      assertExactPositionalCount(parsed, 2, "scheduler status");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "scheduler status",
+        COMMAND_ALLOWED_FLAGS["scheduler status"]!
+      );
+      return await handleSchedulerStatusCommand(parsed);
     }
 
     process.stderr.write(

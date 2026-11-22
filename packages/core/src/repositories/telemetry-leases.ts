@@ -608,4 +608,35 @@ export class AuditUsageLeaseRepository {
     );
     return result.rows.map(mapAuditRow);
   }
+
+  public async listAllHoldingLeases(
+    resourceType?: LeaseResourceType,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ResourceLeaseRecord[]> {
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      SELECT * FROM resource_leases
+      WHERE status IN ('active', 'recovery_blocked')
+        AND ($1::text IS NULL OR resource_type = $1::text)
+      ORDER BY project_id ASC, resource_key ASC, acquired_at ASC
+      `,
+      [resourceType ?? null]
+    );
+    return result.rows.map(mapLeaseRow);
+  }
+
+  public async listToolUsageByProject(
+    projectId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ToolUsageRecord[]> {
+    const result = await executor.query<ToolUsageRow>(
+      `
+      SELECT * FROM tool_usage_records
+      WHERE project_id = $1
+      ORDER BY recorded_at DESC
+      `,
+      [projectId]
+    );
+    return result.rows.map(mapUsageRow);
+  }
 }

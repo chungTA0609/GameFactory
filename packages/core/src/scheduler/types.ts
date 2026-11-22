@@ -129,6 +129,11 @@ export interface EvaluateDagScheduleInput {
 export interface SchedulerOptions {
   /** Number of fixed Unity/worktree slots. MVP working default is 1 (max 2 per ADR-07). */
   readonly maxConcurrency?: number;
+  /**
+   * Optional global active/holding lease ceiling across ALL projects in PostgreSQL (FCR-004).
+   * Enforced atomically via transaction-scoped `pg_advisory_xact_lock` inside the claim transaction.
+   */
+  readonly globalMaxConcurrency?: number;
   /** Explicit slot IDs (defaults to ["slot-1"] for concurrency=1). */
   readonly slotIds?: readonly string[];
   /** Resource type locked per slot (defaults to "unity_editor"). */

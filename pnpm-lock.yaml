@@ -190,6 +190,9 @@ importers:
       '@game-factory/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@game-factory/integration-assets':
+        specifier: workspace:*
+        version: link:../../integrations/assets
       '@game-factory/integration-unity':
         specifier: workspace:*
         version: link:../../integrations/unity

@@ -33,7 +33,8 @@ export const BOOLEAN_CLI_FLAGS: ReadonlySet<string> = new Set([
   "json",
   "skip-db",
   "dry-run",
-  "commit"
+  "commit",
+  "breakdown"
 ]);
 
 /** Known value-taking CLI options across P0/P1 commands (including documented aliases). */
@@ -71,7 +72,12 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "artifact",
   "type",
   "channel",
-  "format"
+  "format",
+  "pricing",
+  "request",
+  "output-dir",
+  "scene-job",
+  "output"
 ]);
 
 export const SHORT_BOOLEAN_CLI_ALIASES: ReadonlyMap<string, string> = new Map([

@@ -126,6 +126,26 @@ export class ProjectFeatureRepository {
     return result.rows[0] !== undefined ? mapProjectRow(result.rows[0]) : undefined;
   }
 
+  public async listProjects(
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly ProjectRecord[]> {
+    const result = await executor.query<ProjectRow>(
+      "SELECT * FROM projects ORDER BY created_at ASC"
+    );
+    return result.rows.map(mapProjectRow);
+  }
+
+  public async listFeaturesByProject(
+    projectId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly FeatureRecord[]> {
+    const result = await executor.query<FeatureRow>(
+      "SELECT * FROM features WHERE project_id = $1 ORDER BY created_at DESC",
+      [projectId]
+    );
+    return result.rows.map(mapFeatureRow);
+  }
+
   public async createFeature(
     input: CreateFeatureInput,
     executor: SqlExecutor = this.#db

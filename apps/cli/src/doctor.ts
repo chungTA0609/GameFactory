@@ -84,7 +84,8 @@ const MANDATORY_SCHEMA_MIGRATIONS = [
   "0002_lease_fencing_and_recovery",
   "0003_nullable_usage_metrics",
   "0004_spec_revision_governance",
-  "0005_artifacts_and_release_gates"
+  "0005_artifacts_and_release_gates",
+  "0006_scoped_leases_and_release_integrity"
 ] as const;
 
 const MCP_SUPPORTED_PROTOCOL_VERSION = "2024-11-05";
@@ -2554,9 +2555,20 @@ export async function runFactoryDoctor(options: RunDoctorOptions = {}): Promise<
   const transport = config?.providers.antigravity.bridgeTransport ?? "stdio";
   const bridgeEndpoint =
     config?.providers.antigravity.bridgeEndpoint ?? env["FACTORY_ANTIGRAVITY_BRIDGE_ENDPOINT"];
+  const configuredStdioStructured: StructuredStdioCommand | undefined =
+    config?.providers.antigravity.bridgeCommand !== undefined &&
+    config.providers.antigravity.bridgeArgs !== undefined
+      ? {
+          executable: config.providers.antigravity.bridgeCommand,
+          args: config.providers.antigravity.bridgeArgs
+        }
+      : undefined;
   const stdioCmd =
-    options.antigravityStdioCommand ?? env["FACTORY_ANTIGRAVITY_BRIDGE_CMD"];
-  const structuredStdio = options.antigravityStdioCommandArgs;
+    options.antigravityStdioCommand ??
+    (configuredStdioStructured === undefined ? config?.providers.antigravity.bridgeCommand : undefined) ??
+    env["FACTORY_ANTIGRAVITY_BRIDGE_COMMAND"] ??
+    env["FACTORY_ANTIGRAVITY_BRIDGE_CMD"];
+  const structuredStdio = options.antigravityStdioCommandArgs ?? configuredStdioStructured;
 
   // Resolve configured authTokenSecretRef mandatorily whenever present (NEVER downgrade to unauthenticated).
   const mcpKnownSecrets: (RedactedSecret | string)[] = [];

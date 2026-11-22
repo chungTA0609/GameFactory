@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DETERMINISTIC_HANDLERS,
   LLM_HANDLERS,
@@ -35,6 +36,13 @@ const ALL_KNOWN_TASK_HANDLERS: ReadonlySet<string> = new Set([
   ...DETERMINISTIC_HANDLERS,
   ...LLM_HANDLERS
 ]);
+
+function globalConcurrencyAdvisoryLockKey(resourceType: LeaseResourceType): string {
+  const digest = createHash("sha256")
+    .update(`game-factory:global-concurrency:${resourceType}`)
+    .digest();
+  return digest.readBigInt64BE(0).toString();
+}
 
 interface NormalizedHandlerFilter {
   readonly list: readonly TaskHandler[];
@@ -120,6 +128,7 @@ export class DagScheduler {
   readonly #workflow: WorkflowEngine;
   readonly #leaseManager: ResourceLeaseManager;
   readonly #slotIds: readonly string[];
+  readonly #globalMaxConcurrency: number | undefined;
   readonly #slotResourceType: LeaseResourceType;
   readonly #defaultLeaseTtlMs: number;
 
@@ -134,6 +143,17 @@ export class DagScheduler {
     this.#workflow = workflow;
     this.#leaseManager = new ResourceLeaseManager(db, repos);
     this.#slotIds = resolveSlotIds(options);
+    if (options.globalMaxConcurrency !== undefined) {
+      if (!Number.isInteger(options.globalMaxConcurrency) || options.globalMaxConcurrency < 1) {
+        throw new SchedulerError(
+          "SCH_INVALID_CONCURRENCY",
+          `Scheduler globalMaxConcurrency must be a positive integer (received ${String(options.globalMaxConcurrency)}).`
+        );
+      }
+      this.#globalMaxConcurrency = options.globalMaxConcurrency;
+    } else {
+      this.#globalMaxConcurrency = undefined;
+    }
     this.#slotResourceType = options.slotResourceType ?? DEFAULT_SLOT_RESOURCE_TYPE;
 
     const ttl = options.defaultLeaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
@@ -409,7 +429,8 @@ export class DagScheduler {
     const promotion = await this.promoteEligibleTasks(input);
     const evaluation = promotion.evaluation;
 
-    // 3. Inspect holding leases (both active and recovery_blocked) across configured slots.
+    // 3. Inspect holding leases (both active and recovery_blocked) across configured slots
+    //    and enforce global cross-project concurrency ceiling when configured (FCR-004).
     const holdingLeases = await this.#repos.telemetryLeases.listHoldingLeases(
       input.projectId,
       this.#slotResourceType
@@ -417,8 +438,23 @@ export class DagScheduler {
     const activeLeases = holdingLeases.filter((lease) => lease.status === "active");
     const blockedLeases = holdingLeases.filter((lease) => lease.status === "recovery_blocked");
 
-    const heldSlotKeys = new Set(holdingLeases.map((lease) => lease.resourceKey));
-    const freeSlotId = this.#slotIds.find((slotId) => !heldSlotKeys.has(slotId));
+    if (this.#globalMaxConcurrency !== undefined) {
+      const globalHolding = await this.#repos.telemetryLeases.listAllHoldingLeases(
+        this.#slotResourceType
+      );
+      if (globalHolding.length >= this.#globalMaxConcurrency) {
+        return {
+          status: "slots_busy",
+          reason: `Global concurrency ceiling reached across projects (${globalHolding.length}/${this.#globalMaxConcurrency} holding ${this.#slotResourceType} leases).`,
+          activeLeases: globalHolding.filter((lease) => lease.status === "active"),
+          promotedTaskIds: promotion.promotedTaskIds,
+          evaluation
+        };
+      }
+    }
+
+    const heldSlotIds = new Set(holdingLeases.map((lease) => lease.slotId));
+    const freeSlotId = this.#slotIds.find((slotId) => !heldSlotIds.has(slotId));
 
     if (freeSlotId === undefined) {
       if (blockedLeases.length > 0) {
@@ -514,8 +550,46 @@ export class DagScheduler {
     const leaseTtlMs = input.leaseTtlMs ?? this.#defaultLeaseTtlMs;
 
     try {
+      let globalCeilingBlocked: {
+        readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+        readonly count: number;
+      } | null = null;
+
       for (const candidateTask of eligibleReadyTasks) {
         const claimed = await this.#db.withTransaction(async (tx) => {
+          // Enforce atomic cross-project global concurrency ceiling via pg_advisory_xact_lock (FCR-004).
+          if (this.#globalMaxConcurrency !== undefined) {
+            await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
+              globalConcurrencyAdvisoryLockKey(this.#slotResourceType)
+            ]);
+            const globalHoldingInTx = await this.#repos.telemetryLeases.listAllHoldingLeases(
+              this.#slotResourceType,
+              tx
+            );
+            if (globalHoldingInTx.length >= this.#globalMaxConcurrency) {
+              globalCeilingBlocked = {
+                activeLeases: globalHoldingInTx.filter((lease) => lease.status === "active"),
+                count: globalHoldingInTx.length
+              };
+              return undefined;
+            }
+          }
+
+          // Re-verify per-project slot availability inside the claim transaction to prevent
+          // legacy unscoped and new scoped keys from double-holding the same (projectId, slotId).
+          const projectHoldingInTx = await this.#repos.telemetryLeases.listHoldingLeases(
+            input.projectId,
+            this.#slotResourceType,
+            tx
+          );
+          if (projectHoldingInTx.some((lease) => lease.slotId === freeSlotId)) {
+            throw new SchedulerError(
+              "SCH_SLOT_CONFLICT",
+              `Slot "${freeSlotId}" (${this.#slotResourceType}) is already held for project "${input.projectId}".`,
+              { projectId: input.projectId, slotId: freeSlotId, taskId: candidateTask.id }
+            );
+          }
+
           // Re-verify exact human approval, non-rejection, and active revision inside the
           // claim transaction (FOR SHARE) before locking the task and acquiring a slot lease,
           // closing the TOCTOU window against concurrent rejection or revision superseding.
@@ -611,6 +685,19 @@ export class DagScheduler {
         });
 
         if (claimed === undefined) {
+          if (globalCeilingBlocked !== null) {
+            const blockedInfo: {
+              readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+              readonly count: number;
+            } = globalCeilingBlocked;
+            return {
+              status: "slots_busy",
+              reason: `Global concurrency ceiling reached atomically across projects (${blockedInfo.count}/${this.#globalMaxConcurrency} holding ${this.#slotResourceType} leases).`,
+              activeLeases: blockedInfo.activeLeases,
+              promotedTaskIds: promotion.promotedTaskIds,
+              evaluation
+            };
+          }
           continue;
         }
 

@@ -122,6 +122,7 @@ export function mapPostgresError(
     if (
       constraint === "uq_resource_leases_one_active_per_resource" ||
       constraint === "uq_resource_leases_one_holding_per_resource" ||
+      constraint === "uq_resource_leases_one_holding_per_project_slot" ||
       constraint === "uq_resource_leases_monotonic_fencing"
     ) {
       return new RepositoryError(

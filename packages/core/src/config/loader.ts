@@ -22,7 +22,9 @@ import {
   BRIDGE_TRANSPORTS,
   CONFIG_PRECEDENCE,
   CONFIG_SCHEMA_VERSION,
+  REVIEW_GATE_MODES,
   TARGET_PLATFORMS,
+  type AssetsConfig,
   type BridgeTransport,
   type ConfigValidationStage,
   type ConfigValueSource,
@@ -30,6 +32,9 @@ import {
   type FactoryConfigOverrides,
   type LlmHandlerBudgetConfig,
   type LoadedFactoryConfig,
+  type MultiProjectEntryConfig,
+  type MultiProjectFactoryConfig,
+  type ReviewGateMode,
   type SecretRef,
   type TargetPlatform
 } from "./types.js";
@@ -66,7 +71,9 @@ const ALLOWED_ROOT_KEYS = new Set([
   "providers",
   "toolAllowlists",
   "reviewGate",
-  "signing"
+  "signing",
+  "assets",
+  "multiProject"
 ]);
 
 const ALLOWED_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
@@ -117,7 +124,17 @@ const ALLOWED_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
     "requireSpecApprovalBeforeProduction",
     "requireHumanReleaseApproval"
   ]),
-  signing: new Set(["android"])
+  signing: new Set(["android"]),
+  assets: new Set([
+    "localPackRoots",
+    "cacheRoot",
+    "maxAssetBytes",
+    "providerTimeoutMs",
+    "allowOverwriteExistingContent",
+    "remotePolicy",
+    "licensePolicy"
+  ]),
+  multiProject: new Set(["globalMaxConcurrency", "configPath", "projects"])
 };
 
 const ALLOWED_SSL_MODES = ["disable", "prefer", "require"] as const;
@@ -474,11 +491,79 @@ function buildEnvLayer(
   );
   setNested(
     out,
+    ["providers", "antigravity", "bridgeCommand"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BRIDGE_COMMAND") ??
+      parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BRIDGE_CMD")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "bridgeRoot"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BRIDGE_ROOT")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "modelPriority"],
+    parseOptionalEnvList(env, "FACTORY_ANTIGRAVITY_MODEL_PRIORITY")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "modelCooldownSeconds"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_ANTIGRAVITY_MODEL_COOLDOWN_SECONDS",
+      "providers.antigravity.modelCooldownSeconds",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "modelMaxRetries"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_ANTIGRAVITY_MODEL_MAX_RETRIES",
+      "providers.antigravity.modelMaxRetries",
+      issues
+    )
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "agyBinary"],
+    parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BINARY") ??
+      parseOptionalEnvString(env, "AGY_BINARY")
+  );
+  setNested(
+    out,
     ["providers", "antigravity", "promptCaching"],
     parseOptionalEnvBoolean(
       env,
       "FACTORY_ANTIGRAVITY_PROMPT_CACHING",
       "providers.antigravity.promptCaching",
+      issues
+    )
+  );
+
+  setNested(
+    out,
+    ["assets", "localPackRoots"],
+    parseOptionalEnvList(env, "FACTORY_ASSETS_LOCAL_PACK_ROOTS")
+  );
+  setNested(
+    out,
+    ["assets", "cacheRoot"],
+    parseOptionalEnvString(env, "FACTORY_ASSETS_CACHE_ROOT")
+  );
+  setNested(
+    out,
+    ["multiProject", "configPath"],
+    parseOptionalEnvString(env, "FACTORY_MULTI_PROJECT_CONFIG_PATH")
+  );
+  setNested(
+    out,
+    ["multiProject", "globalMaxConcurrency"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_GLOBAL_MAX_CONCURRENCY",
+      "multiProject.globalMaxConcurrency",
       issues
     )
   );
@@ -600,6 +685,73 @@ function readOptionalPositiveInt(
     return undefined;
   }
   return value;
+}
+
+function readOptionalNonNegativeInt(
+  obj: PlainObject | undefined,
+  key: string,
+  path: string,
+  issues: ConfigIssue[],
+  maxValue?: number
+): number | undefined {
+  if (obj === undefined || obj[key] === undefined || obj[key] === null) {
+    return undefined;
+  }
+  const value = obj[key];
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    (maxValue !== undefined && value > maxValue)
+  ) {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        path,
+        "global",
+        maxValue !== undefined
+          ? `Expected "${path}" to be an integer between 0 and ${maxValue}.`
+          : `Expected "${path}" to be a non-negative integer.`
+      )
+    );
+    return undefined;
+  }
+  return value;
+}
+
+function readOptionalStringArray(
+  obj: PlainObject | undefined,
+  key: string,
+  path: string,
+  issues: ConfigIssue[]
+): readonly string[] | undefined {
+  if (obj === undefined || obj[key] === undefined || obj[key] === null) {
+    return undefined;
+  }
+  const raw = obj[key];
+  if (!Array.isArray(raw)) {
+    issues.push(
+      createIssue("CFG_INVALID_TYPE", path, "global", `Expected "${path}" to be an array of strings.`)
+    );
+    return undefined;
+  }
+  const result: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (typeof item !== "string" || item.trim().length === 0) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          `${path}[${i}]`,
+          "global",
+          `Expected "${path}[${i}]" to be a non-empty string.`
+        )
+      );
+      continue;
+    }
+    result.push(item.trim());
+  }
+  return result;
 }
 
 function readOptionalBoolean(
@@ -1120,6 +1272,14 @@ function validateStageRequirements(
               'Missing required providers.antigravity.bridgeTransport ("stdio" | "http" | "sse").'
             )
           );
+        } else if (config.providers.antigravity.bridgeTransport === "stdio") {
+          const cmdIssue = validateRequiredNonPlaceholderString(
+            config.providers.antigravity.bridgeCommand,
+            "providers.antigravity.bridgeCommand",
+            stage,
+            "Antigravity stdio MCP bridge executable/command"
+          );
+          if (cmdIssue !== undefined) issues.push(cmdIssue);
         } else if (
           config.providers.antigravity.bridgeTransport === "http" ||
           config.providers.antigravity.bridgeTransport === "sse"
@@ -1282,6 +1442,8 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
   const toolAllowlistsObj = readSectionObject(merged, "toolAllowlists", issues);
   const reviewGateObj = readSectionObject(merged, "reviewGate", issues);
   const signingObj = readSectionObject(merged, "signing", issues);
+  const assetsObj = readSectionObject(merged, "assets", issues);
+  const multiProjectObj = readSectionObject(merged, "multiProject", issues);
 
   // Paths
   const mvpConcurrencyRaw = pathsObj?.["mvpConcurrency"];
@@ -1480,6 +1642,13 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
     "model",
     "bridgeTransport",
     "bridgeEndpoint",
+    "bridgeCommand",
+    "bridgeArgs",
+    "bridgeRoot",
+    "modelPriority",
+    "modelCooldownSeconds",
+    "modelMaxRetries",
+    "agyBinary",
     "authTokenSecretRef",
     "promptCaching"
   ]);
@@ -1586,6 +1755,363 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
       androidSigningObj = signingObj["android"];
     }
   }
+
+  // Assets pipeline (FCR-010)
+  let remotePolicyObj: PlainObject | undefined;
+  if (assetsObj?.["remotePolicy"] !== undefined && assetsObj["remotePolicy"] !== null) {
+    if (!isPlainObject(assetsObj["remotePolicy"])) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          "assets.remotePolicy",
+          "global",
+          "assets.remotePolicy must be an object."
+        )
+      );
+    } else {
+      checkUnknownKeys(
+        assetsObj["remotePolicy"],
+        new Set([
+          "allowedOrigins",
+          "allowedHosts",
+          "allowHttpsOnly",
+          "timeoutMs",
+          "maxBytes",
+          "maxRedirects",
+          "maxRetries"
+        ]),
+        "assets.remotePolicy",
+        issues
+      );
+      remotePolicyObj = assetsObj["remotePolicy"];
+    }
+  }
+
+  let licensePolicyObj: PlainObject | undefined;
+  if (assetsObj?.["licensePolicy"] !== undefined && assetsObj["licensePolicy"] !== null) {
+    if (!isPlainObject(assetsObj["licensePolicy"])) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          "assets.licensePolicy",
+          "global",
+          "assets.licensePolicy must be an object."
+        )
+      );
+    } else {
+      checkUnknownKeys(
+        assetsObj["licensePolicy"],
+        new Set(["approvedLicenses", "deniedLicenses"]),
+        "assets.licensePolicy",
+        issues
+      );
+      licensePolicyObj = assetsObj["licensePolicy"];
+    }
+  }
+
+  const assetsConfig: AssetsConfig = {
+    localPackRoots:
+      readOptionalStringArray(assetsObj, "localPackRoots", "assets.localPackRoots", issues) ?? [],
+    cacheRoot: readOptionalString(assetsObj, "cacheRoot", "assets.cacheRoot", issues),
+    maxAssetBytes: readOptionalPositiveInt(
+      assetsObj,
+      "maxAssetBytes",
+      "assets.maxAssetBytes",
+      issues
+    ),
+    providerTimeoutMs: readOptionalPositiveInt(
+      assetsObj,
+      "providerTimeoutMs",
+      "assets.providerTimeoutMs",
+      issues
+    ),
+    allowOverwriteExistingContent: readOptionalBoolean(
+      assetsObj,
+      "allowOverwriteExistingContent",
+      "assets.allowOverwriteExistingContent",
+      false,
+      issues
+    ),
+    remotePolicy: {
+      allowedOrigins:
+        readOptionalStringArray(
+          remotePolicyObj,
+          "allowedOrigins",
+          "assets.remotePolicy.allowedOrigins",
+          issues
+        ) ?? [],
+      allowedHosts:
+        readOptionalStringArray(
+          remotePolicyObj,
+          "allowedHosts",
+          "assets.remotePolicy.allowedHosts",
+          issues
+        ) ?? [],
+      allowHttpsOnly: readOptionalBoolean(
+        remotePolicyObj,
+        "allowHttpsOnly",
+        "assets.remotePolicy.allowHttpsOnly",
+        true,
+        issues
+      ),
+      timeoutMs: readOptionalPositiveInt(
+        remotePolicyObj,
+        "timeoutMs",
+        "assets.remotePolicy.timeoutMs",
+        issues
+      ),
+      maxBytes: readOptionalPositiveInt(
+        remotePolicyObj,
+        "maxBytes",
+        "assets.remotePolicy.maxBytes",
+        issues
+      ),
+      maxRedirects: readOptionalNonNegativeInt(
+        remotePolicyObj,
+        "maxRedirects",
+        "assets.remotePolicy.maxRedirects",
+        issues,
+        10
+      ),
+      maxRetries: readOptionalNonNegativeInt(
+        remotePolicyObj,
+        "maxRetries",
+        "assets.remotePolicy.maxRetries",
+        issues,
+        5
+      )
+    },
+    licensePolicy: {
+      approvedLicenses:
+        readOptionalStringArray(
+          licensePolicyObj,
+          "approvedLicenses",
+          "assets.licensePolicy.approvedLicenses",
+          issues
+        ) ?? [],
+      deniedLicenses:
+        readOptionalStringArray(
+          licensePolicyObj,
+          "deniedLicenses",
+          "assets.licensePolicy.deniedLicenses",
+          issues
+        ) ?? []
+    }
+  };
+
+  // Multi-project configuration (FCR-010, MVP single-project safe default: globalMaxConcurrency=1)
+  const globalMaxConcurrency =
+    readOptionalPositiveInt(
+      multiProjectObj,
+      "globalMaxConcurrency",
+      "multiProject.globalMaxConcurrency",
+      issues
+    ) ?? 1;
+  if (sources["multiProject.globalMaxConcurrency"] === undefined) {
+    sources["multiProject.globalMaxConcurrency"] = "working_default";
+  }
+
+  const parsedMultiProjects: MultiProjectEntryConfig[] = [];
+  if (multiProjectObj?.["projects"] !== undefined && multiProjectObj["projects"] !== null) {
+    const rawProjects = multiProjectObj["projects"];
+    if (!Array.isArray(rawProjects)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          "multiProject.projects",
+          "global",
+          "multiProject.projects must be an array of project entries."
+        )
+      );
+    } else {
+      const allowedProjectKeys = new Set([
+        "projectId",
+        "projectKey",
+        "displayName",
+        "engine",
+        "repoRoot",
+        "unityProjectRelativePath",
+        "worktreesRoot",
+        "artifactsRoot",
+        "baseBranch",
+        "featureBranchPattern",
+        "slotCount",
+        "maxConcurrency",
+        "unityEditorVersion",
+        "defaultReviewGateMode"
+      ]);
+      for (let i = 0; i < rawProjects.length; i += 1) {
+        const entry = rawProjects[i];
+        const prefix = `multiProject.projects[${i}]`;
+        if (!isPlainObject(entry)) {
+          issues.push(
+            createIssue("CFG_INVALID_TYPE", prefix, "global", `${prefix} must be an object.`)
+          );
+          continue;
+        }
+        checkUnknownKeys(entry, allowedProjectKeys, prefix, issues);
+        const projectId = readOptionalString(entry, "projectId", `${prefix}.projectId`, issues);
+        const projectKey = readOptionalString(entry, "projectKey", `${prefix}.projectKey`, issues);
+        const displayName = readOptionalString(
+          entry,
+          "displayName",
+          `${prefix}.displayName`,
+          issues
+        );
+        const engine = readOptionalString(entry, "engine", `${prefix}.engine`, issues);
+        const repoRoot = readOptionalString(entry, "repoRoot", `${prefix}.repoRoot`, issues);
+        const rawUnityRel = entry["unityProjectRelativePath"];
+        let unityProjectRelativePath = "";
+        if (rawUnityRel !== undefined && rawUnityRel !== null) {
+          if (typeof rawUnityRel !== "string") {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_TYPE",
+                `${prefix}.unityProjectRelativePath`,
+                "global",
+                `Expected "${prefix}.unityProjectRelativePath" to be a string.`
+              )
+            );
+          } else {
+            unityProjectRelativePath = rawUnityRel.trim();
+          }
+        }
+        const worktreesRoot = readOptionalString(
+          entry,
+          "worktreesRoot",
+          `${prefix}.worktreesRoot`,
+          issues
+        );
+        const artifactsRoot = readOptionalString(
+          entry,
+          "artifactsRoot",
+          `${prefix}.artifactsRoot`,
+          issues
+        );
+        const baseBranch =
+          readOptionalString(entry, "baseBranch", `${prefix}.baseBranch`, issues) ?? "main";
+        const featureBranchPattern = readOptionalString(
+          entry,
+          "featureBranchPattern",
+          `${prefix}.featureBranchPattern`,
+          issues
+        );
+        const unityEditorVersion = readOptionalString(
+          entry,
+          "unityEditorVersion",
+          `${prefix}.unityEditorVersion`,
+          issues
+        );
+
+        let slotCount: 1 | 2 = 1;
+        if (entry["slotCount"] !== undefined && entry["slotCount"] !== null) {
+          if (entry["slotCount"] !== 1 && entry["slotCount"] !== 2) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_VALUE",
+                `${prefix}.slotCount`,
+                "global",
+                `${prefix}.slotCount must be 1 or 2.`
+              )
+            );
+          } else {
+            slotCount = entry["slotCount"];
+          }
+        }
+
+        let maxConcurrency: 1 | 2 = 1;
+        if (entry["maxConcurrency"] !== undefined && entry["maxConcurrency"] !== null) {
+          if (entry["maxConcurrency"] !== 1 && entry["maxConcurrency"] !== 2) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_VALUE",
+                `${prefix}.maxConcurrency`,
+                "global",
+                `${prefix}.maxConcurrency must be 1 or 2.`
+              )
+            );
+          } else {
+            maxConcurrency = entry["maxConcurrency"];
+          }
+        }
+        if (maxConcurrency > slotCount) {
+          issues.push(
+            createIssue(
+              "CFG_INVALID_VALUE",
+              `${prefix}.maxConcurrency`,
+              "global",
+              `${prefix}.maxConcurrency (${maxConcurrency}) cannot exceed slotCount (${slotCount}).`
+            )
+          );
+        }
+
+        let defaultReviewGateMode: ReviewGateMode | undefined;
+        if (
+          entry["defaultReviewGateMode"] !== undefined &&
+          entry["defaultReviewGateMode"] !== null
+        ) {
+          const rawMode = entry["defaultReviewGateMode"];
+          if (
+            typeof rawMode !== "string" ||
+            !(REVIEW_GATE_MODES as readonly string[]).includes(rawMode)
+          ) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_VALUE",
+                `${prefix}.defaultReviewGateMode`,
+                "global",
+                `${prefix}.defaultReviewGateMode must be one of: ${REVIEW_GATE_MODES.join(", ")}.`
+              )
+            );
+          } else {
+            defaultReviewGateMode = rawMode as ReviewGateMode;
+          }
+        }
+
+        if (
+          projectId === undefined ||
+          projectKey === undefined ||
+          displayName === undefined ||
+          repoRoot === undefined ||
+          worktreesRoot === undefined ||
+          artifactsRoot === undefined
+        ) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              prefix,
+              "global",
+              `${prefix} requires projectId, projectKey, displayName, repoRoot, worktreesRoot, and artifactsRoot.`
+            )
+          );
+          continue;
+        }
+
+        parsedMultiProjects.push({
+          projectId,
+          projectKey,
+          displayName,
+          engine,
+          repoRoot,
+          unityProjectRelativePath,
+          worktreesRoot,
+          artifactsRoot,
+          baseBranch,
+          featureBranchPattern,
+          slotCount,
+          maxConcurrency,
+          unityEditorVersion,
+          defaultReviewGateMode
+        });
+      }
+    }
+  }
+
+  const multiProjectConfig: MultiProjectFactoryConfig = {
+    globalMaxConcurrency,
+    configPath: readOptionalString(multiProjectObj, "configPath", "multiProject.configPath", issues),
+    projects: parsedMultiProjects
+  };
 
   const config: FactoryConfig = {
     schemaVersion: CONFIG_SCHEMA_VERSION,
@@ -1747,6 +2273,49 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           "providers.antigravity.bridgeEndpoint",
           issues
         ),
+        bridgeCommand: readOptionalString(
+          antigravityProviderObj,
+          "bridgeCommand",
+          "providers.antigravity.bridgeCommand",
+          issues
+        ),
+        bridgeArgs: readOptionalStringArray(
+          antigravityProviderObj,
+          "bridgeArgs",
+          "providers.antigravity.bridgeArgs",
+          issues
+        ),
+        bridgeRoot: readOptionalString(
+          antigravityProviderObj,
+          "bridgeRoot",
+          "providers.antigravity.bridgeRoot",
+          issues
+        ),
+        modelPriority: readOptionalStringArray(
+          antigravityProviderObj,
+          "modelPriority",
+          "providers.antigravity.modelPriority",
+          issues
+        ),
+        modelCooldownSeconds: readOptionalNonNegativeInt(
+          antigravityProviderObj,
+          "modelCooldownSeconds",
+          "providers.antigravity.modelCooldownSeconds",
+          issues
+        ),
+        modelMaxRetries: readOptionalNonNegativeInt(
+          antigravityProviderObj,
+          "modelMaxRetries",
+          "providers.antigravity.modelMaxRetries",
+          issues,
+          5
+        ),
+        agyBinary: readOptionalString(
+          antigravityProviderObj,
+          "agyBinary",
+          "providers.antigravity.agyBinary",
+          issues
+        ),
         authTokenSecretRef: readOptionalSecretRef(
           antigravityProviderObj,
           "authTokenSecretRef",
@@ -1795,7 +2364,9 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           issues
         )
       }
-    }
+    },
+    assets: assetsConfig,
+    multiProject: multiProjectConfig
   };
 
   const secretStores =

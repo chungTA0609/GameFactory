@@ -1,0 +1,35 @@
+# Multi-Project Isolation & Concurrent Worktree Slots Policy Example (FCT-P3-01)
+# Safe defaults keep global_max_concurrency=1 and slot_count=1 (MVP single-project compatible).
+# Never share a mutable Unity Library/ directory across distinct projects or slots.
+schema_version: "1.0"
+global_max_concurrency: 1
+
+projects:
+  - project_id: "00000000-0000-4000-8000-000000000001"
+    project_key: "puzzle-mvp"
+    display_name: "Puzzle Mobile MVP"
+    engine: "unity"
+    repo_root: "D:\\Projects\\PuzzleMvp"
+    unity_project_relative_path: "unity"
+    worktrees_root: "D:\\FactoryWorktrees"
+    artifacts_root: "D:\\FactoryArtifacts"
+    base_branch: "main"
+    feature_branch_pattern: "feat/<feature-id>"
+    slot_count: 1
+    max_concurrency: 1
+    default_review_gate_mode: "per_task"
+
+  - project_id: "00000000-0000-4000-8000-000000000002"
+    project_key: "runner-prototype"
+    display_name: "Endless Runner Prototype"
+    engine: "unity"
+    repo_root: "D:\\Projects\\RunnerPrototype"
+    unity_project_relative_path: "unity"
+    worktrees_root: "D:\\FactoryWorktrees"
+    artifacts_root: "D:\\FactoryArtifacts"
+    base_branch: "main"
+    feature_branch_pattern: "feat/<feature-id>"
+    # Explicit opt-in to 2 isolated slots (slot-1 and slot-2 each own separate Library/ dirs):
+    slot_count: 2
+    max_concurrency: 2
+    default_review_gate_mode: "per_task"

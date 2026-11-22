@@ -1,8 +1,15 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { detectInlineSecretIssues } from "../config/secrets.js";
 import { GuardrailError } from "./errors.js";
 import type { GuardrailPolicyConfig, PatchPolicyThresholds } from "./types.js";
+
+export const DEFAULT_GUARDRAILS_POLICY_FILENAMES = [
+  "guardrails.policy.yaml",
+  "guardrails.policy.yml",
+  "guardrails.policy.json"
+] as const;
 
 /**
  * Mandatory non-overridable directory segments blocked across all worker tasks
@@ -349,4 +356,90 @@ export function loadGuardrailPolicyFromYaml(filePath: string): GuardrailPolicyCo
       : {}),
     ...(patchOverrides !== undefined ? { patchPolicy: patchOverrides } : {})
   });
+}
+
+export interface ResolveGuardrailPolicyOptions {
+  /** Highest precedence: explicit CLI --guardrails-policy path. */
+  readonly explicitPath?: string | undefined;
+  /** Candidate roots checked in order for default filenames (e.g. project repoRoot, cwd). */
+  readonly searchRoots?: readonly string[];
+  /** Environment map checked for FACTORY_GUARDRAILS_POLICY_PATH. Defaults to process.env. */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface ResolvedGuardrailPolicyResult {
+  readonly policy: GuardrailPolicyConfig;
+  readonly source: "explicit" | "env" | "discovered" | "default";
+  readonly resolvedPath: string | null;
+}
+
+/**
+ * Deterministically resolves and loads the active guardrail policy (FCR-006).
+ *
+ * Precedence:
+ * 1. Explicit CLI flag (`explicitPath`)
+ * 2. Environment variable (`FACTORY_GUARDRAILS_POLICY_PATH`)
+ * 3. Default file discovery (`guardrails.policy.yaml`, `guardrails.policy.yml`, `guardrails.policy.json`)
+ * 4. Built-in `DEFAULT_GUARDRAIL_POLICY`
+ *
+ * Fails closed on any unreadable, invalid, or secret-bearing policy file (never silently falls back).
+ */
+export function resolveAndLoadGuardrailPolicy(
+  options: ResolveGuardrailPolicyOptions = {}
+): ResolvedGuardrailPolicyResult {
+  const env = options.env ?? process.env;
+
+  const explicitTrimmed = options.explicitPath?.trim();
+  if (explicitTrimmed !== undefined && explicitTrimmed.length > 0) {
+    const resolvedPath = resolve(explicitTrimmed);
+    return {
+      policy: loadGuardrailPolicyFromYaml(resolvedPath),
+      source: "explicit",
+      resolvedPath
+    };
+  }
+
+  const envPath = env["FACTORY_GUARDRAILS_POLICY_PATH"]?.trim();
+  if (envPath !== undefined && envPath.length > 0) {
+    const resolvedPath = resolve(envPath);
+    return {
+      policy: loadGuardrailPolicyFromYaml(resolvedPath),
+      source: "env",
+      resolvedPath
+    };
+  }
+
+  const candidateRoots: string[] = [];
+  const seenRoots = new Set<string>();
+  for (const rawRoot of options.searchRoots ?? [process.cwd()]) {
+    const trimmed = rawRoot.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const resolvedRoot = resolve(trimmed);
+    const key = process.platform === "win32" ? resolvedRoot.toLowerCase() : resolvedRoot;
+    if (!seenRoots.has(key)) {
+      seenRoots.add(key);
+      candidateRoots.push(resolvedRoot);
+    }
+  }
+
+  for (const root of candidateRoots) {
+    for (const filename of DEFAULT_GUARDRAILS_POLICY_FILENAMES) {
+      const candidatePath = resolve(root, filename);
+      if (existsSync(candidatePath)) {
+        return {
+          policy: loadGuardrailPolicyFromYaml(candidatePath),
+          source: "discovered",
+          resolvedPath: candidatePath
+        };
+      }
+    }
+  }
+
+  return {
+    policy: DEFAULT_GUARDRAIL_POLICY,
+    source: "default",
+    resolvedPath: null
+  };
 }

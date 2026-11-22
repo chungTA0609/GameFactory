@@ -292,6 +292,25 @@ export interface AssetPipelineConfig {
   readonly deniedScopePrefixes?: readonly string[];
 }
 
+export interface AssetApiUsageRecordInput {
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly assetId: string;
+  readonly provider: string;
+  readonly toolName: string;
+  readonly executionStatus: "succeeded" | "failed_billable" | "failed_non_billable" | "blocked";
+  readonly estimatedCostUsd: number | null;
+  readonly durationMs: number;
+  readonly idempotencyKey: string;
+}
+
+export interface AssetUsageRecorder {
+  recordAssetApiUsage(record: AssetApiUsageRecordInput): Promise<void> | void;
+}
+
 export interface AssetPipelineDependencies {
   readonly manifestAuthorizer: ApprovedAssetManifestAuthorizer;
   readonly leaseAuthorizer: UnityLeaseAuthorizer;
@@ -300,6 +319,7 @@ export interface AssetPipelineDependencies {
   readonly secretResolver?: AssetSecretResolver;
   readonly generationProviders?: readonly AssetGenerationProviderAdapter[];
   readonly proceduralGenerators?: readonly ProceduralAssetGeneratorAdapter[];
+  readonly usageRecorder?: AssetUsageRecorder;
   readonly auditRecorder?: (event: AssetPipelineAuditEvent) => Promise<void> | void;
 }
 

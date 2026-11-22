@@ -1,0 +1,36 @@
+{
+  "schemaVersion": "1.0",
+  "pricingVersion": "example-unconfigured-v1",
+  "effectiveDate": "2026-01-01",
+  "currency": "USD",
+  "note": "Copy to pricing.policy.json and supply verified provider rates before estimating costs. Factory NEVER hard-codes model prices or fabricates local build infrastructure costs.",
+  "llmRates": [
+    {
+      "provider": "openai",
+      "model": "example-codex-model",
+      "inputUsdPerMillionTokens": 0,
+      "cachedInputUsdPerMillionTokens": 0,
+      "outputUsdPerMillionTokens": 0,
+      "cachedInputIsSubsetOfInput": true
+    }
+  ],
+  "assetApiRates": [
+    {
+      "provider": "example-asset-api",
+      "unitLabel": "image_generation",
+      "usdPerCall": 0
+    }
+  ],
+  "buildInfraRates": [
+    {
+      "buildTarget": "android",
+      "runnerType": "local",
+      "usdPerMinute": null
+    },
+    {
+      "buildTarget": "ios",
+      "runnerType": "hosted_ci",
+      "usdPerMinute": null
+    }
+  ]
+}

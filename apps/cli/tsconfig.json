@@ -10,6 +10,7 @@
     { "path": "../../packages/contracts" },
     { "path": "../../packages/core" },
     { "path": "../../packages/worker" },
-    { "path": "../../integrations/unity" }
+    { "path": "../../integrations/unity" },
+    { "path": "../../integrations/assets" }
   ]
 }

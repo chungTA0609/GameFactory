@@ -113,6 +113,18 @@ providers:
     provider: "<REPLACE_WITH_ANTIGRAVITY_PROVIDER>"
     model: "<REPLACE_WITH_ANTIGRAVITY_MODEL_ID>"
     bridgeTransport: "stdio"
+    # Required when bridgeTransport is "stdio" (executable path or full command string)
+    bridgeCommand: "<REPLACE_WITH_PYTHON_OR_BRIDGE_EXECUTABLE>"
+    # Recommended structured argument array for stdio transport (avoids shell parsing)
+    bridgeArgs:
+      - "<REPLACE_WITH_BRIDGE_SCRIPT_PATH>"
+    # Optional ordered model preference list forwarded via AGY_MODEL_PRIORITY
+    modelPriority: []
+    # Optional bounded retry cooldown (seconds) and per-model retries (0..5)
+    modelCooldownSeconds: 0
+    modelMaxRetries: 0
+    # Optional explicit agy CLI executable override (AGY_BINARY)
+    agyBinary: null
     # Required only when bridgeTransport is "http" or "sse"
     bridgeEndpoint: null
     # Optional SecretRef when the bridge requires bearer/auth token
@@ -155,3 +167,34 @@ signing:
     keystorePasswordSecretRef: "env:FACTORY_ANDROID_KEYSTORE_PASSWORD"
     keyAliasSecretRef: "env:FACTORY_ANDROID_KEY_ALIAS"
     keyPasswordSecretRef: "env:FACTORY_ANDROID_KEY_PASSWORD"
+
+assets:
+  # Authorized read-only root directories for `local_copy` assets (empty = fail-closed)
+  localPackRoots: []
+  # Optional local content-addressed raw asset & import-context cache directory
+  cacheRoot: null
+  # Optional maximum single raw asset size in bytes (defaults to 50 MiB in pipeline)
+  maxAssetBytes: 52428800
+  # Optional external generation provider timeout in milliseconds
+  providerTimeoutMs: 60000
+  # Keep false so colliding SHA-256 asset writes fail closed instead of silently overwriting
+  allowOverwriteExistingContent: false
+  remotePolicy:
+    # Explicit allowlists for remote asset downloads (empty = fail-closed)
+    allowedOrigins: []
+    allowedHosts: []
+    allowHttpsOnly: true
+    timeoutMs: 30000
+    maxBytes: 52428800
+    maxRedirects: 3
+    maxRetries: 2
+  licensePolicy:
+    approvedLicenses: []
+    deniedLicenses: []
+
+multiProject:
+  # Global active task ceiling across all registered projects (safe MVP default: 1)
+  globalMaxConcurrency: 1
+  # Optional path to external multi-project.config.yaml (alternative to inline projects[])
+  configPath: null
+  projects: []

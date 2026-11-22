@@ -3,6 +3,7 @@ import { basename, resolve } from "node:path";
 import type { ProcessTerminationKind } from "@game-factory/contracts";
 import type { UnityCliAdapter } from "./adapter.js";
 import { computeFileSha256, type ToolchainComponentStatus } from "./android-build.js";
+import { inspectInstalledUnityModules } from "./environment.js";
 import { DefaultUnityProcessRunner } from "./process-runner.js";
 import type {
   UnityCommandProcessRunner,
@@ -209,9 +210,14 @@ export async function inspectIosToolchain(
     reasons.push("Unity Editor for macOS is not installed or UNITY_EXECUTABLE_PATH is unset.");
   }
 
+  const iosModuleStatus = inspectInstalledUnityModules(
+    hasUnity ? unityExe!.trim() : null,
+    ["ios"],
+    hostPlatform
+  )[0];
   const iosModulePath =
-    hasUnity && existsSync(resolve(unityExe!.trim(), "..", "..", "PlaybackEngines", "iOSSupport"))
-      ? resolve(unityExe!.trim(), "..", "..", "PlaybackEngines", "iOSSupport")
+    iosModuleStatus !== undefined && iosModuleStatus.state === "installed_unverified_by_editor"
+      ? iosModuleStatus.evidencePath
       : null;
   components.push({
     component: "unity_ios_module",
@@ -220,8 +226,8 @@ export async function inspectIosToolchain(
     versionInfo: null,
     detail:
       iosModulePath !== null
-        ? "Unity iOS Build Support directory present (BuildPipeline.IsBuildTargetSupported verified at export time)."
-        : "Unity iOS Build Support module not found beside Unity Editor."
+        ? iosModuleStatus!.detail
+        : iosModuleStatus?.detail ?? "Unity iOS Build Support module not found beside Unity Editor."
   });
   if (iosModulePath === null) {
     reasons.push("Unity iOS Build Support module is missing.");

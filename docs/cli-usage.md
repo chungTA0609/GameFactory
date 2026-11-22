@@ -122,12 +122,23 @@ corepack pnpm run factory -- tasks list --config .\factory.config.yaml --project
 corepack pnpm run factory -- status --config .\factory.config.yaml --project my-mobile-game --feature market-stall-interaction --json
 ```
 
-### 8. Run a Zero-LLM Deterministic Task (`factory run deterministic`)
-Executes a single eligible deterministic (`asset_script` / `ci_build`) task for an approved spec revision. It **always invokes both `FCT-P0-08` scope/diff guardrails and the `FCT-P0-12` Static Check runner** (Roslyn precheck + authoritative Unity batchmode hook). If Unity validation is unavailable, it stops with exit code `2` (`BLOCKED`/`NOT_VERIFIED`) instead of fabricating a PASS.
+### 8. Dispatch & Execute Tasks (`factory run` / `factory run deterministic`)
+`factory run` (or `factory run next`) dispatches the next ready task through the deterministic 0-LLM `RuleBasedTaskDispatcher` to its configured production handler (`asset_script` -> Zero-LLM Asset Pipeline, `ci_build` -> Android Internal Build Pipeline, `antigravity` -> Stateless Antigravity MCP Worker, `codex` -> Stateless Codex SDK Worker). `factory run deterministic` restricts dispatch strictly to 0-LLM deterministic tasks (`asset_script` / `ci_build`).
 
 ```powershell
+# Generate a new immutable DRAFT 4-artifact spec via configured strong LLM (never self-approves):
+corepack pnpm run factory -- spec generate `
+  --config .\factory.config.yaml `
+  --project my-mobile-game `
+  --feature market-stall-interaction `
+  --title "Market Stall Interaction" `
+  --revision rev-001 `
+  --request "Player taps market stall to inspect and select an item." `
+  --actor lead-dev `
+  --output-dir .\specs\market-stall-interaction\rev-001
+
 # Read-only schedule inspection:
-corepack pnpm run factory -- run deterministic `
+corepack pnpm run factory -- run `
   --config .\factory.config.yaml `
   --project my-mobile-game `
   --feature market-stall-interaction `
@@ -136,23 +147,36 @@ corepack pnpm run factory -- run deterministic `
   --actor operator `
   --dry-run
 
-# Execute through guardrails & static checks (add --commit to commit verified changes after Static Check PASS):
+# Dispatch & execute the next eligible task (add --commit to commit after Static Check PASS;
+# add --scene-job .\samples\item-selection-slice\scene-build-job.json for Unity scene tasks):
+corepack pnpm run factory -- run `
+  --config .\factory.config.yaml `
+  --project my-mobile-game `
+  --feature market-stall-interaction `
+  --revision rev-001 `
+  --hash <64-hex-snapshot-hash> `
+  --actor operator `
+  --commit
+
+# Dispatch only 0-LLM deterministic tasks (asset_script / ci_build):
 corepack pnpm run factory -- run deterministic `
   --config .\factory.config.yaml `
   --project my-mobile-game `
   --feature market-stall-interaction `
   --revision rev-001 `
   --hash <64-hex-snapshot-hash> `
-  --actor operator
+  --actor operator `
+  --commit
 ```
 
-### 9. Minimal P0 Human Review (`factory review`)
-Implements only the minimal P0 review transitions (`approve`, `rework`, `block`); the full rework audit UI and Android manual QA checklist belong to `FCT-P2-02`.
+### 9. Human Review & Project-Scoped Artifact Inspection (`factory review` / `factory release`)
+In multi-project databases, `--project <key>` is required on `review`, `review history`, and `artifacts show` to enforce cross-project isolation (optional only in single-project databases).
 
 ```powershell
 # Reject/Rework (requires non-empty --note; atomically persists human_feedback and creates a new Ready rework attempt):
 corepack pnpm run factory -- review `
   --config .\factory.config.yaml `
+  --project my-mobile-game `
   --task <task-uuid> `
   --decision rework `
   --actor human-reviewer `
@@ -161,6 +185,7 @@ corepack pnpm run factory -- review `
 # Approve (requires persisted Static Check PASS):
 corepack pnpm run factory -- review `
   --config .\factory.config.yaml `
+  --project my-mobile-game `
   --task <task-uuid> `
   --decision approve `
   --actor human-reviewer
@@ -168,8 +193,28 @@ corepack pnpm run factory -- review `
 # Block (requires non-empty --note):
 corepack pnpm run factory -- review `
   --config .\factory.config.yaml `
+  --project my-mobile-game `
   --task <task-uuid> `
   --decision block `
   --actor human-reviewer `
   --note "Blocked pending art direction decision."
+
+# Record immutable local release approval (trusted_local_cli_unauthenticated; does not bypass verified CI signing gates):
+corepack pnpm run factory -- release approve `
+  --config .\factory.config.yaml `
+  --project my-mobile-game `
+  --feature market-stall-interaction `
+  --artifact <artifact-uuid> `
+  --channel closed-beta `
+  --actor release-manager `
+  --note "Verified on physical Android device"
+
+# Evaluate signing gate and sign approved Android APK/AAB (fail-closed by default; never auto-publishes):
+corepack pnpm run factory -- release sign `
+  --config .\factory.config.yaml `
+  --project my-mobile-game `
+  --feature market-stall-interaction `
+  --artifact <artifact-uuid> `
+  --channel closed-beta `
+  --actor release-manager
 ```

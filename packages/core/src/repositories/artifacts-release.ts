@@ -443,6 +443,36 @@ export class ArtifactsReleaseRepository {
   ): Promise<ReleaseApprovalRecord> {
     const id = input.id ?? randomUUID();
     return this.#db.withTransaction(async (tx) => {
+      const artifactRes = await tx.query<ProductArtifactRow>(
+        "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
+        [input.artifactId]
+      );
+      const artifact = artifactRes.rows[0];
+      if (artifact === undefined) {
+        throw new RepositoryError(
+          "DB_NOT_FOUND",
+          `Cannot record release approval: product artifact "${input.artifactId}" was not found.`
+        );
+      }
+      if (
+        artifact.project_id !== input.projectId ||
+        artifact.feature_record_id !== input.featureRecordId ||
+        artifact.spec_revision_id !== input.specRevisionId ||
+        artifact.spec_revision !== input.specRevision ||
+        artifact.snapshot_hash !== input.snapshotHash
+      ) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused release approval: artifact "${input.artifactId}" ownership/spec revision does not match requested project/feature/revision.`
+        );
+      }
+      if (artifact.sha256 !== input.artifactSha256) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused release approval: artifact_sha256 (${input.artifactSha256}) does not match persisted artifact sha256 (${artifact.sha256}).`
+        );
+      }
+
       const res = await tx.query<ReleaseApprovalRow>(
         `
         INSERT INTO release_approvals (
@@ -535,6 +565,97 @@ export class ArtifactsReleaseRepository {
   ): Promise<SigningEventRecord> {
     const id = input.id ?? randomUUID();
     return this.#db.withTransaction(async (tx) => {
+      const sourceRes = await tx.query<ProductArtifactRow>(
+        "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
+        [input.sourceArtifactId]
+      );
+      const sourceArtifact = sourceRes.rows[0];
+      if (sourceArtifact === undefined) {
+        throw new RepositoryError(
+          "DB_NOT_FOUND",
+          `Cannot record signing event: source artifact "${input.sourceArtifactId}" was not found.`
+        );
+      }
+      if (
+        sourceArtifact.project_id !== input.projectId ||
+        sourceArtifact.feature_record_id !== input.featureRecordId ||
+        sourceArtifact.spec_revision_id !== input.specRevisionId ||
+        sourceArtifact.sha256 !== input.sourceArtifactSha256
+      ) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused signing event: source artifact "${input.sourceArtifactId}" ownership or SHA-256 mismatch.`
+        );
+      }
+
+      if (input.signedArtifactId !== null) {
+        if (input.signedArtifactSha256 === null) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            "Refused signing event: signedArtifactId requires non-null signedArtifactSha256."
+          );
+        }
+        const signedRes = await tx.query<ProductArtifactRow>(
+          "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
+          [input.signedArtifactId]
+        );
+        const signedArtifact = signedRes.rows[0];
+        if (signedArtifact === undefined) {
+          throw new RepositoryError(
+            "DB_NOT_FOUND",
+            `Cannot record signing event: signed artifact "${input.signedArtifactId}" was not found.`
+          );
+        }
+        if (
+          signedArtifact.project_id !== input.projectId ||
+          signedArtifact.feature_record_id !== input.featureRecordId ||
+          signedArtifact.spec_revision_id !== input.specRevisionId ||
+          signedArtifact.sha256 !== input.signedArtifactSha256
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused signing event: signed artifact "${input.signedArtifactId}" ownership or SHA-256 mismatch.`
+          );
+        }
+      }
+
+      if (input.releaseApprovalId !== null) {
+        const approvalRes = await tx.query<ReleaseApprovalRow>(
+          "SELECT * FROM release_approvals WHERE id = $1 FOR SHARE",
+          [input.releaseApprovalId]
+        );
+        const approval = approvalRes.rows[0];
+        if (approval === undefined) {
+          throw new RepositoryError(
+            "DB_NOT_FOUND",
+            `Cannot record signing event: release approval "${input.releaseApprovalId}" was not found.`
+          );
+        }
+        if (
+          approval.project_id !== input.projectId ||
+          approval.feature_record_id !== input.featureRecordId ||
+          approval.spec_revision_id !== input.specRevisionId ||
+          approval.artifact_id !== input.sourceArtifactId ||
+          approval.release_channel !== input.releaseChannel
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused signing event: release approval "${input.releaseApprovalId}" does not match source artifact, ownership, or release channel.`
+          );
+        }
+        if (input.status === "PASS" && approval.decision !== "approved") {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused signing event PASS: release approval "${input.releaseApprovalId}" has decision="${approval.decision}", not "approved".`
+          );
+        }
+      } else if (input.status === "PASS") {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          "Refused signing event PASS: an approved release_approval_id is mandatory."
+        );
+      }
+
       const res = await tx.query<SigningEventRow>(
         `
         INSERT INTO signing_events (
@@ -612,6 +733,64 @@ export class ArtifactsReleaseRepository {
   ): Promise<PublishApprovalRecord> {
     const id = input.id ?? randomUUID();
     return this.#db.withTransaction(async (tx) => {
+      const releaseRes = await tx.query<ReleaseApprovalRow>(
+        "SELECT * FROM release_approvals WHERE id = $1 FOR SHARE",
+        [input.releaseApprovalId]
+      );
+      const releaseApproval = releaseRes.rows[0];
+      if (releaseApproval === undefined) {
+        throw new RepositoryError(
+          "DB_NOT_FOUND",
+          `Cannot record publish approval: release approval "${input.releaseApprovalId}" was not found.`
+        );
+      }
+      if (
+        releaseApproval.project_id !== input.projectId ||
+        releaseApproval.feature_record_id !== input.featureRecordId ||
+        releaseApproval.spec_revision_id !== input.specRevisionId ||
+        releaseApproval.release_channel !== input.releaseChannel
+      ) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused publish approval: release approval "${input.releaseApprovalId}" ownership or release channel mismatch.`
+        );
+      }
+      if (releaseApproval.decision !== "approved") {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused publish approval: release approval "${input.releaseApprovalId}" has decision="${releaseApproval.decision}", expected "approved".`
+        );
+      }
+
+      const signedRes = await tx.query<ProductArtifactRow>(
+        "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
+        [input.signedArtifactId]
+      );
+      const signedArtifact = signedRes.rows[0];
+      if (signedArtifact === undefined) {
+        throw new RepositoryError(
+          "DB_NOT_FOUND",
+          `Cannot record publish approval: signed artifact "${input.signedArtifactId}" was not found.`
+        );
+      }
+      if (
+        signedArtifact.project_id !== input.projectId ||
+        signedArtifact.feature_record_id !== input.featureRecordId ||
+        signedArtifact.spec_revision_id !== input.specRevisionId ||
+        signedArtifact.sha256 !== input.signedArtifactSha256
+      ) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused publish approval: signed artifact "${input.signedArtifactId}" ownership or SHA-256 mismatch.`
+        );
+      }
+      if (signedArtifact.signing_status !== "production_signed") {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused publish approval: artifact "${input.signedArtifactId}" has signing_status="${signedArtifact.signing_status}", expected "production_signed".`
+        );
+      }
+
       const res = await tx.query<PublishApprovalRow>(
         `
         INSERT INTO publish_approvals (

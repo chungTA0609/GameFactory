@@ -135,6 +135,13 @@ export interface AntigravityProviderConfig {
   readonly model: string | undefined;
   readonly bridgeTransport: BridgeTransport | undefined;
   readonly bridgeEndpoint: string | undefined;
+  readonly bridgeCommand: string | undefined;
+  readonly bridgeArgs: readonly string[] | undefined;
+  readonly bridgeRoot: string | undefined;
+  readonly modelPriority: readonly string[] | undefined;
+  readonly modelCooldownSeconds: number | undefined;
+  readonly modelMaxRetries: number | undefined;
+  readonly agyBinary: string | undefined;
   readonly authTokenSecretRef: SecretRef | undefined;
   readonly promptCaching: boolean;
 }
@@ -170,6 +177,54 @@ export interface SigningConfig {
   readonly android: AndroidSigningConfig;
 }
 
+export interface AssetRemotePolicyConfig {
+  readonly allowedOrigins: readonly string[];
+  readonly allowedHosts: readonly string[];
+  readonly allowHttpsOnly: boolean;
+  readonly timeoutMs: number | undefined;
+  readonly maxBytes: number | undefined;
+  readonly maxRedirects: number | undefined;
+  readonly maxRetries: number | undefined;
+}
+
+export interface AssetLicensePolicyConfig {
+  readonly approvedLicenses: readonly string[];
+  readonly deniedLicenses: readonly string[];
+}
+
+export interface AssetsConfig {
+  readonly localPackRoots: readonly string[];
+  readonly cacheRoot: string | undefined;
+  readonly maxAssetBytes: number | undefined;
+  readonly providerTimeoutMs: number | undefined;
+  readonly allowOverwriteExistingContent: boolean;
+  readonly remotePolicy: AssetRemotePolicyConfig;
+  readonly licensePolicy: AssetLicensePolicyConfig;
+}
+
+export interface MultiProjectEntryConfig {
+  readonly projectId: string;
+  readonly projectKey: string;
+  readonly displayName: string;
+  readonly engine: string | undefined;
+  readonly repoRoot: string;
+  readonly unityProjectRelativePath: string;
+  readonly worktreesRoot: string;
+  readonly artifactsRoot: string;
+  readonly baseBranch: string;
+  readonly featureBranchPattern: string | undefined;
+  readonly slotCount: 1 | 2;
+  readonly maxConcurrency: 1 | 2;
+  readonly unityEditorVersion: string | undefined;
+  readonly defaultReviewGateMode: ReviewGateMode | undefined;
+}
+
+export interface MultiProjectFactoryConfig {
+  readonly globalMaxConcurrency: number;
+  readonly configPath: string | undefined;
+  readonly projects: readonly MultiProjectEntryConfig[];
+}
+
 export interface FactoryConfig {
   readonly schemaVersion: typeof CONFIG_SCHEMA_VERSION;
   readonly paths: PathsConfig;
@@ -181,6 +236,8 @@ export interface FactoryConfig {
   readonly toolAllowlists: ToolAllowlistsConfig;
   readonly reviewGate: ReviewGateConfig;
   readonly signing: SigningConfig;
+  readonly assets: AssetsConfig;
+  readonly multiProject: MultiProjectFactoryConfig;
 }
 
 export interface FactoryConfigOverrides {
@@ -194,6 +251,8 @@ export interface FactoryConfigOverrides {
   readonly toolAllowlists?: Record<string, unknown>;
   readonly reviewGate?: Record<string, unknown>;
   readonly signing?: Record<string, unknown>;
+  readonly assets?: Record<string, unknown>;
+  readonly multiProject?: Record<string, unknown>;
 }
 
 export interface LoadedFactoryConfig {
