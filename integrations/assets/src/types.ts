@@ -301,6 +301,20 @@ export type AssetApiUsageExecutionStatus =
   | "unknown_billing"
   | "blocked";
 
+export interface AssetExternalApiAttemptEvent {
+  /** 1-based index of this external HTTP or generation-provider call attempt within the task attempt. */
+  readonly callIndex: number;
+  readonly assetId: string;
+  readonly provider: string;
+  readonly executionStatus: AssetApiUsageExecutionStatus;
+  readonly estimatedCostUsd: number | null;
+  /** Measured elapsed duration in milliseconds for this single external attempt. */
+  readonly durationMs: number;
+  readonly providerOperationId: string | null;
+  readonly httpStatus?: number | null;
+  readonly errorCode?: AssetPipelineErrorCode | null;
+}
+
 export interface AssetApiUsageRecordInput {
   readonly projectId: string;
   readonly featureRecordId: string;

@@ -90,6 +90,10 @@ export class ScopeDiffGuardrails {
     return this.#unityAuthority;
   }
 
+  public get unityProjectRelativePath(): string {
+    return this.#unityProjectRelativePath;
+  }
+
   public async inspectWorktreeDiff(worktreePath: string): Promise<WorktreeDiffInspection> {
     const statusRes = await this.#git.exec(
       ["status", "--porcelain", "-z", "--untracked-files=all"],

@@ -22,6 +22,10 @@ import {
   MANDATORY_EXCLUDED_DIRECTORY_SEGMENTS,
   MANDATORY_SECRET_DIRECTORY_SEGMENTS,
   normalizeForFsCompare,
+  normalizeUnityProjectRootPrefix,
+  projectUnityScopePatternToRepositoryScope,
+  resolveGuardrailPolicyForUnityProject,
+  resolveScopedAllowlistForUnityProject,
   validateConcreteRelativePath,
   verifyCandidatePathInWorktree,
   type CompiledScopeRule,
@@ -192,6 +196,7 @@ function buildIndexKey(parts: {
   readonly snapshotHash: string;
   readonly policyVersion: string;
   readonly unityEditorVersion: string;
+  readonly unityProjectRelativePath: string;
   readonly taskScope: readonly string[];
 }): string {
   return sha256Buffer(
@@ -200,6 +205,7 @@ function buildIndexKey(parts: {
       `snapshot_hash=${parts.snapshotHash}`,
       `policy_version=${parts.policyVersion}`,
       `unity_editor_version=${parts.unityEditorVersion}`,
+      `unity_project_rel=${parts.unityProjectRelativePath}`,
       `scope=${canonicalScopeKey(parts.taskScope)}`
     ].join("\n")
   );
@@ -233,11 +239,24 @@ interface DiscoveryResult {
  *   policyVersion, unityEditorVersion, or approved spec revision changes.
  */
 export class ScopedContextIndexer {
+  readonly #rawPolicy: GuardrailPolicyConfig;
   readonly #policy: GuardrailPolicyConfig;
+  readonly #unityProjectRelativePath: string;
   readonly #cache = new Map<string, CachedIndexRecord>();
 
-  public constructor(policy: GuardrailPolicyConfig = DEFAULT_GUARDRAIL_POLICY) {
-    this.#policy = policy;
+  public constructor(
+    policy: GuardrailPolicyConfig = DEFAULT_GUARDRAIL_POLICY,
+    options?: { readonly unityProjectRelativePath?: string }
+  ) {
+    this.#rawPolicy = policy;
+    this.#unityProjectRelativePath = normalizeUnityProjectRootPrefix(
+      options?.unityProjectRelativePath
+    );
+    this.#policy = resolveGuardrailPolicyForUnityProject(policy, this.#unityProjectRelativePath);
+  }
+
+  public get unityProjectRelativePath(): string {
+    return this.#unityProjectRelativePath;
   }
 
   public clearCache(): void {
@@ -258,6 +277,7 @@ export class ScopedContextIndexer {
   #discoverEligiblePaths(params: {
     readonly worktreePath: string;
     readonly specRevisionId: string;
+    readonly policy: GuardrailPolicyConfig;
     readonly taskScopeRules: readonly CompiledScopeRule[];
     readonly globalAllowlistRules: readonly CompiledScopeRule[];
     readonly denylistRules: readonly CompiledScopeRule[];
@@ -377,7 +397,7 @@ export class ScopedContextIndexer {
         worktreePath: realRoot,
         rawPath: relPath,
         taskScopeRules: params.taskScopeRules,
-        policy: this.#policy,
+        policy: params.policy,
         globalAllowlistRules: params.globalAllowlistRules,
         denylistRules: params.denylistRules,
         matchMetaViaCompanion: false
@@ -557,19 +577,34 @@ export class ScopedContextIndexer {
       );
     }
 
+    let effectiveUnityPrefix: string;
+    let effectivePolicy: GuardrailPolicyConfig;
+    let effectiveTaskScope: readonly string[];
     let taskScopeRules: readonly CompiledScopeRule[];
     let globalAllowlistRules: readonly CompiledScopeRule[];
     let denylistRules: readonly CompiledScopeRule[];
     try {
-      taskScopeRules = compileScopeAllowlist(input.taskScope, {
-        minWildcardPrefixSegments: this.#policy.minWildcardPrefixSegments,
+      effectiveUnityPrefix =
+        input.unityProjectRelativePath !== undefined
+          ? normalizeUnityProjectRootPrefix(input.unityProjectRelativePath)
+          : this.#unityProjectRelativePath;
+      effectivePolicy =
+        input.unityProjectRelativePath !== undefined
+          ? resolveGuardrailPolicyForUnityProject(this.#rawPolicy, effectiveUnityPrefix)
+          : this.#policy;
+      effectiveTaskScope = resolveScopedAllowlistForUnityProject(
+        input.taskScope,
+        effectiveUnityPrefix
+      );
+      taskScopeRules = compileScopeAllowlist(effectiveTaskScope, {
+        minWildcardPrefixSegments: effectivePolicy.minWildcardPrefixSegments,
         label: "task.scope"
       });
-      globalAllowlistRules = compileScopeAllowlist(this.#policy.globalAllowlist, {
-        minWildcardPrefixSegments: this.#policy.minWildcardPrefixSegments,
+      globalAllowlistRules = compileScopeAllowlist(effectivePolicy.globalAllowlist, {
+        minWildcardPrefixSegments: effectivePolicy.minWildcardPrefixSegments,
         label: "globalAllowlist"
       });
-      denylistRules = compileDenylistPatterns(this.#policy.additionalDenylist);
+      denylistRules = compileDenylistPatterns(effectivePolicy.additionalDenylist);
     } catch (error) {
       const detail = error instanceof Error ? error.message : "invalid task scope";
       throw new ContextError("CTX_SCOPE_VIOLATION", detail, {
@@ -582,12 +617,14 @@ export class ScopedContextIndexer {
       snapshotHash: input.snapshotHash,
       policyVersion: input.policyVersion,
       unityEditorVersion: input.unityEditorVersion,
-      taskScope: input.taskScope
+      unityProjectRelativePath: effectiveUnityPrefix,
+      taskScope: effectiveTaskScope
     });
 
     const discovery = this.#discoverEligiblePaths({
       worktreePath: input.worktreePath,
       specRevisionId: input.specRevisionId,
+      policy: effectivePolicy,
       taskScopeRules,
       globalAllowlistRules,
       denylistRules,
@@ -670,7 +707,7 @@ export class ScopedContextIndexer {
       snapshotHash: input.snapshotHash,
       policyVersion: input.policyVersion,
       unityEditorVersion: input.unityEditorVersion,
-      taskScope: [...input.taskScope],
+      taskScope: [...effectiveTaskScope],
       files: entries,
       aggregateHash,
       builtAt: now,
@@ -685,11 +722,24 @@ export class ScopedContextIndexer {
   public readScopedFileSlices(input: {
     readonly worktreePath: string;
     readonly index: ScopedContextIndex;
+    readonly unityProjectRelativePath?: string;
     readonly requestedSlices?: readonly FileSliceRequest[];
     readonly maxDefaultSliceFiles?: number;
     readonly maxLinesPerSlice?: number;
     readonly maxTotalSliceBytes?: number;
   }): readonly FileSlice[] {
+    let effectiveUnityPrefix: string;
+    try {
+      effectiveUnityPrefix =
+        input.unityProjectRelativePath !== undefined
+          ? normalizeUnityProjectRootPrefix(input.unityProjectRelativePath)
+          : this.#unityProjectRelativePath;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "invalid unityProjectRelativePath";
+      throw new ContextError("CTX_SCOPE_VIOLATION", detail, {
+        specRevisionId: input.index.specRevisionId
+      });
+    }
     const maxLinesPerSlice = assertPositiveInt(
       input.maxLinesPerSlice ?? DEFAULT_MAX_LINES_PER_SLICE,
       "maxLinesPerSlice",
@@ -733,7 +783,12 @@ export class ScopedContextIndexer {
         );
       }
 
-      const indexed = indexedByPath.get(lexical.normalized);
+      const projectedSlicePath = projectUnityScopePatternToRepositoryScope(
+        lexical.normalized,
+        effectiveUnityPrefix
+      );
+      const indexed =
+        indexedByPath.get(lexical.normalized) ?? indexedByPath.get(projectedSlicePath);
       if (indexed === undefined) {
         throw new ContextError(
           "CTX_SCOPE_VIOLATION",

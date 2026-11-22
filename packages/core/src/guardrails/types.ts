@@ -166,6 +166,13 @@ export interface PatchValidationInput {
   readonly taskScope: readonly string[];
   readonly files: readonly TextPatchFileInput[];
   readonly knownSecrets?: readonly string[];
+  /**
+   * Optional Control-Plane-verified repository-relative prefix of the Unity project
+   * (e.g. "" for root-level or "unity" for a nested project). When non-empty, Unity-relative
+   * taskScope and policy allowlist/denylist rules are projected into repository-relative
+   * coordinates before validating repository-relative patch paths.
+   */
+  readonly unityProjectRelativePath?: string;
 }
 
 export interface PatchFileStats {

@@ -8,6 +8,8 @@ import { inspectRelativePathInCanonicalRoot } from "@game-factory/integration-un
 import { AssetPipelineError } from "./errors.js";
 import type {
   AcquiredRawAsset,
+  AssetApiUsageExecutionStatus,
+  AssetExternalApiAttemptEvent,
   AssetGenerationProviderAdapter,
   AssetSecretResolver,
   DnsLookupFn,
@@ -400,6 +402,27 @@ function canonicalizeAuthorizedRoots(roots: readonly string[]): readonly string[
   return result;
 }
 
+function isAbortSignalAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function extractProviderRequestId(headers: Headers): string | null {
+  const candidates = [
+    "x-request-id",
+    "request-id",
+    "x-amzn-requestid",
+    "x-correlation-id",
+    "cf-ray"
+  ];
+  for (const name of candidates) {
+    const val = headers.get(name)?.trim();
+    if (val !== undefined && val.length > 0) {
+      return val;
+    }
+  }
+  return null;
+}
+
 export interface AssetSourceAcquisitionContext {
   readonly projectId: string;
   readonly featureId: string;
@@ -409,6 +432,14 @@ export interface AssetSourceAcquisitionContext {
   readonly canonicalUnityProjectRoot: string;
   readonly asset: AssetManifestItem;
   readonly abortSignal?: AbortSignal;
+  /**
+   * Optional per-external-attempt telemetry hook invoked for EVERY actual outbound
+   * generation-provider or remote HTTP call attempt (including retries) before post-call
+   * local validation/caching/staging (V2R-005).
+   */
+  readonly onExternalApiAttempt?: (
+    event: AssetExternalApiAttemptEvent
+  ) => Promise<void> | void;
 }
 
 /**
@@ -604,6 +635,17 @@ export class AssetSourceResolver {
 
         let lastError: unknown;
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          if (ctx.abortSignal?.aborted === true) {
+            throw new AssetPipelineError(
+              "ASSET_LEASE_LOST",
+              "BLOCKED",
+              `Asset generation aborted before external provider attempt #${attempt} for "${ctx.asset.id}".`,
+              { details: { assetId: ctx.asset.id, provider: adapter.providerName } }
+            );
+          }
+
+          const callStartMs = Date.now();
+          let providerResponseReceived = false;
           try {
             const response = await adapter.generateAsset({
               projectId: ctx.projectId,
@@ -618,6 +660,29 @@ export class AssetSourceResolver {
               ...(ctx.abortSignal !== undefined ? { abortSignal: ctx.abortSignal } : {}),
               ...(this.#secretResolver !== undefined ? { secretResolver: this.#secretResolver } : {})
             });
+            providerResponseReceived = true;
+
+            const callDurationMs = Math.max(0, Date.now() - callStartMs);
+            const operationId =
+              response.requestId ??
+              (typeof response.providerMetadata["operationId"] === "string"
+                ? response.providerMetadata["operationId"]
+                : null);
+
+            // Emit telemetry immediately upon external provider response BEFORE local validation
+            // so a downstream validation/staging error never duplicates or erases the paid call.
+            if (ctx.onExternalApiAttempt !== undefined) {
+              await ctx.onExternalApiAttempt({
+                callIndex: attempt,
+                assetId: ctx.asset.id,
+                provider: response.cost?.billedProvider ?? adapter.providerName,
+                executionStatus: "succeeded",
+                estimatedCostUsd: response.cost?.reportedUsd ?? null,
+                durationMs: callDurationMs,
+                providerOperationId: operationId,
+                errorCode: null
+              });
+            }
 
             const validated = validateAssetBytesAndHash({
               asset: ctx.asset,
@@ -643,6 +708,43 @@ export class AssetSourceResolver {
               acquiredAtUtc: new Date().toISOString()
             };
           } catch (error) {
+            if (!providerResponseReceived && ctx.onExternalApiAttempt !== undefined) {
+              const callDurationMs = Math.max(0, Date.now() - callStartMs);
+              let executionStatus: AssetApiUsageExecutionStatus = "unknown_billing";
+              let errorCode: AssetExternalApiAttemptEvent["errorCode"] = "ASSET_PROVIDER_UNAVAILABLE";
+              let httpStatus: number | null = null;
+              if (error instanceof AssetPipelineError) {
+                errorCode = error.code;
+                httpStatus = error.details.httpStatus ?? null;
+                if (
+                  error.code === "ASSET_SSRF_BLOCKED" ||
+                  error.code === "ASSET_LICENSE_METADATA_MISSING" ||
+                  error.code === "ASSET_CONFIG_INVALID" ||
+                  error.code === "ASSET_MANIFEST_INVALID"
+                ) {
+                  executionStatus = "policy_rejected";
+                } else if (error.code === "ASSET_RATE_LIMITED") {
+                  executionStatus = "failed_billable";
+                } else if (httpStatus !== null && httpStatus >= 400 && httpStatus <= 599) {
+                  executionStatus = "failed_billable";
+                } else {
+                  // Mid-flight timeout, abort, or transport failure after request dispatch preserves unknown billing.
+                  executionStatus = "unknown_billing";
+                }
+              }
+              await ctx.onExternalApiAttempt({
+                callIndex: attempt,
+                assetId: ctx.asset.id,
+                provider: adapter.providerName,
+                executionStatus,
+                estimatedCostUsd: null,
+                durationMs: callDurationMs,
+                providerOperationId: null,
+                httpStatus,
+                errorCode
+              });
+            }
+
             lastError = error;
             if (
               error instanceof AssetPipelineError &&
@@ -714,6 +816,23 @@ export class AssetSourceResolver {
     let lastError: AssetPipelineError | undefined;
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (isAbortSignalAborted(ctx.abortSignal)) {
+        throw new AssetPipelineError(
+          "ASSET_LEASE_LOST",
+          "BLOCKED",
+          `Remote asset download aborted before external HTTP attempt #${attempt + 1} for "${ctx.asset.id}".`,
+          { details: { assetId: ctx.asset.id, sourceUri: initialUrl } }
+        );
+      }
+
+      const callIndex = attempt + 1;
+      let requestDispatched = false;
+      let externalTelemetryEmitted = false;
+      let callStartMs = 0;
+      let lastHttpStatus: number | null = null;
+      let providerOperationId: string | null = null;
+      const remoteProviderLabel = ctx.asset.source.provider ?? "remote_http";
+
       try {
         let currentUrl = initialUrl;
         let finalResponse: Response | undefined;
@@ -727,11 +846,18 @@ export class AssetSourceResolver {
               ? AbortSignal.any([ctx.abortSignal, timeoutSignal])
               : timeoutSignal;
 
+          if (!requestDispatched) {
+            requestDispatched = true;
+            callStartMs = Date.now();
+          }
+
           const response = await fetchFn(validatedUrl.toString(), {
             method: "GET",
             redirect: "manual",
             signal: combinedSignal
           });
+          lastHttpStatus = response.status;
+          providerOperationId = extractProviderRequestId(response.headers) ?? providerOperationId;
 
           if (response.status >= 300 && response.status < 400) {
             const location = response.headers.get("location");
@@ -814,11 +940,27 @@ export class AssetSourceResolver {
             "ASSET_CONTENT_INVALID",
             "FAIL",
             `Remote source returned forbidden Content-Type "${contentType}" for asset "${ctx.asset.id}".`,
-            { details: { assetId: ctx.asset.id, sourceUri: currentUrl } }
+            { details: { assetId: ctx.asset.id, sourceUri: currentUrl, httpStatus: finalResponse.status } }
           );
         }
 
         const bytes = await readBoundedResponseBytes(finalResponse, maxBytes, ctx.asset.id);
+        const callDurationMs = Math.max(0, Date.now() - callStartMs);
+        if (ctx.onExternalApiAttempt !== undefined) {
+          externalTelemetryEmitted = true;
+          await ctx.onExternalApiAttempt({
+            callIndex,
+            assetId: ctx.asset.id,
+            provider: remoteProviderLabel,
+            executionStatus: "succeeded",
+            estimatedCostUsd: null,
+            durationMs: callDurationMs,
+            providerOperationId,
+            httpStatus: finalResponse.status,
+            errorCode: null
+          });
+        }
+
         const validated = validateAssetBytesAndHash({
           asset: ctx.asset,
           bytes,
@@ -833,16 +975,52 @@ export class AssetSourceResolver {
           detectedContentKind: validated.detectedContentKind,
           sourceKind: "script_api",
           sourceReference: currentUrl,
-          provider: ctx.asset.source.provider ?? "remote_http",
+          provider: remoteProviderLabel,
           providerMetadata: {
             httpStatus: finalResponse.status,
             contentType: contentType || "unspecified",
-            redirectsFollowed
+            redirectsFollowed,
+            ...(providerOperationId !== null ? { requestId: providerOperationId } : {})
           },
           providerCost: null,
           acquiredAtUtc: new Date().toISOString()
         };
       } catch (error) {
+        if (requestDispatched && !externalTelemetryEmitted && ctx.onExternalApiAttempt !== undefined) {
+          externalTelemetryEmitted = true;
+          const callDurationMs = Math.max(0, Date.now() - callStartMs);
+          let executionStatus: AssetApiUsageExecutionStatus;
+          let errorCode: AssetExternalApiAttemptEvent["errorCode"] = "ASSET_DOWNLOAD_FAILED";
+          if (error instanceof AssetPipelineError) {
+            errorCode = error.code;
+            if (error.code === "ASSET_SSRF_BLOCKED") {
+              executionStatus = "policy_rejected";
+            } else if (lastHttpStatus === null) {
+              // Post-send timeout/network disconnect without HTTP response: billing is unknown.
+              executionStatus = "unknown_billing";
+            } else {
+              executionStatus = "failed_billable";
+            }
+          } else {
+            // Post-send timeout, abort, or transport failure preserves unknown_billing semantics.
+            executionStatus = "unknown_billing";
+            errorCode = isAbortSignalAborted(ctx.abortSignal)
+              ? "ASSET_LEASE_LOST"
+              : "ASSET_DOWNLOAD_FAILED";
+          }
+          await ctx.onExternalApiAttempt({
+            callIndex,
+            assetId: ctx.asset.id,
+            provider: remoteProviderLabel,
+            executionStatus,
+            estimatedCostUsd: null,
+            durationMs: callDurationMs,
+            providerOperationId,
+            httpStatus: lastHttpStatus,
+            errorCode
+          });
+        }
+
         if (error instanceof AssetPipelineError) {
           lastError = error;
           if (!error.retryable || attempt >= maxRetries) {
@@ -856,7 +1034,7 @@ export class AssetSourceResolver {
           continue;
         }
 
-        if (ctx.abortSignal?.aborted === true) {
+        if (isAbortSignalAborted(ctx.abortSignal)) {
           throw new AssetPipelineError(
             "ASSET_LEASE_LOST",
             "BLOCKED",

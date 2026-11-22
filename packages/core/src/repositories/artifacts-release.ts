@@ -427,6 +427,214 @@ export class ArtifactsReleaseRepository {
     });
   }
 
+  /**
+   * Atomically persists a verified PASS build record and its immutable product artifact
+   * within a single PostgreSQL transaction, optionally re-verifying an active fenced lease
+   * row (`FOR SHARE`) at the database persistence boundary (V2R-001).
+   *
+   * If lease fencing has lapsed or either insert fails, the entire transaction rolls back
+   * so no unverified or stale-lease `build_records` or `product_artifacts` row is committed.
+   */
+  public async recordVerifiedBuildAndArtifact(input: {
+    readonly build: Omit<BuildRecord, "id" | "createdAt"> & { readonly id?: string };
+    readonly artifact: Omit<ProductArtifactRecord, "id" | "createdAt" | "buildRecordId"> & {
+      readonly id?: string;
+    };
+    readonly activeLease?: {
+      readonly leaseId: string;
+      readonly holderId: string;
+      readonly fencingToken: number;
+      readonly taskId: string;
+      readonly attemptId: string;
+    };
+  }): Promise<{ readonly build: BuildRecord; readonly artifact: ProductArtifactRecord }> {
+    const buildId = input.build.id ?? randomUUID();
+    const artifactId = input.artifact.id ?? randomUUID();
+
+    return this.#db.withTransaction(async (tx) => {
+      if (input.activeLease !== undefined) {
+        const leaseRes = await tx.query<{
+          readonly id: string;
+          readonly status: string;
+          readonly holder_id: string | null;
+          readonly fencing_token: string | number;
+          readonly task_id: string | null;
+          readonly attempt_id: string | null;
+          readonly is_unexpired: boolean;
+        }>(
+          `
+          SELECT
+            id,
+            status,
+            holder_id,
+            fencing_token,
+            task_id,
+            attempt_id,
+            (expires_at IS NOT NULL AND expires_at > NOW()) AS is_unexpired
+          FROM resource_leases
+          WHERE id = $1
+          FOR SHARE
+          `,
+          [input.activeLease.leaseId]
+        );
+        const leaseRow = leaseRes.rows[0];
+        if (
+          leaseRow === undefined ||
+          leaseRow.status !== "active" ||
+          !leaseRow.is_unexpired ||
+          leaseRow.holder_id !== input.activeLease.holderId ||
+          Number(leaseRow.fencing_token) !== input.activeLease.fencingToken ||
+          leaseRow.task_id !== input.activeLease.taskId ||
+          leaseRow.attempt_id !== input.activeLease.attemptId
+        ) {
+          throw new RepositoryError(
+            "DB_LEASE_CONFLICT",
+            `Active lease fencing check failed at artifact promotion boundary for lease "${input.activeLease.leaseId}" (fencingToken=${input.activeLease.fencingToken}).`
+          );
+        }
+      }
+
+      const buildRes = await tx.query<BuildRecordRow>(
+        `
+        INSERT INTO build_records (
+          id, project_id, feature_record_id, spec_revision_id, spec_revision, snapshot_hash,
+          task_id, attempt_id, git_commit_sha, build_target, output_format, unity_version,
+          build_configuration, build_status, signing_status, summary, error_slice, duration_ms, created_by
+        )
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        RETURNING *
+        `,
+        [
+          buildId,
+          input.build.projectId,
+          input.build.featureRecordId,
+          input.build.specRevisionId,
+          input.build.specRevision,
+          input.build.snapshotHash,
+          input.build.taskId,
+          input.build.attemptId,
+          input.build.gitCommitSha,
+          input.build.buildTarget,
+          input.build.outputFormat,
+          input.build.unityVersion,
+          input.build.buildConfiguration,
+          input.build.buildStatus,
+          input.build.signingStatus,
+          input.build.summary,
+          input.build.errorSlice,
+          input.build.durationMs,
+          input.build.createdBy
+        ]
+      );
+      const buildRow = buildRes.rows[0];
+      if (buildRow === undefined) {
+        throw new RepositoryError("DB_TRANSACTION_FAILED", "Failed to insert build_records row.");
+      }
+
+      await tx.query(
+        `
+        INSERT INTO audit_events (
+          id, project_id, feature_record_id, spec_revision_id, task_id, attempt_id, event_type, actor, payload_json
+        )
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+        `,
+        [
+          randomUUID(),
+          input.build.projectId,
+          input.build.featureRecordId,
+          input.build.specRevisionId,
+          input.build.taskId,
+          input.build.attemptId,
+          "build.recorded",
+          input.build.createdBy,
+          JSON.stringify({
+            build_id: buildId,
+            build_target: input.build.buildTarget,
+            output_format: input.build.outputFormat,
+            build_status: input.build.buildStatus,
+            signing_status: input.build.signingStatus
+          })
+        ]
+      );
+
+      const artRes = await tx.query<ProductArtifactRow>(
+        `
+        INSERT INTO product_artifacts (
+          id, project_id, feature_record_id, spec_revision_id, spec_revision, snapshot_hash,
+          task_id, attempt_id, build_record_id, git_commit_sha, artifact_type, storage_backend,
+          storage_ref, file_name, byte_length, sha256, build_target, unity_version,
+          build_configuration, signing_status, metadata_json, created_by
+        )
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22)
+        RETURNING *
+        `,
+        [
+          artifactId,
+          input.artifact.projectId,
+          input.artifact.featureRecordId,
+          input.artifact.specRevisionId,
+          input.artifact.specRevision,
+          input.artifact.snapshotHash,
+          input.artifact.taskId,
+          input.artifact.attemptId,
+          buildId,
+          input.artifact.gitCommitSha,
+          input.artifact.artifactType,
+          input.artifact.storageBackend,
+          input.artifact.storageRef,
+          input.artifact.fileName,
+          input.artifact.byteLength,
+          input.artifact.sha256,
+          input.artifact.buildTarget,
+          input.artifact.unityVersion,
+          input.artifact.buildConfiguration,
+          input.artifact.signingStatus,
+          JSON.stringify(input.artifact.metadata),
+          input.artifact.createdBy
+        ]
+      );
+      const artRow = artRes.rows[0];
+      if (artRow === undefined) {
+        throw new RepositoryError(
+          "DB_TRANSACTION_FAILED",
+          "Failed to register product_artifacts row."
+        );
+      }
+
+      await tx.query(
+        `
+        INSERT INTO audit_events (
+          id, project_id, feature_record_id, spec_revision_id, task_id, attempt_id, event_type, actor, payload_json
+        )
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+        `,
+        [
+          randomUUID(),
+          input.artifact.projectId,
+          input.artifact.featureRecordId,
+          input.artifact.specRevisionId,
+          input.artifact.taskId,
+          input.artifact.attemptId,
+          "artifact.registered",
+          input.artifact.createdBy,
+          JSON.stringify({
+            artifact_id: artifactId,
+            build_record_id: buildId,
+            artifact_type: input.artifact.artifactType,
+            storage_ref: input.artifact.storageRef,
+            sha256: input.artifact.sha256,
+            signing_status: input.artifact.signingStatus
+          })
+        ]
+      );
+
+      return {
+        build: mapBuildRow(buildRow),
+        artifact: mapArtifactRow(artRow)
+      };
+    });
+  }
+
   public async getArtifactById(
     artifactId: string,
     executor: SqlExecutor = this.#db

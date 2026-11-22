@@ -245,6 +245,7 @@ export function aggregateCostTelemetry(
 
   for (const rec of assetRecords) {
     const isNonBillableBlock = rec.executionStatus === "blocked";
+    const isUnknownBillingOutcome = (rec.toolName ?? "").endsWith(".unknown_billing");
     if (rec.executionStatus === "failed") {
       assetFailedBillable += 1;
     }
@@ -252,6 +253,9 @@ export function aggregateCostTelemetry(
     if (rec.estimatedCostUsd !== null && Number.isFinite(Number(rec.estimatedCostUsd))) {
       recUsd = Number(rec.estimatedCostUsd);
       assetSources.add("provider_reported");
+    } else if (isUnknownBillingOutcome) {
+      // Post-send timeout/transport uncertainty: preserve unknown billing rather than fabricating an estimate.
+      assetSources.add("unknown");
     } else if (!isNonBillableBlock) {
       const rate = findAssetApiPricingRate(input.pricingTable, rec.provider);
       if (rate !== undefined) {
@@ -301,16 +305,17 @@ export function aggregateCostTelemetry(
   };
 
   // 3. Build Infrastructure Cost (never fabricates cloud fees for local builds;
-  //    deduplicates build_records vs tool_usage_records[build_infra] by stable build execution ID
-  //    or 1-to-1 (attemptId, buildTarget/outputFormat) signature so multiple distinct builds under
-  //    one attempt (e.g. APK + AAB) are never dropped — FRR-008).
+  //    primary deduplication correlates build_records and tool_usage_records[build_infra]
+  //    by explicit build execution UUID. Legacy rows without a build UUID are deduplicated ONLY
+  //    when the (attemptId, target, format) mapping is strictly 1-to-1 unambiguous — never
+  //    arbitrarily dropping one of multiple builds in the same attempt — V2R-005).
   let infraKnownUsdSum = 0;
   let infraHasKnownUsd = false;
   let infraUnknownCount = 0;
   let totalDurationMs = 0;
   const infraSources = new Set<CostMeasurementSource>();
   const infraCoveredBuildIds = new Set<string>();
-  const infraRemainingBySignature = new Map<string, number>();
+  const legacyInfraBySignature = new Map<string, number>();
 
   for (const rec of infraRecords) {
     const idemp = rec.idempotencyKey.trim();
@@ -320,7 +325,7 @@ export function aggregateCostTelemetry(
     } else if (rec.attemptId !== null) {
       const toolKey = (rec.toolName ?? "").trim().toLowerCase();
       const sig = `${rec.attemptId}:${toolKey}`;
-      infraRemainingBySignature.set(sig, (infraRemainingBySignature.get(sig) ?? 0) + 1);
+      legacyInfraBySignature.set(sig, (legacyInfraBySignature.get(sig) ?? 0) + 1);
     }
     totalDurationMs += rec.durationMs ?? 0;
     if (rec.estimatedCostUsd !== null && Number.isFinite(Number(rec.estimatedCostUsd))) {
@@ -336,48 +341,90 @@ export function aggregateCostTelemetry(
   const builds = input.builds ?? [];
   const androidBuildCount = builds.filter((b) => b.buildTarget === "android").length;
   const iosBuildCount = builds.filter((b) => b.buildTarget === "ios").length;
-  let unbilledLocalBuildCount = 0;
-  for (const b of builds) {
-    if (infraCoveredBuildIds.has(b.id.toLowerCase())) {
-      // Exact build execution already represented in build_infra tool_usage_records.
+
+  // Separate builds already correlated by explicit build UUID from remaining builds.
+  const unmatchedByIdBuilds = builds.filter((b) => !infraCoveredBuildIds.has(b.id.toLowerCase()));
+
+  // Pre-count unmatched builds per legacy signature level so fallback deduplication is ONLY
+  // applied when strictly 1 legacy infra row corresponds to strictly 1 unmatched build row.
+  const unmatchedExactCounts = new Map<string, number>();
+  const unmatchedTargetCounts = new Map<string, number>();
+  const unmatchedGenericCounts = new Map<string, number>();
+  for (const b of unmatchedByIdBuilds) {
+    if (b.attemptId === null) {
       continue;
     }
+    const exactSig = `${b.attemptId}:${b.buildTarget}:${b.outputFormat}`;
+    const targetSig = `${b.attemptId}:${b.buildTarget}`;
+    const genericSig = `${b.attemptId}:`;
+    unmatchedExactCounts.set(exactSig, (unmatchedExactCounts.get(exactSig) ?? 0) + 1);
+    unmatchedTargetCounts.set(targetSig, (unmatchedTargetCounts.get(targetSig) ?? 0) + 1);
+    unmatchedGenericCounts.set(genericSig, (unmatchedGenericCounts.get(genericSig) ?? 0) + 1);
+  }
+
+  let unbilledLocalBuildCount = 0;
+  let ambiguousLegacyBuildCount = 0;
+  for (const b of unmatchedByIdBuilds) {
     if (b.attemptId !== null) {
       const exactSig = `${b.attemptId}:${b.buildTarget}:${b.outputFormat}`;
       const targetSig = `${b.attemptId}:${b.buildTarget}`;
       const genericSig = `${b.attemptId}:`;
-      const matchedSig =
-        (infraRemainingBySignature.get(exactSig) ?? 0) > 0
-          ? exactSig
-          : (infraRemainingBySignature.get(targetSig) ?? 0) > 0
-            ? targetSig
-            : (infraRemainingBySignature.get(genericSig) ?? 0) > 0
-              ? genericSig
-              : null;
-      if (matchedSig !== null) {
-        infraRemainingBySignature.set(
-          matchedSig,
-          (infraRemainingBySignature.get(matchedSig) ?? 1) - 1
-        );
+
+      const exactInfraCount = legacyInfraBySignature.get(exactSig) ?? 0;
+      const targetInfraCount = legacyInfraBySignature.get(targetSig) ?? 0;
+      const genericInfraCount = legacyInfraBySignature.get(genericSig) ?? 0;
+
+      if (exactInfraCount === 1 && (unmatchedExactCounts.get(exactSig) ?? 0) === 1) {
+        legacyInfraBySignature.set(exactSig, 0);
         continue;
+      }
+      if (
+        exactInfraCount === 0 &&
+        targetInfraCount === 1 &&
+        (unmatchedTargetCounts.get(targetSig) ?? 0) === 1
+      ) {
+        legacyInfraBySignature.set(targetSig, 0);
+        continue;
+      }
+      if (
+        exactInfraCount === 0 &&
+        targetInfraCount === 0 &&
+        genericInfraCount === 1 &&
+        (unmatchedGenericCounts.get(genericSig) ?? 0) === 1
+      ) {
+        legacyInfraBySignature.set(genericSig, 0);
+        continue;
+      }
+
+      if (exactInfraCount > 0 || targetInfraCount > 0 || genericInfraCount > 0) {
+        // Ambiguous legacy build_infra record without build UUID: do NOT arbitrarily drop a build.
+        ambiguousLegacyBuildCount += 1;
+        infraSources.add("unknown");
       }
     }
     unbilledLocalBuildCount += 1;
     totalDurationMs += b.durationMs ?? 0;
   }
 
+  const localBuildNote =
+    ambiguousLegacyBuildCount > 0
+      ? `build_records is authoritative for local Unity build counts/durations; ${ambiguousLegacyBuildCount} build(s) could not be unambiguously correlated with legacy build_infra usage rows lacking explicit build execution IDs, so all distinct builds were retained and completeness is marked false. Use idempotencyKey "build_infra:<buildRecordId>" for exact correlation.`
+      : "build_records is authoritative for local Unity build counts/durations and is correlated against build_infra tool_usage_records by explicit build execution UUID (with legacy fallback only for strictly 1-to-1 unambiguous signatures); monetary infra cost remains unknown unless CI runner billing is reported.";
+
   const buildInfraSummary: BuildInfraCostSummary = {
     recordCount: infraRecords.length + unbilledLocalBuildCount,
     knownUsd: infraHasKnownUsd ? roundUsd(infraKnownUsdSum) : null,
-    complete: infraUnknownCount === 0 && unbilledLocalBuildCount === 0,
+    complete:
+      infraUnknownCount === 0 &&
+      unbilledLocalBuildCount === 0 &&
+      ambiguousLegacyBuildCount === 0,
     measurementSource: resolveAggregateSource(infraSources),
     isEstimate: false,
     unknownCostRecordCount: infraUnknownCount + unbilledLocalBuildCount,
     totalMeasuredDurationMs: totalDurationMs,
     androidBuildCount,
     iosBuildCount,
-    localBuildNote:
-      "build_records is authoritative for local Unity build counts/durations and is deduplicated 1-to-1 against matching build_infra tool_usage_records by build execution ID or (attemptId, target, format); monetary infra cost remains unknown unless CI runner billing is reported."
+    localBuildNote
   };
 
   // 4. Overall subtotal & missing-category disclosure

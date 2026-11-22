@@ -85,7 +85,9 @@ const MANDATORY_SCHEMA_MIGRATIONS = [
   "0003_nullable_usage_metrics",
   "0004_spec_revision_governance",
   "0005_artifacts_and_release_gates",
-  "0006_scoped_leases_and_release_integrity"
+  "0006_scoped_leases_and_release_integrity",
+  "0007_release_signing_chain_integrity",
+  "0008_restore_release_integrity_error_semantics"
 ] as const;
 
 const MCP_SUPPORTED_PROTOCOL_VERSION = "2024-11-05";

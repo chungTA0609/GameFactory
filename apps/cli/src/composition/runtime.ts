@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import type {
@@ -17,7 +17,10 @@ import {
   formatScopedSlotLeaseKey,
   GuardedCommitPolicy,
   LocalContentAddressedArtifactStore,
+  MultiProjectError,
+  normalizeForFsCompare,
   resolveAndLoadGuardrailPolicy,
+  resolveScopedAllowlistForUnityProject,
   resolveUnityProjectRelativePath,
   ResourceLeaseManager,
   RuleBasedTaskDispatcher,
@@ -55,7 +58,7 @@ import {
   createUnityEngineAdapterBoundary,
   IosBuildPipeline,
   UnityCliAdapter,
-  type AndroidBuildMetadataPort,
+  type AndroidBuildResult,
   type IosBuildMetadataPort,
   type UnityApprovedSpecAuthorizer,
   type UnityLeaseAuthorizer
@@ -307,8 +310,53 @@ export function createProductionFactoryRuntime(
       ? multiProjectCoordinator.getProjectByKey(project.projectKey)
       : null;
 
+  const canonicalizePathForCompare = (rawPath: string): string => {
+    const abs = resolve(rawPath);
+    if (existsSync(abs)) {
+      try {
+        return normalizeForFsCompare(realpathSync.native(abs));
+      } catch {
+        return normalizeForFsCompare(abs);
+      }
+    }
+    return normalizeForFsCompare(abs);
+  };
+
   let unityProjectRelativePath = "";
   if (managedProject !== null) {
+    const configuredRepoNorm = canonicalizePathForCompare(managedProject.repoRoot);
+    const dbRepoNorm = canonicalizePathForCompare(project.repoRoot);
+    if (configuredRepoNorm !== dbRepoNorm) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `Multi-project configuration for "${project.projectKey}" specifies repoRoot "${managedProject.repoRoot}", which disagrees with canonical PostgreSQL project.repoRoot "${project.repoRoot}". Refusing to execute with conflicting repository roots.`,
+        {
+          projectKey: project.projectKey,
+          configuredRepoRoot: managedProject.repoRoot,
+          databaseRepoRoot: project.repoRoot
+        }
+      );
+    }
+
+    const configuredUnityPath =
+      managedProject.unityProjectRelativePath.trim().length > 0
+        ? resolve(managedProject.repoRoot, managedProject.unityProjectRelativePath)
+        : resolve(managedProject.repoRoot);
+    const configuredUnityNorm = canonicalizePathForCompare(configuredUnityPath);
+    const dbUnityNorm = canonicalizePathForCompare(project.unityProjectPath);
+    if (configuredUnityNorm !== dbUnityNorm) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `Multi-project configuration for "${project.projectKey}" resolves Unity project path "${configuredUnityPath}" (unityProjectRelativePath="${managedProject.unityProjectRelativePath}"), which disagrees with canonical PostgreSQL project.unityProjectPath "${project.unityProjectPath}". Refusing to execute with conflicting Unity project paths.`,
+        {
+          projectKey: project.projectKey,
+          configuredUnityProjectPath: configuredUnityPath,
+          configuredUnityProjectRelativePath: managedProject.unityProjectRelativePath,
+          databaseUnityProjectPath: project.unityProjectPath
+        }
+      );
+    }
+
     unityProjectRelativePath = managedProject.unityProjectRelativePath;
   } else {
     try {
@@ -465,82 +513,128 @@ export function createProductionFactoryRuntime(
       ? new LocalContentAddressedArtifactStore(resolve(effectiveArtifactsRoot))
       : null;
 
-  const androidMetadataPort: AndroidBuildMetadataPort = {
-    async recordInternalAndroidBuild(record) {
-      const persistedBuild = await repos.artifactsRelease.recordBuild({
-        projectId: record.projectId,
-        featureRecordId: record.featureRecordId,
-        specRevisionId: record.specRevisionId,
-        specRevision: record.specRevision,
-        snapshotHash: record.snapshotHash,
-        taskId: record.taskId,
-        attemptId: record.attemptId,
+  const persistNonPromotedAndroidBuildAudit = async (params: {
+    readonly record: AndroidBuildResult;
+    readonly buildStatus: "FAIL" | "BLOCKED" | "NOT_VERIFIED";
+    readonly summary: string;
+    readonly errorSlice: string | null;
+  }): Promise<void> => {
+    await repos.artifactsRelease.recordBuild({
+      projectId: params.record.projectId,
+      featureRecordId: params.record.featureRecordId,
+      specRevisionId: params.record.specRevisionId,
+      specRevision: params.record.specRevision,
+      snapshotHash: params.record.snapshotHash,
+      taskId: params.record.taskId,
+      attemptId: params.record.attemptId,
+      gitCommitSha: null,
+      buildTarget: "android",
+      outputFormat: params.record.outputFormat,
+      unityVersion: params.record.unityEditorVersion,
+      buildConfiguration: params.record.developmentBuild ? "development" : "release_unsigned",
+      buildStatus: params.buildStatus,
+      signingStatus: params.record.signingStatus,
+      summary: params.summary,
+      errorSlice: params.errorSlice,
+      durationMs: params.record.durationMs,
+      createdBy: "factory-cli-android-pipeline"
+    });
+  };
+
+  const promoteVerifiedAndroidBuild = async (params: {
+    readonly record: AndroidBuildResult;
+    readonly leaseClaim: LeaseClaimToken;
+  }): Promise<{ readonly buildRecordId: string; readonly artifactId: string }> => {
+    if (params.record.status !== "PASS" || params.record.artifact === null) {
+      throw new Error(
+        `Cannot promote Android build artifact when build status is "${params.record.status}" or artifact is missing.`
+      );
+    }
+
+    const feature = await repos.projects.getFeatureById(params.record.featureRecordId);
+    const featureSlug = feature?.featureId ?? params.record.featureRecordId;
+    let storageBackend: "local_fs" | "object_storage" = "local_fs";
+    let storageRef = params.record.artifact.filePath;
+    let fileName = params.record.artifact.fileName;
+    let byteLength = params.record.artifact.byteLength;
+    let sha256 = params.record.artifact.sha256;
+
+    if (artifactStore !== null) {
+      const stored = await artifactStore.storeArtifactFile({
+        projectKey: project.projectKey,
+        featureId: featureSlug,
+        artifactType: params.record.artifact.format,
+        sourceFilePath: params.record.artifact.filePath,
+        preferredFileName: params.record.artifact.fileName,
+        expectedSha256: params.record.artifact.sha256
+      });
+      storageBackend = stored.storageBackend;
+      storageRef = stored.storageRef;
+      fileName = stored.fileName;
+      byteLength = stored.byteLength;
+      sha256 = stored.sha256;
+    }
+
+    const buildConfiguration = params.record.developmentBuild ? "development" : "release_unsigned";
+    const promoted = await repos.artifactsRelease.recordVerifiedBuildAndArtifact({
+      activeLease: {
+        leaseId: params.leaseClaim.leaseId,
+        holderId: params.leaseClaim.holderId,
+        fencingToken: params.leaseClaim.fencingToken,
+        taskId: params.record.taskId,
+        attemptId: params.record.attemptId
+      },
+      build: {
+        projectId: params.record.projectId,
+        featureRecordId: params.record.featureRecordId,
+        specRevisionId: params.record.specRevisionId,
+        specRevision: params.record.specRevision,
+        snapshotHash: params.record.snapshotHash,
+        taskId: params.record.taskId,
+        attemptId: params.record.attemptId,
         gitCommitSha: null,
         buildTarget: "android",
-        outputFormat: record.outputFormat,
-        unityVersion: record.unityEditorVersion,
-        buildConfiguration: record.developmentBuild ? "development" : "release_unsigned",
-        buildStatus: record.status,
-        signingStatus: record.signingStatus,
-        summary: record.summary,
-        errorSlice: record.errorSlice,
-        durationMs: record.durationMs,
+        outputFormat: params.record.outputFormat,
+        unityVersion: params.record.unityEditorVersion,
+        buildConfiguration,
+        buildStatus: "PASS",
+        signingStatus: params.record.signingStatus,
+        summary: params.record.summary,
+        errorSlice: params.record.errorSlice,
+        durationMs: params.record.durationMs,
         createdBy: "factory-cli-android-pipeline"
-      });
-
-      if (record.status === "PASS" && record.artifact !== null) {
-        const feature = await repos.projects.getFeatureById(record.featureRecordId);
-        const featureSlug = feature?.featureId ?? record.featureRecordId;
-        let storageBackend: "local_fs" | "object_storage" = "local_fs";
-        let storageRef = record.artifact.filePath;
-        let fileName = record.artifact.fileName;
-        let byteLength = record.artifact.byteLength;
-        let sha256 = record.artifact.sha256;
-
-        if (artifactStore !== null) {
-          const stored = await artifactStore.storeArtifactFile({
-            projectKey: project.projectKey,
-            featureId: featureSlug,
-            artifactType: record.artifact.format,
-            sourceFilePath: record.artifact.filePath,
-            preferredFileName: record.artifact.fileName,
-            expectedSha256: record.artifact.sha256
-          });
-          storageBackend = stored.storageBackend;
-          storageRef = stored.storageRef;
-          fileName = stored.fileName;
-          byteLength = stored.byteLength;
-          sha256 = stored.sha256;
-        }
-
-        await repos.artifactsRelease.registerProductArtifact({
-          projectId: record.projectId,
-          featureRecordId: record.featureRecordId,
-          specRevisionId: record.specRevisionId,
-          specRevision: record.specRevision,
-          snapshotHash: record.snapshotHash,
-          taskId: record.taskId,
-          attemptId: record.attemptId,
-          buildRecordId: persistedBuild.id,
-          gitCommitSha: null,
-          artifactType: record.artifact.format,
-          storageBackend,
-          storageRef,
-          fileName,
-          byteLength,
-          sha256,
-          buildTarget: "android",
-          unityVersion: record.unityEditorVersion,
-          buildConfiguration: record.developmentBuild ? "development" : "release_unsigned",
-          signingStatus: record.signingStatus,
-          metadata: {
-            sourcePath: record.artifact.filePath,
-            modifiedAtUtc: record.artifact.modifiedAtUtc
-          },
-          createdBy: "factory-cli-android-pipeline"
-        });
+      },
+      artifact: {
+        projectId: params.record.projectId,
+        featureRecordId: params.record.featureRecordId,
+        specRevisionId: params.record.specRevisionId,
+        specRevision: params.record.specRevision,
+        snapshotHash: params.record.snapshotHash,
+        taskId: params.record.taskId,
+        attemptId: params.record.attemptId,
+        gitCommitSha: null,
+        artifactType: params.record.artifact.format,
+        storageBackend,
+        storageRef,
+        fileName,
+        byteLength,
+        sha256,
+        buildTarget: "android",
+        unityVersion: params.record.unityEditorVersion,
+        buildConfiguration,
+        signingStatus: params.record.signingStatus,
+        metadata: {
+          sourcePath: params.record.artifact.filePath,
+          modifiedAtUtc: params.record.artifact.modifiedAtUtc
+        },
+        createdBy: "factory-cli-android-pipeline"
       }
-    }
+    });
+
+    return {
+      buildRecordId: promoted.build.id,
+      artifactId: promoted.artifact.id
+    };
   };
 
   const iosMetadataPort: IosBuildMetadataPort = {
@@ -825,7 +919,9 @@ export function createProductionFactoryRuntime(
   const worktreeManager = worktreeManagersBySlot.get("slot-1") ?? [...worktreeManagersBySlot.values()][0] ?? null;
   const commitPolicy = commitPoliciesBySlot.get("slot-1") ?? [...commitPoliciesBySlot.values()][0] ?? null;
 
-  const contextIndexer = new ScopedContextIndexer(resolvedGuardrails.policy);
+  const contextIndexer = new ScopedContextIndexer(resolvedGuardrails.policy, {
+    unityProjectRelativePath
+  });
   const packetBuilder = new StatelessTaskPacketBuilder({
     repos,
     workflow,
@@ -1333,6 +1429,9 @@ export function createProductionFactoryRuntime(
         const androidBuildMode = options.androidBuildMode ?? "development";
         const developmentBuild = androidBuildMode !== "release_unsigned";
 
+        // Execute build WITHOUT premature product_artifacts registration or artifact store promotion (V2R-001).
+        // Authoritative persistence is deferred until post-build heartbeat, active lease fencing,
+        // and worktree cleanliness checks all pass.
         const buildRes = await androidBuildPipeline.buildInternalAndroid({
           worktreePath: branchPrep.worktreePath,
           unityProjectPath: unityProjectInWorktree,
@@ -1365,11 +1464,10 @@ export function createProductionFactoryRuntime(
           outputFormat,
           development: developmentBuild,
           allowOverwrite: true,
-          env,
-          metadataPort: androidMetadataPort
+          env
         });
 
-        // Post-build heartbeat and active lease fencing verification BEFORE any workflow transition (FRR-009)
+        // Post-build heartbeat and active lease fencing verification BEFORE any build/artifact promotion or workflow transition (V2R-001 / FRR-009)
         let leaseStillHealthy = !heartbeat.failed;
         if (leaseStillHealthy) {
           try {
@@ -1380,7 +1478,17 @@ export function createProductionFactoryRuntime(
           }
         }
         if (!leaseStillHealthy) {
-          const leaseLostMsg = `Lease heartbeat or fencing token lost during ci_build task "${claim.task.taskKey}"; blocking Human Review and preserving state.`;
+          const leaseLostMsg = `Lease heartbeat or fencing token lost during ci_build task "${claim.task.taskKey}"; blocking artifact promotion and Human Review.`;
+          try {
+            await persistNonPromotedAndroidBuildAudit({
+              record: buildRes,
+              buildStatus: "BLOCKED",
+              summary: leaseLostMsg,
+              errorSlice: leaseLostMsg
+            });
+          } catch {
+            // Preserve failure handling even if non-authoritative audit telemetry write fails.
+          }
           await workflow.recordFailure({
             taskId: started.task.id,
             attemptId: started.attempt.id,
@@ -1407,19 +1515,46 @@ export function createProductionFactoryRuntime(
             errorCode: "WKR_LEASE_LOST",
             leaseAlreadyReleased: false,
             humanReviewCompleted: false,
-            metadata: { buildStatus: buildRes.status, outputFormat, androidBuildMode, llmTokensUsed: 0 }
+            metadata: {
+              buildStatus: buildRes.status,
+              outputFormat,
+              androidBuildMode,
+              signingStatus: buildRes.signingStatus,
+              artifactPromoted: false,
+              llmTokensUsed: 0
+            }
           };
         }
 
-        if (buildRes.status !== "PASS") {
+        if (buildRes.status !== "PASS" || buildRes.artifact === null) {
+          const nonPassStatus: "FAIL" | "BLOCKED" | "NOT_VERIFIED" =
+            buildRes.status === "BLOCKED"
+              ? "BLOCKED"
+              : buildRes.status === "NOT_VERIFIED"
+                ? "NOT_VERIFIED"
+                : "FAIL";
+          const failureSummary =
+            buildRes.status === "PASS" && buildRes.artifact === null
+              ? "Android build reported PASS without a verified output artifact; refusing promotion."
+              : buildRes.summary;
+          try {
+            await persistNonPromotedAndroidBuildAudit({
+              record: buildRes,
+              buildStatus: nonPassStatus,
+              summary: failureSummary,
+              errorSlice: buildRes.errorSlice ?? failureSummary
+            });
+          } catch {
+            // Do not mask primary build failure if audit persistence fails.
+          }
           await workflow.recordFailure({
             taskId: started.task.id,
             attemptId: started.attempt.id,
             expectedSpecRevisionId: claim.task.specRevisionId,
             expectedFromState: "Running",
             actor,
-            failureReason: buildRes.summary,
-            errorSlice: buildRes.errorSlice ?? buildRes.summary
+            failureReason: failureSummary,
+            errorSlice: buildRes.errorSlice ?? failureSummary
           });
           const resolved = await workflow.resolveFailedTask({
             taskId: started.task.id,
@@ -1429,23 +1564,40 @@ export function createProductionFactoryRuntime(
             expectedSnapshotHash: claim.snapshotHash,
             actor,
             recoverable: false,
-            forceBlockReason: buildRes.summary
+            forceBlockReason: failureSummary
           });
           return {
-            status: buildRes.status === "BLOCKED" ? "BLOCKED" : "FAILED",
+            status: nonPassStatus === "BLOCKED" ? "BLOCKED" : "FAILED",
             finalTaskState: resolved.task.currentState,
-            summary: buildRes.summary,
-            errorCode: buildRes.errorCode,
+            summary: failureSummary,
+            errorCode: buildRes.errorCode ?? "ANDROID_ARTIFACT_MISSING",
             leaseAlreadyReleased: false,
             humanReviewCompleted: false,
-            metadata: { buildStatus: buildRes.status, outputFormat, androidBuildMode, llmTokensUsed: 0 }
+            metadata: {
+              buildStatus: nonPassStatus,
+              outputFormat,
+              androidBuildMode,
+              signingStatus: buildRes.signingStatus,
+              artifactPromoted: false,
+              llmTokensUsed: 0
+            }
           };
         }
 
         // Verify build output stayed outside the Git worktree (no unexpected tracked/untracked mutations).
         const postBuildDiff = await guardrails.inspectWorktreeDiff(branchPrep.worktreePath);
         if (postBuildDiff.allChangedPaths.length > 0) {
-          const dirtyAfterMsg = `ci_build mutated Git worktree unexpectedly (${postBuildDiff.allChangedPaths.slice(0, 5).join(", ")}); refusing non-mutating build Static Check PASS.`;
+          const dirtyAfterMsg = `ci_build mutated Git worktree unexpectedly (${postBuildDiff.allChangedPaths.slice(0, 5).join(", ")}); refusing artifact promotion and non-mutating build Static Check PASS.`;
+          try {
+            await persistNonPromotedAndroidBuildAudit({
+              record: buildRes,
+              buildStatus: "BLOCKED",
+              summary: dirtyAfterMsg,
+              errorSlice: dirtyAfterMsg
+            });
+          } catch {
+            // Preserve dirty-worktree rejection even if non-authoritative audit write fails.
+          }
           await workflow.recordFailure({
             taskId: started.task.id,
             attemptId: started.attempt.id,
@@ -1472,7 +1624,64 @@ export function createProductionFactoryRuntime(
             errorCode: "CI_BUILD_DIRTY_WORKTREE",
             leaseAlreadyReleased: false,
             humanReviewCompleted: false,
-            metadata: { buildStatus: buildRes.status, outputFormat, androidBuildMode, llmTokensUsed: 0 }
+            metadata: {
+              buildStatus: "BLOCKED",
+              outputFormat,
+              androidBuildMode,
+              signingStatus: buildRes.signingStatus,
+              artifactPromoted: false,
+              llmTokensUsed: 0
+            }
+          };
+        }
+
+        // Authoritative promotion boundary (V2R-001):
+        // Re-verify active lease fencing immediately before storage copy and atomically inside
+        // the PostgreSQL transaction that inserts build_records + product_artifacts.
+        let promotedBuild: { readonly buildRecordId: string; readonly artifactId: string };
+        try {
+          heartbeat.assertHealthy();
+          await leaseManager.assertLeaseFencingValid(heartbeat.currentClaim);
+          promotedBuild = await promoteVerifiedAndroidBuild({
+            record: buildRes,
+            leaseClaim: heartbeat.currentClaim
+          });
+        } catch (promotionError) {
+          const promotionMsg = `Refused authoritative Android artifact promotion for "${claim.task.taskKey}": ${promotionError instanceof Error ? promotionError.message : "artifact promotion failed"}`;
+          await workflow.recordFailure({
+            taskId: started.task.id,
+            attemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: promotionMsg,
+            errorSlice: promotionMsg
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: started.task.id,
+            failedAttemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: promotionMsg
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: promotionMsg,
+            errorCode: "WKR_LEASE_LOST",
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: {
+              buildStatus: buildRes.status,
+              outputFormat,
+              androidBuildMode,
+              signingStatus: buildRes.signingStatus,
+              artifactPromoted: false,
+              llmTokensUsed: 0
+            }
           };
         }
 
@@ -1515,9 +1724,13 @@ export function createProductionFactoryRuntime(
           leaseAlreadyReleased: true,
           humanReviewCompleted: false,
           metadata: {
-            artifactSha256: buildRes.artifact?.sha256 ?? null,
+            buildRecordId: promotedBuild.buildRecordId,
+            artifactId: promotedBuild.artifactId,
+            artifactSha256: buildRes.artifact.sha256,
             outputFormat,
+            androidBuildMode,
             signingStatus: buildRes.signingStatus,
+            artifactPromoted: true,
             llmTokensUsed: 0
           }
         };
@@ -1609,11 +1822,15 @@ export function createProductionFactoryRuntime(
     ownerPid: process.pid,
     ownerHostname: hostname(),
     resolveAntigravityRequest: (context: DispatchPortContext) => {
-      const concreteFiles = context.claim.task.scope.filter(
+      const projectedScope = resolveScopedAllowlistForUnityProject(
+        context.claim.task.scope,
+        unityProjectRelativePath
+      );
+      const concreteFiles = projectedScope.filter(
         (p) => !p.includes("*") && !p.endsWith("/")
       );
       return {
-        targetFiles: concreteFiles.length > 0 ? concreteFiles : context.claim.task.scope.slice(0, 1),
+        targetFiles: concreteFiles.length > 0 ? concreteFiles : projectedScope.slice(0, 1),
         operation: "edit" as const,
         editKind: "logic" as const,
         apply: options.dryRun !== true

@@ -7,6 +7,9 @@ import {
   compileScopeAllowlist,
   isUnityMetaPath,
   isUnitySerializedYamlPath,
+  normalizeUnityProjectRootPrefix,
+  resolveGuardrailPolicyForUnityProject,
+  resolveScopedAllowlistForUnityProject,
   validateConcreteRelativePath,
   verifyCandidatePathInWorktree
 } from "./path-guard.js";
@@ -1100,19 +1103,24 @@ export function validateTextPatch(
     });
   }
 
+  let effectivePolicy = policy;
+  let effectiveTaskScope: readonly string[] = input.taskScope;
   let taskScopeRules;
   let globalAllowlistRules;
   let denylistRules;
   try {
-    taskScopeRules = compileScopeAllowlist(input.taskScope, {
-      minWildcardPrefixSegments: policy.minWildcardPrefixSegments,
+    const unityPrefix = normalizeUnityProjectRootPrefix(input.unityProjectRelativePath);
+    effectivePolicy = resolveGuardrailPolicyForUnityProject(policy, unityPrefix);
+    effectiveTaskScope = resolveScopedAllowlistForUnityProject(input.taskScope, unityPrefix);
+    taskScopeRules = compileScopeAllowlist(effectiveTaskScope, {
+      minWildcardPrefixSegments: effectivePolicy.minWildcardPrefixSegments,
       label: "task.scope"
     });
-    globalAllowlistRules = compileScopeAllowlist(policy.globalAllowlist, {
-      minWildcardPrefixSegments: policy.minWildcardPrefixSegments,
+    globalAllowlistRules = compileScopeAllowlist(effectivePolicy.globalAllowlist, {
+      minWildcardPrefixSegments: effectivePolicy.minWildcardPrefixSegments,
       label: "globalAllowlist"
     });
-    denylistRules = compileDenylistPatterns(policy.additionalDenylist);
+    denylistRules = compileDenylistPatterns(effectivePolicy.additionalDenylist);
   } catch (error) {
     if (error instanceof GuardrailError) {
       violations.push({
@@ -1130,7 +1138,9 @@ export function validateTextPatch(
     throw error;
   }
 
-  const allowedExtSet = new Set(policy.patchPolicy.allowedTextPatchExtensions.map((e) => e.toLowerCase()));
+  const allowedExtSet = new Set(
+    effectivePolicy.patchPolicy.allowedTextPatchExtensions.map((e) => e.toLowerCase())
+  );
   let totalPatchBytes = 0;
 
   const validatePatchPathTypeAndScope = (rawCandidatePath: string) => {
@@ -1138,7 +1148,7 @@ export function validateTextPatch(
       worktreePath: input.worktreePath,
       rawPath: rawCandidatePath,
       taskScopeRules,
-      policy,
+      policy: effectivePolicy,
       globalAllowlistRules,
       denylistRules,
       matchMetaViaCompanion: false

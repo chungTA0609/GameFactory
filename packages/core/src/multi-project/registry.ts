@@ -354,6 +354,8 @@ function parseExternalMultiProjectFile(filePath: string): {
   }
 
   const projects: ManagedProjectConfig[] = [];
+  const seenKeysInFile = new Set<string>();
+  const seenIdsInFile = new Set<string>();
   for (let i = 0; i < rawProjects.length; i += 1) {
     const item = rawProjects[i];
     if (typeof item !== "object" || item === null || Array.isArray(item)) {
@@ -390,9 +392,29 @@ function parseExternalMultiProjectFile(filePath: string): {
     const unityRelRaw = obj["unityProjectRelativePath"];
     const unityRel = typeof unityRelRaw === "string" ? unityRelRaw.trim() : "";
 
+    const projectId = reqStr("projectId");
+    const projectKey = reqStr("projectKey");
+    const normalizedKey = projectKey.toLowerCase();
+    if (seenKeysInFile.has(normalizedKey)) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `Duplicate projectKey "${projectKey}" in multiProject.configPath "${absPath}" at projects[${i}]. Each managed project must have a unique projectKey.`,
+        { projectKey, source: absPath, index: i }
+      );
+    }
+    if (seenIdsInFile.has(projectId)) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `Duplicate projectId "${projectId}" in multiProject.configPath "${absPath}" at projects[${i}]. Each managed project must have a unique projectId.`,
+        { projectId, source: absPath, index: i }
+      );
+    }
+    seenKeysInFile.add(normalizedKey);
+    seenIdsInFile.add(projectId);
+
     projects.push({
-      projectId: reqStr("projectId"),
-      projectKey: reqStr("projectKey"),
+      projectId,
+      projectKey,
       displayName: reqStr("displayName"),
       repoRoot: reqStr("repoRoot"),
       unityProjectRelativePath: unityRel,
@@ -446,26 +468,52 @@ export function createMultiProjectCoordinatorFromFactoryConfig(
   }
 
   const projectsByKey = new Map<string, ManagedProjectConfig>();
+  const keyOrigin = new Map<string, string>();
   let fileGlobalMax: number | undefined;
 
   if (hasConfigPath) {
+    const configPathLabel = `multiProject.configPath("${resolve(config.multiProject.configPath!)}")`;
     const external = parseExternalMultiProjectFile(config.multiProject.configPath!);
     fileGlobalMax = external.globalMaxConcurrency;
     for (const p of external.projects) {
-      const overrideId = projectIdOverridesByKey?.get(p.projectKey.toLowerCase());
-      projectsByKey.set(p.projectKey.toLowerCase(), {
+      const normalizedKey = p.projectKey.trim().toLowerCase();
+      if (projectsByKey.has(normalizedKey)) {
+        throw new MultiProjectError(
+          "MP_INVALID_CONFIG",
+          `Duplicate projectKey "${p.projectKey}" in ${configPathLabel}. Refusing silent overwrite.`,
+          { projectKey: p.projectKey, source: configPathLabel }
+        );
+      }
+      const overrideId = projectIdOverridesByKey?.get(normalizedKey);
+      projectsByKey.set(normalizedKey, {
         ...p,
         ...(overrideId !== undefined ? { projectId: overrideId } : {})
       });
+      keyOrigin.set(normalizedKey, configPathLabel);
     }
   }
 
-  for (const inlineEntry of config.multiProject.projects) {
-    const overrideId = projectIdOverridesByKey?.get(inlineEntry.projectKey.toLowerCase());
+  for (let i = 0; i < config.multiProject.projects.length; i += 1) {
+    const inlineEntry = config.multiProject.projects[i]!;
+    const normalizedKey = inlineEntry.projectKey.trim().toLowerCase();
+    const existingOrigin = keyOrigin.get(normalizedKey);
+    if (existingOrigin !== undefined) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `Duplicate projectKey "${inlineEntry.projectKey}" detected at multiProject.projects[${i}]; already defined in ${existingOrigin}. Refusing silent overwrite.`,
+        {
+          projectKey: inlineEntry.projectKey,
+          existingSource: existingOrigin,
+          conflictingSource: `multiProject.projects[${i}]`
+        }
+      );
+    }
+    const overrideId = projectIdOverridesByKey?.get(normalizedKey);
     projectsByKey.set(
-      inlineEntry.projectKey.toLowerCase(),
+      normalizedKey,
       toManagedProjectConfig(inlineEntry, overrideId)
     );
+    keyOrigin.set(normalizedKey, `multiProject.projects[${i}]`);
   }
 
   const effectiveGlobalMax =

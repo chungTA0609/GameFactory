@@ -297,7 +297,8 @@ export class StatelessTaskPacketBuilder {
       };
     }
 
-    // 5. Build/reuse hash-invalidated scoped file & interface index (task.scope only).
+    // 5. Build/reuse hash-invalidated scoped file & interface index (task.scope only,
+    //    projected to canonical repository-relative coordinates for nested Unity projects).
     const index = this.#indexer.buildOrReuseIndex({
       worktreePath: input.worktreePath,
       specRevisionId: task.specRevisionId,
@@ -305,12 +306,18 @@ export class StatelessTaskPacketBuilder {
       snapshotHash: input.expectedSnapshotHash,
       taskScope: task.scope,
       policyVersion: input.policyVersion,
-      unityEditorVersion: input.unityEditorVersion
+      unityEditorVersion: input.unityEditorVersion,
+      ...(input.unityProjectRelativePath !== undefined
+        ? { unityProjectRelativePath: input.unityProjectRelativePath }
+        : {})
     });
 
     const fileSlices = this.#indexer.readScopedFileSlices({
       worktreePath: input.worktreePath,
       index,
+      ...(input.unityProjectRelativePath !== undefined
+        ? { unityProjectRelativePath: input.unityProjectRelativePath }
+        : {}),
       ...(input.requestedSlices !== undefined ? { requestedSlices: input.requestedSlices } : {}),
       ...(input.maxDefaultSliceFiles !== undefined
         ? { maxDefaultSliceFiles: input.maxDefaultSliceFiles }
@@ -361,7 +368,7 @@ export class StatelessTaskPacketBuilder {
       handler: task.handler,
       objective: task.title ?? `Execute approved task ${task.taskKey}`,
       acceptanceCriteria: [...task.acceptance],
-      allowedPaths: [...task.scope],
+      allowedPaths: [...index.taskScope],
       toolAllowlist,
       budgetPolicy: {
         maxTokens: task.maxTokens,

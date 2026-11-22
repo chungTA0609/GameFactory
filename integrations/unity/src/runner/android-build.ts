@@ -109,7 +109,7 @@ export interface AndroidBuildResult {
   readonly outputFormat: UnityAndroidOutputFormat;
   readonly developmentBuild: boolean;
   /** Internal Android pipeline NEVER performs production keystore signing (FCT-P2-03) or publishing. */
-  readonly signingStatus: "debug_internal";
+  readonly signingStatus: "debug_internal" | "unsigned";
   readonly productionSigned: false;
   readonly published: false;
   readonly humanReviewCompleted: false;
@@ -477,7 +477,7 @@ export class AndroidBuildPipeline {
         targetPlatform: "android",
         outputFormat: request.outputFormat,
         developmentBuild: development,
-        signingStatus: "debug_internal",
+        signingStatus: development ? "debug_internal" : "unsigned",
         productionSigned: false,
         published: false,
         humanReviewCompleted: false,
@@ -684,13 +684,14 @@ export class AndroidBuildPipeline {
       modifiedAtUtc: stats.mtime.toISOString()
     };
 
+    const signingSummaryLabel = development ? "debug signing only" : "unsigned release build";
     return await finish({
       status: "PASS",
       executed: true,
       exitCode: unityOp.exitCode,
       terminationKind: unityOp.terminationKind,
       errorCode: null,
-      summary: `Built internal Android ${request.outputFormat.toUpperCase()} "${artifact.fileName}" (${artifact.byteLength} bytes, sha256=${artifact.sha256.slice(0, 12)}..., debug signing only; pending Human Review).`,
+      summary: `Built internal Android ${request.outputFormat.toUpperCase()} "${artifact.fileName}" (${artifact.byteLength} bytes, sha256=${artifact.sha256.slice(0, 12)}..., ${signingSummaryLabel}; pending Human Review).`,
       unityEditorVersion: unityOp.builderResult?.unityVersion ?? detectedVersion,
       toolchain,
       preBuildCompileOutcome,

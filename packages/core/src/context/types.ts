@@ -148,6 +148,11 @@ export interface BuildScopedIndexInput {
   readonly taskScope: readonly string[];
   readonly policyVersion: string;
   readonly unityEditorVersion: string;
+  /**
+   * Optional Control-Plane-verified repository-relative prefix of the Unity project
+   * (e.g. "" for root-level or "unity" for a nested project). Overrides indexer default when set.
+   */
+  readonly unityProjectRelativePath?: string;
   readonly maxIndexedFiles?: number;
   readonly maxFileBytes?: number;
   /** Maximum number of directories visited during discovery, independent of accepted files. */
@@ -167,6 +172,11 @@ export interface BuildTaskPacketInput {
   readonly expectedSnapshotHash: string;
   readonly policyVersion: string;
   readonly unityEditorVersion: string;
+  /**
+   * Optional Control-Plane-verified repository-relative prefix of the Unity project
+   * (e.g. "" or "unity"). Defaults to the configured ScopedContextIndexer prefix.
+   */
+  readonly unityProjectRelativePath?: string;
   readonly toolAllowlist: readonly string[];
   readonly deniedTools?: readonly string[];
   readonly requestedSlices?: readonly FileSliceRequest[];

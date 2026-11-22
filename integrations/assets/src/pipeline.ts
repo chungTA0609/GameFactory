@@ -637,8 +637,80 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
         }
 
         let scriptApiAttemptStartedAt: number | null = null;
-        let scriptApiUsageRecorded = false;
-        const scriptApiIdempotencyKey = `asset_api:${input.attemptId}:${asset.id}`;
+        let recordedExternalAttempts = 0;
+        let preflightUsageRecorded = false;
+        const persistExternalApiAttemptTelemetry = async (
+          attemptEvent: {
+            readonly callIndex: number;
+            readonly provider: string;
+            readonly executionStatus:
+              | "succeeded"
+              | "failed_billable"
+              | "failed_non_billable"
+              | "policy_rejected"
+              | "cancelled"
+              | "unknown_billing"
+              | "blocked";
+            readonly estimatedCostUsd: number | null;
+            readonly durationMs: number | null;
+            readonly providerOperationId: string | null;
+          },
+          idempotencyKey: string
+        ): Promise<void> => {
+          if (this.#deps.usageRecorder === undefined) {
+            return;
+          }
+          try {
+            await this.#deps.usageRecorder.recordAssetApiUsage({
+              projectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              taskId: input.taskId,
+              attemptId: input.attemptId,
+              assetId: asset.id,
+              provider: attemptEvent.provider,
+              toolName: "asset_pipeline.script_api",
+              executionStatus: attemptEvent.executionStatus,
+              estimatedCostUsd: attemptEvent.estimatedCostUsd,
+              durationMs: attemptEvent.durationMs,
+              providerOperationId: attemptEvent.providerOperationId,
+              idempotencyKey
+            });
+          } catch (usageErr) {
+            const usageErrMsg =
+              usageErr instanceof Error ? usageErr.message : "unknown telemetry persistence error";
+            recoveryHints.push(
+              `TELEMETRY_RECONCILIATION_REQUIRED: External script_api call #${attemptEvent.callIndex} (${attemptEvent.executionStatus}) for "${asset.id}" (provider=${attemptEvent.provider}, idempotencyKey=${idempotencyKey}, durationMs=${String(attemptEvent.durationMs ?? "unknown")}, estimatedCostUsd=${String(attemptEvent.estimatedCostUsd ?? "unknown")}) failed usage persistence: ${usageErrMsg}. Do NOT re-invoke the billable provider.`
+            );
+            if (this.#deps.auditRecorder !== undefined) {
+              try {
+                await this.#deps.auditRecorder({
+                  eventType: "asset.telemetry_persistence_failed",
+                  projectId: input.projectId,
+                  featureRecordId: input.featureRecordId,
+                  specRevisionId: input.specRevisionId,
+                  taskId: input.taskId,
+                  attemptId: input.attemptId,
+                  actor: input.actor,
+                  payload: {
+                    asset_id: asset.id,
+                    call_index: attemptEvent.callIndex,
+                    provider: attemptEvent.provider,
+                    idempotency_key: idempotencyKey,
+                    provider_operation_id: attemptEvent.providerOperationId,
+                    execution_status: attemptEvent.executionStatus,
+                    estimated_cost_usd: attemptEvent.estimatedCostUsd,
+                    duration_ms: attemptEvent.durationMs,
+                    error: usageErrMsg
+                  }
+                });
+              } catch {
+                // Best-effort reconciliation audit; recoveryHints already preserves reconciliation metadata.
+              }
+            }
+          }
+        };
+
         try {
           if (acquired === undefined) {
             scriptApiAttemptStartedAt = Date.now();
@@ -650,10 +722,39 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
               snapshotHash: input.expectedSnapshotHash,
               canonicalUnityProjectRoot: projectMetadata.canonicalProjectRoot,
               asset,
-              ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
+              ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
+              ...(asset.source.kind === "script_api" && this.#deps.usageRecorder !== undefined
+                ? {
+                    onExternalApiAttempt: async (attemptEvent) => {
+                      recordedExternalAttempts += 1;
+                      const normalizedOpId = attemptEvent.providerOperationId?.trim() ?? "";
+                      const perAttemptIdempotencyKey =
+                        normalizedOpId.length > 0
+                          ? `asset_api:${input.attemptId}:${asset.id}:call-${attemptEvent.callIndex}:op-${normalizedOpId}`
+                          : `asset_api:${input.attemptId}:${asset.id}:call-${attemptEvent.callIndex}`;
+                      await persistExternalApiAttemptTelemetry(
+                        {
+                          callIndex: attemptEvent.callIndex,
+                          provider: attemptEvent.provider,
+                          executionStatus: attemptEvent.executionStatus,
+                          estimatedCostUsd: attemptEvent.estimatedCostUsd,
+                          durationMs: attemptEvent.durationMs,
+                          providerOperationId: attemptEvent.providerOperationId
+                        },
+                        perAttemptIdempotencyKey
+                      );
+                    }
+                  }
+                : {})
             });
 
-            if (asset.source.kind === "script_api" && this.#deps.usageRecorder !== undefined) {
+            // Fallback only if a custom source resolver returned script_api without invoking onExternalApiAttempt.
+            if (
+              asset.source.kind === "script_api" &&
+              this.#deps.usageRecorder !== undefined &&
+              recordedExternalAttempts === 0
+            ) {
+              recordedExternalAttempts = 1;
               const measuredDurationMs = Math.max(0, Date.now() - scriptApiAttemptStartedAt);
               const providerName =
                 acquired.providerCost?.billedProvider ??
@@ -666,55 +767,21 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
                   : typeof acquired.providerMetadata["requestId"] === "string"
                     ? acquired.providerMetadata["requestId"]
                     : null;
-              scriptApiUsageRecorded = true;
-              try {
-                await this.#deps.usageRecorder.recordAssetApiUsage({
-                  projectId: input.projectId,
-                  featureRecordId: input.featureRecordId,
-                  specRevisionId: input.specRevisionId,
-                  taskId: input.taskId,
-                  attemptId: input.attemptId,
-                  assetId: asset.id,
+              const fallbackKey =
+                providerOperationId !== null && providerOperationId.trim().length > 0
+                  ? `asset_api:${input.attemptId}:${asset.id}:call-1:op-${providerOperationId.trim()}`
+                  : `asset_api:${input.attemptId}:${asset.id}:call-1`;
+              await persistExternalApiAttemptTelemetry(
+                {
+                  callIndex: 1,
                   provider: providerName,
-                  toolName: "asset_pipeline.script_api",
                   executionStatus: "succeeded",
                   estimatedCostUsd: acquired.providerCost?.reportedUsd ?? null,
                   durationMs: measuredDurationMs,
-                  providerOperationId,
-                  idempotencyKey: scriptApiIdempotencyKey
-                });
-              } catch (usageErr) {
-                const usageErrMsg =
-                  usageErr instanceof Error ? usageErr.message : "unknown telemetry persistence error";
-                recoveryHints.push(
-                  `TELEMETRY_RECONCILIATION_REQUIRED: External script_api call succeeded for "${asset.id}" (provider=${providerName}, idempotencyKey=${scriptApiIdempotencyKey}, durationMs=${measuredDurationMs}, estimatedCostUsd=${String(acquired.providerCost?.reportedUsd ?? "unknown")}) but usage persistence failed: ${usageErrMsg}. Do NOT re-invoke the billable provider.`
-                );
-                if (this.#deps.auditRecorder !== undefined) {
-                  try {
-                    await this.#deps.auditRecorder({
-                      eventType: "asset.telemetry_persistence_failed",
-                      projectId: input.projectId,
-                      featureRecordId: input.featureRecordId,
-                      specRevisionId: input.specRevisionId,
-                      taskId: input.taskId,
-                      attemptId: input.attemptId,
-                      actor: input.actor,
-                      payload: {
-                        asset_id: asset.id,
-                        provider: providerName,
-                        idempotency_key: scriptApiIdempotencyKey,
-                        provider_operation_id: providerOperationId,
-                        execution_status: "succeeded",
-                        estimated_cost_usd: acquired.providerCost?.reportedUsd ?? null,
-                        duration_ms: measuredDurationMs,
-                        error: usageErrMsg
-                      }
-                    });
-                  } catch {
-                    // Best-effort reconciliation audit; recoveryHints already preserves reconciliation metadata.
-                  }
-                }
-              }
+                  providerOperationId
+                },
+                fallbackKey
+              );
             }
 
             if (this.#cache !== undefined) {
@@ -803,10 +870,15 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
             acquiredAtUtc: acquired.acquiredAtUtc
           });
         } catch (innerError) {
+          // Record pre-call policy/configuration/abort blocks ONCE only when zero external
+          // provider/HTTP attempts were dispatched and no raw asset was acquired (so post-call
+          // local cache/staging errors never fabricate a duplicate API usage record — V2R-005).
           if (
             asset.source.kind === "script_api" &&
             cacheDecision !== "hit" &&
-            !scriptApiUsageRecorded &&
+            recordedExternalAttempts === 0 &&
+            !preflightUsageRecorded &&
+            acquired === undefined &&
             this.#deps.usageRecorder !== undefined
           ) {
             const innerErr =
@@ -837,35 +909,19 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
                   ? "policy_rejected"
                   : innerErr.status === "BLOCKED"
                     ? "failed_non_billable"
-                    : innerErr.code === "ASSET_DOWNLOAD_FAILED" ||
-                        innerErr.code === "ASSET_RATE_LIMITED"
-                      ? "failed_billable"
-                      : "unknown_billing";
-            scriptApiUsageRecorded = true;
-            try {
-              await this.#deps.usageRecorder.recordAssetApiUsage({
-                projectId: input.projectId,
-                featureRecordId: input.featureRecordId,
-                specRevisionId: input.specRevisionId,
-                taskId: input.taskId,
-                attemptId: input.attemptId,
-                assetId: asset.id,
-                provider:
-                  acquired?.providerCost?.billedProvider ??
-                  acquired?.provider ??
-                  asset.source.provider ??
-                  "script_api",
-                toolName: "asset_pipeline.script_api",
+                    : "unknown_billing";
+            preflightUsageRecorded = true;
+            await persistExternalApiAttemptTelemetry(
+              {
+                callIndex: 0,
+                provider: asset.source.provider ?? "script_api",
                 executionStatus,
-                estimatedCostUsd: acquired?.providerCost?.reportedUsd ?? null,
+                estimatedCostUsd: null,
                 durationMs: measuredDurationMs,
-                idempotencyKey: scriptApiIdempotencyKey
-              });
-            } catch (usageErr) {
-              recoveryHints.push(
-                `Warning: failed to persist failed asset_api usage telemetry for "${asset.id}": ${usageErr instanceof Error ? usageErr.message : "unknown error"}`
-              );
-            }
+                providerOperationId: null
+              },
+              `asset_api:${input.attemptId}:${asset.id}:preflight`
+            );
           }
           throw innerError;
         }
