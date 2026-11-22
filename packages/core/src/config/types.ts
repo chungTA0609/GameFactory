@@ -171,6 +171,36 @@ export interface AndroidSigningConfig {
   readonly keystorePasswordSecretRef: SecretRef | undefined;
   readonly keyAliasSecretRef: SecretRef | undefined;
   readonly keyPasswordSecretRef: SecretRef | undefined;
+  /**
+   * Independently trusted SHA-256 fingerprint (64 hex chars, colons optional) of the
+   * Google Play Upload Key certificate used to verify signed AAB uploads.
+   * Strictly distinct from `playAppSigningCertSha256`.
+   */
+  readonly uploadCertSha256: string | undefined;
+  /** Optional path to the public X.509 upload certificate (.pem/.crt/.cer/.der). */
+  readonly uploadCertPath: string | undefined;
+  /**
+   * Independently trusted SHA-256 fingerprint of the release signing certificate
+   * used to verify direct APK / non-Play release builds.
+   */
+  readonly releaseCertSha256: string | undefined;
+  /** Optional path to the public X.509 release certificate (.pem/.crt/.cer/.der). */
+  readonly releaseCertPath: string | undefined;
+  /**
+   * Optional informational SHA-256 fingerprint of the Google Play managed App Signing Key.
+   * Distinct from `uploadCertSha256`; never substituted as an upload signing expectation.
+   */
+  readonly playAppSigningCertSha256: string | undefined;
+  /**
+   * Optional allowlist of SHA-256 fingerprints for known internal Unity debug certificates
+   * permitted to be stripped during controlled AAB re-signing.
+   */
+  readonly allowedDebugCertSha256s: readonly string[];
+  /** Optional explicit Android/JDK signing toolchain paths. */
+  readonly zipalignPath: string | undefined;
+  readonly apksignerPath: string | undefined;
+  readonly jarsignerPath: string | undefined;
+  readonly keytoolPath: string | undefined;
 }
 
 export interface SigningConfig {

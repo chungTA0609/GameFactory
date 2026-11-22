@@ -19,6 +19,9 @@ import {
   type ArtifactRetentionPolicy,
   type ArtifactStoragePort,
   type ProductArtifactType,
+  type ResolvedStoredArtifactResult,
+  type ResolveSignedOutputPathInput,
+  type ResolveStoredArtifactPathOptions,
   type StoredArtifactDescriptor,
   type StoreLocalArtifactInput,
   type VerifyArtifactIntegrityResult
@@ -116,6 +119,104 @@ function assertNoSymlinkInChain(rootDir: string, targetPath: string): void {
       }
     }
   }
+}
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Strictly validates a relative POSIX `storageRef` inside a `local_fs` artifact store (V3R-003).
+ *
+ * Rejects:
+ * - Empty/whitespace/control characters
+ * - Absolute paths (leading `/` or `\`)
+ * - UNC paths (`\\...` or `//...`)
+ * - Windows drive-letter paths (`C:...`) or any colon `:` / backslash `\`
+ * - Empty segments (`a//b`), `.` or `..` traversal segments
+ * - Secret/credential file extensions
+ * - Optional scope mismatch (`expectedProjectKey`, `expectedFeatureId`, `expectedArtifactType`)
+ */
+export function validateRelativeStorageRef(
+  storageRef: string,
+  expectedScope?: {
+    readonly projectKey?: string;
+    readonly featureId?: string;
+    readonly artifactType?: ProductArtifactType;
+  }
+): { readonly normalizedRef: string; readonly segments: readonly string[] } {
+  if (typeof storageRef !== "string" || storageRef.trim().length === 0) {
+    throw new ArtifactStoreError(
+      "ART_INVALID_INPUT",
+      "Artifact storageRef must be a non-empty relative path."
+    );
+  }
+  if (storageRef !== storageRef.trim() || CONTROL_CHAR_RE.test(storageRef)) {
+    throw new ArtifactStoreError(
+      "ART_PATH_ESCAPE",
+      `Artifact storageRef "${storageRef}" contains leading/trailing whitespace or control characters.`
+    );
+  }
+  if (
+    storageRef.startsWith("/") ||
+    storageRef.startsWith("\\") ||
+    storageRef.startsWith("//") ||
+    storageRef.startsWith("\\\\")
+  ) {
+    throw new ArtifactStoreError(
+      "ART_PATH_ESCAPE",
+      `Absolute or UNC artifact storageRef "${storageRef}" is forbidden where a store-relative reference is required.`
+    );
+  }
+  if (/^[A-Za-z]:/.test(storageRef) || storageRef.includes(":") || storageRef.includes("\\")) {
+    throw new ArtifactStoreError(
+      "ART_PATH_ESCAPE",
+      `Artifact storageRef "${storageRef}" contains forbidden drive-letter, colon, or backslash characters.`
+    );
+  }
+
+  const segments = storageRef.split("/");
+  if (segments.length === 0) {
+    throw new ArtifactStoreError("ART_INVALID_INPUT", "Artifact storageRef has no path segments.");
+  }
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === "." || seg === ".." || seg.includes("..")) {
+      throw new ArtifactStoreError(
+        "ART_PATH_ESCAPE",
+        `Artifact storageRef "${storageRef}" contains empty or path-traversal segment "${seg}".`
+      );
+    }
+  }
+
+  const leafName = segments[segments.length - 1]!;
+  assertNotSecretFileName(leafName);
+
+  if (expectedScope?.projectKey !== undefined) {
+    const safeProject = sanitizeSlug(expectedScope.projectKey, "projectKey");
+    if (segments[0] !== safeProject) {
+      throw new ArtifactStoreError(
+        "ART_PATH_ESCAPE",
+        `Artifact storageRef "${storageRef}" does not belong to active project bucket "${safeProject}".`
+      );
+    }
+  }
+  if (expectedScope?.featureId !== undefined) {
+    const safeFeature = sanitizeSlug(expectedScope.featureId, "featureId");
+    if (segments[1] !== safeFeature) {
+      throw new ArtifactStoreError(
+        "ART_PATH_ESCAPE",
+        `Artifact storageRef "${storageRef}" does not belong to active feature bucket "${safeFeature}".`
+      );
+    }
+  }
+  if (expectedScope?.artifactType !== undefined) {
+    if (segments[2] !== expectedScope.artifactType) {
+      throw new ArtifactStoreError(
+        "ART_PATH_ESCAPE",
+        `Artifact storageRef "${storageRef}" does not match expected artifact type bucket "${expectedScope.artifactType}".`
+      );
+    }
+  }
+
+  return { normalizedRef: segments.join("/"), segments };
 }
 
 /**
@@ -251,6 +352,168 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
     };
   }
 
+  /**
+   * Authoritatively resolves a relative `storageRef` inside this store's canonical `rootDirectory`
+   * (V3R-003), enforcing strict relative-path validation, symlink/junction rejection across every
+   * path segment, and canonical `realpathSync.native` containment inside `this.#rootDir`.
+   */
+  public resolveStoredArtifactPath(
+    storageRef: string,
+    options: ResolveStoredArtifactPathOptions = {}
+  ): string {
+    const { segments } = validateRelativeStorageRef(storageRef, {
+      ...(options.expectedProjectKey !== undefined
+        ? { projectKey: options.expectedProjectKey }
+        : {}),
+      ...(options.expectedFeatureId !== undefined ? { featureId: options.expectedFeatureId } : {}),
+      ...(options.expectedArtifactType !== undefined
+        ? { artifactType: options.expectedArtifactType }
+        : {})
+    });
+
+    const targetPath = resolve(this.#rootDir, ...segments);
+    assertNoSymlinkInChain(this.#rootDir, targetPath);
+
+    if (options.requireExists !== false) {
+      if (!existsSync(targetPath)) {
+        throw new ArtifactStoreError(
+          "ART_SOURCE_MISSING",
+          `Stored artifact missing at "${storageRef}" within artifact root "${this.#rootDir}".`
+        );
+      }
+      const lstat = lstatSync(targetPath);
+      if (lstat.isSymbolicLink()) {
+        throw new ArtifactStoreError(
+          "ART_SYMLINK_FORBIDDEN",
+          `Stored artifact "${storageRef}" is a symlink/reparse point; refusing access.`
+        );
+      }
+      if (!lstat.isFile()) {
+        throw new ArtifactStoreError(
+          "ART_INVALID_INPUT",
+          `Stored artifact "${storageRef}" is not a regular file.`
+        );
+      }
+      const canonical = realpathSync.native(targetPath);
+      const canonicalRel = relative(this.#rootDir, canonical);
+      if (canonicalRel.startsWith("..") || isAbsolute(canonicalRel)) {
+        throw new ArtifactStoreError(
+          "ART_PATH_ESCAPE",
+          `Canonical path "${canonical}" for storageRef "${storageRef}" escapes artifact root "${this.#rootDir}".`
+        );
+      }
+      return canonical;
+    }
+
+    if (existsSync(targetPath)) {
+      const lstat = lstatSync(targetPath);
+      if (lstat.isSymbolicLink()) {
+        throw new ArtifactStoreError(
+          "ART_SYMLINK_FORBIDDEN",
+          `Stored artifact "${storageRef}" is a symlink/reparse point; refusing access.`
+        );
+      }
+      const canonical = realpathSync.native(targetPath);
+      const canonicalRel = relative(this.#rootDir, canonical);
+      if (canonicalRel.startsWith("..") || isAbsolute(canonicalRel)) {
+        throw new ArtifactStoreError(
+          "ART_PATH_ESCAPE",
+          `Canonical path "${canonical}" for storageRef "${storageRef}" escapes artifact root "${this.#rootDir}".`
+        );
+      }
+      return canonical;
+    }
+
+    return targetPath;
+  }
+
+  /**
+   * Resolves a stored artifact inside this store AND verifies that it exists as a regular
+   * non-symlink file whose on-disk SHA-256 matches `expectedSha256` (V3R-003).
+   */
+  public async resolveAndVerifyStoredArtifact(input: {
+    readonly storageRef: string;
+    readonly expectedSha256: string;
+    readonly expectedProjectKey?: string;
+    readonly expectedFeatureId?: string;
+    readonly expectedArtifactType?: ProductArtifactType;
+  }): Promise<ResolvedStoredArtifactResult> {
+    if (!SHA256_PATTERN.test(input.expectedSha256)) {
+      throw new ArtifactStoreError(
+        "ART_INVALID_INPUT",
+        `Expected artifact SHA-256 "${input.expectedSha256}" is malformed.`
+      );
+    }
+    const absolutePath = this.resolveStoredArtifactPath(input.storageRef, {
+      ...(input.expectedProjectKey !== undefined
+        ? { expectedProjectKey: input.expectedProjectKey }
+        : {}),
+      ...(input.expectedFeatureId !== undefined ? { expectedFeatureId: input.expectedFeatureId } : {}),
+      ...(input.expectedArtifactType !== undefined
+        ? { expectedArtifactType: input.expectedArtifactType }
+        : {}),
+      requireExists: true
+    });
+    const stats = statSync(absolutePath);
+    const actualSha256 = await computeFileSha256(absolutePath);
+    if (actualSha256.toLowerCase() !== input.expectedSha256.toLowerCase()) {
+      throw new ArtifactStoreError(
+        "ART_HASH_MISMATCH",
+        `Stored artifact SHA-256 mismatch at "${input.storageRef}": expected ${input.expectedSha256}, actual ${actualSha256}.`
+      );
+    }
+    return {
+      storageRef: input.storageRef,
+      absolutePath,
+      byteLength: stats.size,
+      sha256: actualSha256
+    };
+  }
+
+  /**
+   * Resolves the authoritative default signed output path strictly inside this store's
+   * `signed/<projectKey>/<featureId>/<sourceArtifactId>-signed.<format>` subtree (V3R-003).
+   * Rejects symlinks, path escapes, and overwriting existing files by default.
+   */
+  public resolveSignedOutputPath(input: ResolveSignedOutputPathInput): string {
+    const safeProject = sanitizeSlug(input.projectKey, "projectKey");
+    const safeFeature = sanitizeSlug(input.featureId, "featureId");
+    const safeArtifactId = sanitizeSlug(input.sourceArtifactId, "sourceArtifactId");
+    const fileName = sanitizeFileName(`${safeArtifactId}-signed.${input.format}`);
+    const targetPath = resolve(this.#rootDir, "signed", safeProject, safeFeature, fileName);
+
+    assertNoSymlinkInChain(this.#rootDir, targetPath);
+
+    // Check existing ancestor realpath stays confined inside this.#rootDir.
+    let probe = dirname(targetPath);
+    while (!existsSync(probe)) {
+      const parent = dirname(probe);
+      if (parent === probe) {
+        break;
+      }
+      probe = parent;
+    }
+    if (existsSync(probe)) {
+      const canonicalAncestor = realpathSync.native(probe);
+      const ancestorRel = relative(this.#rootDir, canonicalAncestor);
+      if (ancestorRel.startsWith("..") || isAbsolute(ancestorRel)) {
+        throw new ArtifactStoreError(
+          "ART_PATH_ESCAPE",
+          `Signed output parent "${canonicalAncestor}" escapes artifact root "${this.#rootDir}".`
+        );
+      }
+    }
+
+    if (input.allowExisting !== true && existsSync(targetPath)) {
+      throw new ArtifactStoreError(
+        "ART_COLLISION_DETECTED",
+        `Signed output path "${targetPath}" already exists; refusing to overwrite existing artifact data.`
+      );
+    }
+
+    return targetPath;
+  }
+
   public async verifyArtifactIntegrity(
     storageRef: string,
     expectedSha256: string
@@ -265,9 +528,10 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       };
     }
 
-    const normalizedRef = storageRef.replaceAll("\\", "/").replace(/^\/+/, "");
-    const targetPath = resolve(this.#rootDir, normalizedRef);
+    let targetPath: string;
     try {
+      const { segments } = validateRelativeStorageRef(storageRef);
+      targetPath = resolve(this.#rootDir, ...segments);
       assertNoSymlinkInChain(this.#rootDir, targetPath);
     } catch (error) {
       return {
@@ -289,24 +553,36 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       };
     }
 
-    const stats = statSync(targetPath);
-    if (!stats.isFile()) {
+    const lstat = lstatSync(targetPath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
       return {
         valid: false,
         exists: true,
         actualSha256: null,
         actualByteLength: null,
-        reason: `Storage ref "${storageRef}" is not a regular file.`
+        reason: `Storage ref "${storageRef}" is not a regular non-symlink file.`
       };
     }
 
-    const actualSha256 = await computeFileSha256(targetPath);
+    const canonical = realpathSync.native(targetPath);
+    const canonicalRel = relative(this.#rootDir, canonical);
+    if (canonicalRel.startsWith("..") || isAbsolute(canonicalRel)) {
+      return {
+        valid: false,
+        exists: true,
+        actualSha256: null,
+        actualByteLength: null,
+        reason: `Storage ref "${storageRef}" resolved outside artifact store root.`
+      };
+    }
+
+    const actualSha256 = await computeFileSha256(canonical);
     const matches = actualSha256.toLowerCase() === expectedSha256.toLowerCase();
     return {
       valid: matches,
       exists: true,
       actualSha256,
-      actualByteLength: stats.size,
+      actualByteLength: lstat.size,
       reason: matches
         ? "Stored artifact integrity verified (SHA-256 matches)."
         : `SHA-256 mismatch for "${storageRef}": expected ${expectedSha256}, actual ${actualSha256}.`

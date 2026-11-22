@@ -1,3 +1,4 @@
+import type { ArtifactSigningStatus } from "../artifacts/types.js";
 import type { FactoryConfig, SecretStoreRegistry } from "../config/index.js";
 import type { CommandProcessRunner } from "../static-checks/index.js";
 import type { ReleaseGateErrorCode } from "./errors.js";
@@ -9,9 +10,22 @@ export type IdentityAssuranceLevel =
 
 export type SigningToolKind = "apksigner" | "jarsigner" | "codesign_xcode";
 
+export type AndroidSigningKeyRole = "google_play_upload_key" | "direct_release_key";
+
 export type ReleaseApprovalDecision = "approved" | "rejected";
 
 export type StorePublishTarget = "google_play" | "app_store_connect" | "internal_distribution";
+
+export interface VerifiedSignerCertificateInfo {
+  readonly sha256Fingerprint: string;
+  readonly subject: string;
+  readonly issuer: string;
+  readonly serialNumber: string;
+  readonly validFrom: string;
+  readonly validTo: string;
+  readonly isSelfSigned: boolean;
+  readonly chainFingerprintsSha256: readonly string[];
+}
 
 export interface ReleaseApprovalRecord {
   readonly id: string;
@@ -92,6 +106,12 @@ export interface EvaluateReleaseSigningGateInput {
   readonly humanReviewCompleted: boolean;
   readonly artifactId: string;
   readonly artifactFormat: "apk" | "aab" | "ipa";
+  /** Authoritative persisted build_configuration on product_artifacts (development builds are rejected). */
+  readonly artifactBuildConfiguration: string | null;
+  /** Optional authoritative build_configuration from the linked build_records row for cross-verification. */
+  readonly linkedBuildConfiguration?: string | null;
+  /** Optional persisted signing_status of the source artifact ("debug_internal" | "unsigned" allowed as input). */
+  readonly sourceSigningStatus?: ArtifactSigningStatus;
   readonly actualArtifactSha256: string;
   readonly releaseChannel: string;
   readonly releaseApproval: ReleaseApprovalRecord | undefined;
@@ -140,12 +160,33 @@ export interface AndroidReleaseSignRequest {
   readonly sourceArtifactPath: string;
   readonly outputSignedPath: string;
   readonly artifactFormat: "apk" | "aab";
+  /** Authoritative persisted build_configuration on product_artifacts (development builds are rejected). */
+  readonly artifactBuildConfiguration: string | null;
+  /** Optional authoritative build_configuration from linked build_records row for cross-verification. */
+  readonly linkedBuildConfiguration?: string | null;
+  /** Optional persisted signing_status of the source artifact. */
+  readonly sourceSigningStatus?: ArtifactSigningStatus;
   readonly releaseChannel: string;
   readonly releaseApproval: ReleaseApprovalRecord | undefined;
   readonly actor: string;
+  /**
+   * Explicit Android signing key role. Defaults to:
+   * - `"google_play_upload_key"` for AAB (distinct from Google Play App Signing key)
+   * - `"direct_release_key"` for APK
+   */
+  readonly expectedSigningKeyRole?: AndroidSigningKeyRole;
+  /** Optional explicit expected SHA-256 fingerprint override (otherwise resolved from factoryConfig.signing.android). */
+  readonly expectedCertificateSha256?: string;
+  /** Optional explicit trusted public X.509 certificate path override. */
+  readonly expectedCertificatePath?: string;
+  /** Optional explicit allowlist of replaceable debug certificate SHA-256 fingerprints for AAB re-signing. */
+  readonly allowedDebugCertSha256s?: readonly string[];
   readonly apksignerPath?: string;
   readonly zipalignPath?: string;
   readonly jarsignerPath?: string;
+  readonly keytoolPath?: string;
+  readonly abortSignal?: AbortSignal;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly processRunner?: CommandProcessRunner;
 }
 
@@ -155,11 +196,20 @@ export interface AndroidReleaseSignResult {
   readonly errorCode: ReleaseGateErrorCode | string | null;
   readonly summary: string;
   readonly signingTool: "apksigner" | "jarsigner";
+  readonly signingKeyRole: AndroidSigningKeyRole | null;
   readonly sourceArtifactId: string;
   readonly sourceArtifactSha256: string | null;
   readonly signedArtifactPath: string | null;
   readonly signedArtifactSha256: string | null;
   readonly signatureVerified: boolean;
+  /** Verified final output leaf signer certificate SHA-256 fingerprint (64 lowercase hex chars). */
+  readonly verifiedSignerSha256: string | null;
+  /** Verified final output leaf signer certificate subject DN (informational; trust is pinned by SHA-256). */
+  readonly verifiedSignerSubject: string | null;
+  /** Top-level META-INF signature entries removed prior to controlled AAB re-signing. */
+  readonly strippedExistingSignatureFiles: readonly string[];
+  /** For APK: true only after zipalign ran and passed `zipalign -c` BEFORE `apksigner sign`. Null for AAB. */
+  readonly apkAlignedBeforeSigning: boolean | null;
   readonly releaseApprovalId: string | null;
   readonly releaseChannel: string;
   /** Signing NEVER auto-publishes to Google Play or any store (FCT-P2-03 Section 6.5). */

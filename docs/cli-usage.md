@@ -210,6 +210,9 @@ corepack pnpm run factory -- release approve `
   --note "Verified on physical Android device"
 
 # Evaluate signing gate and sign approved Android APK/AAB (fail-closed by default; never auto-publishes):
+# Source and default signed outputs are resolved strictly through the active project's authoritative artifact store.
+# Requires a non-development release candidate (built with --build-mode release-unsigned / release-candidate)
+# and an independently configured expected signer certificate (uploadCertSha256 / releaseCertSha256 or cert path).
 corepack pnpm run factory -- release sign `
   --config .\factory.config.yaml `
   --project my-mobile-game `
@@ -218,3 +221,7 @@ corepack pnpm run factory -- release sign `
   --channel closed-beta `
   --actor release-manager
 ```
+
+Notes on Android `--build-mode` (`factory run` / `factory run deterministic`):
+- `--build-mode development` (default): builds a Unity development build (`buildConfiguration = "development"`, `signingStatus = "debug_internal"`). **Rejected** by `factory release sign` for production channels.
+- `--build-mode release-unsigned` (backward-compatible CLI flag; alias `--build-mode release-candidate`): builds a non-development Unity release candidate (`buildConfiguration = "release_candidate"`, `BuildOptions.Development` disabled). Because Unity enforces `PlayerSettings.Android.useCustomKeystore = false`, the initial binary is still debug-signed by Unity (`signingStatus = "debug_internal"`), NOT cryptographically unsigned; it is eligible to enter `factory release sign`, which safely strips/replaces the debug signature and verifies the expected release/upload certificate.

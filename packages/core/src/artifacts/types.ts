@@ -97,6 +97,28 @@ export interface VerifyArtifactIntegrityResult {
   readonly reason: string;
 }
 
+export interface ResolveStoredArtifactPathOptions {
+  readonly expectedProjectKey?: string;
+  readonly expectedFeatureId?: string;
+  readonly expectedArtifactType?: ProductArtifactType;
+  readonly requireExists?: boolean;
+}
+
+export interface ResolvedStoredArtifactResult {
+  readonly storageRef: string;
+  readonly absolutePath: string;
+  readonly byteLength: number;
+  readonly sha256: string;
+}
+
+export interface ResolveSignedOutputPathInput {
+  readonly projectKey: string;
+  readonly featureId: string;
+  readonly sourceArtifactId: string;
+  readonly format: "apk" | "aab";
+  readonly allowExisting?: boolean;
+}
+
 export interface ArtifactRetentionPolicy {
   /** Maximum non-release internal artifacts to retain per (project, feature, artifactType). */
   readonly maxInternalArtifactsPerGroup: number;

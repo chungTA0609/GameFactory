@@ -152,7 +152,12 @@ export interface CommandProcessRunner {
   run(
     executable: string,
     args: readonly string[],
-    options: { readonly cwd: string; readonly timeoutMs: number; readonly abortSignal?: AbortSignal }
+    options: {
+      readonly cwd: string;
+      readonly timeoutMs: number;
+      readonly abortSignal?: AbortSignal;
+      readonly env?: Readonly<Record<string, string | undefined>>;
+    }
   ): Promise<ProcessExecutionOutput>;
 }
 

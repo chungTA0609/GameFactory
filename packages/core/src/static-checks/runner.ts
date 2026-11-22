@@ -330,7 +330,12 @@ export class ChildProcessCommandRunner implements CommandProcessRunner {
   public async run(
     executable: string,
     args: readonly string[],
-    options: { readonly cwd: string; readonly timeoutMs: number; readonly abortSignal?: AbortSignal }
+    options: {
+      readonly cwd: string;
+      readonly timeoutMs: number;
+      readonly abortSignal?: AbortSignal;
+      readonly env?: Readonly<Record<string, string | undefined>>;
+    }
   ): Promise<ProcessExecutionOutput> {
     if (options.abortSignal?.aborted === true) {
       return {
@@ -349,11 +354,14 @@ export class ChildProcessCommandRunner implements CommandProcessRunner {
 
     const start = Date.now();
     try {
+      const childEnv =
+        options.env !== undefined ? { ...process.env, ...options.env } : undefined;
       const { stdout, stderr } = await execFileAsync(executable, [...args], {
         cwd: options.cwd,
         timeout: options.timeoutMs,
         windowsHide: true,
         maxBuffer: MAX_BUFFER_BYTES,
+        ...(childEnv !== undefined ? { env: childEnv } : {}),
         ...(options.abortSignal !== undefined ? { signal: options.abortSignal } : {})
       });
       return {

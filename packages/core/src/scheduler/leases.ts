@@ -233,11 +233,15 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
 
   public async assertLeaseFencingValid(
     claim: LeaseClaimToken,
-    executor: SqlExecutor = this.#db
+    executor?: SqlExecutor
   ): Promise<ResourceLeaseRecord> {
     const valid = await this.#repos.telemetryLeases.verifyActiveLease(
       {
         leaseId: claim.leaseId,
+        projectId: claim.projectId,
+        resourceType: claim.resourceType,
+        resourceKey: claim.resourceKey,
+        slotId: claim.slotId,
         holderId: claim.holderId,
         fencingToken: claim.fencingToken,
         taskId: claim.taskId,
@@ -250,7 +254,10 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
       return valid;
     }
 
-    const current = await this.#repos.telemetryLeases.getLeaseById(claim.leaseId, executor);
+    const current = await this.#repos.telemetryLeases.getLeaseById(
+      claim.leaseId,
+      executor ?? this.#db
+    );
     if (current === undefined) {
       throw new SchedulerError(
         "SCH_STALE_LEASE_FENCING",
@@ -305,6 +312,9 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
 
     const renewed = await this.#repos.telemetryLeases.renewLease({
       leaseId: claim.leaseId,
+      projectId: claim.projectId,
+      resourceType: claim.resourceType,
+      resourceKey: claim.resourceKey,
       holderId: claim.holderId,
       fencingToken: claim.fencingToken,
       slotId: claim.slotId,
@@ -342,6 +352,9 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
     }
 
     if (
+      renewed.projectId !== claim.projectId ||
+      renewed.resourceType !== claim.resourceType ||
+      renewed.resourceKey !== claim.resourceKey ||
       renewed.holderId !== claim.holderId ||
       renewed.slotId !== claim.slotId ||
       renewed.taskId !== claim.taskId ||

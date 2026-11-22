@@ -19,11 +19,13 @@ import {
   LocalContentAddressedArtifactStore,
   MultiProjectError,
   normalizeForFsCompare,
+  RepositoryError,
   resolveAndLoadGuardrailPolicy,
   resolveScopedAllowlistForUnityProject,
   resolveUnityProjectRelativePath,
   ResourceLeaseManager,
   RuleBasedTaskDispatcher,
+  SchedulerError,
   ScopedContextIndexer,
   ScopeDiffGuardrails,
   SecretStoreRegistry,
@@ -88,8 +90,14 @@ export interface CreateProductionRuntimeOptions {
   readonly commitChanges?: boolean;
   readonly dryRun?: boolean;
   readonly androidOutputFormat?: UnityAndroidOutputFormat;
-  /** Explicit build configuration mode for ci_build (defaults to "development"; production signing stays strictly gated by `factory release sign`). */
-  readonly androidBuildMode?: "development" | "release_unsigned";
+  /**
+   * Explicit build configuration mode for ci_build (defaults to "development";
+   * "release_unsigned" is the backward-compatible CLI alias for "release_candidate",
+   * which builds without BuildOptions.Development while Unity still debug-signs because
+   * PlayerSettings.Android.useCustomKeystore = false).
+   * Production signing stays strictly gated by `factory release sign`.
+   */
+  readonly androidBuildMode?: "development" | "release_unsigned" | "release_candidate";
   readonly sceneBuildJobPath?: string;
   readonly specLlmClient?: FeatureSpecLlmClient;
 }
@@ -116,6 +124,8 @@ export interface ProductionFactoryRuntime {
   readonly unityAdapter: UnityCliAdapter;
   readonly engineAdapterBoundary: ReturnType<typeof createUnityEngineAdapterBoundary>;
   readonly staticCheckRunner: StaticCheckRunner;
+  /** Canonical effective artifacts root for the active project (managedProject.artifactsRoot or config.paths.artifactsRoot), or null if omitted in single-project mode. */
+  readonly effectiveArtifactsRoot: string | null;
   readonly artifactStore: LocalContentAddressedArtifactStore | null;
   readonly androidBuildPipeline: AndroidBuildPipeline;
   readonly iosBuildPipeline: IosBuildPipeline;
@@ -436,6 +446,8 @@ export function createProductionFactoryRuntime(
       try {
         const lease = await repos.telemetryLeases.verifyActiveLease({
           leaseId: input.leaseId,
+          projectId: project.id,
+          slotId: input.slotId,
           holderId: input.holderId,
           fencingToken: input.fencingToken,
           taskId: input.taskId,
@@ -444,7 +456,7 @@ export function createProductionFactoryRuntime(
         if (lease === undefined) {
           return {
             valid: false,
-            reason: `Lease "${input.leaseId}" failed active ownership/fencing/TTL check (${input.phase}).`
+            reason: `Lease "${input.leaseId}" failed active project/slot/ownership/fencing/TTL check (${input.phase}).`
           };
         }
         return { valid: true, reason: "Active lease fencing token verified." };
@@ -531,7 +543,7 @@ export function createProductionFactoryRuntime(
       buildTarget: "android",
       outputFormat: params.record.outputFormat,
       unityVersion: params.record.unityEditorVersion,
-      buildConfiguration: params.record.developmentBuild ? "development" : "release_unsigned",
+      buildConfiguration: params.record.buildConfiguration,
       buildStatus: params.buildStatus,
       signingStatus: params.record.signingStatus,
       summary: params.summary,
@@ -575,14 +587,18 @@ export function createProductionFactoryRuntime(
       sha256 = stored.sha256;
     }
 
-    const buildConfiguration = params.record.developmentBuild ? "development" : "release_unsigned";
+    const buildConfiguration = params.record.buildConfiguration;
     const promoted = await repos.artifactsRelease.recordVerifiedBuildAndArtifact({
       activeLease: {
         leaseId: params.leaseClaim.leaseId,
+        projectId: params.leaseClaim.projectId,
+        resourceType: params.leaseClaim.resourceType,
+        resourceKey: params.leaseClaim.resourceKey,
+        slotId: params.leaseClaim.slotId,
         holderId: params.leaseClaim.holderId,
         fencingToken: params.leaseClaim.fencingToken,
-        taskId: params.record.taskId,
-        attemptId: params.record.attemptId
+        taskId: params.leaseClaim.taskId,
+        attemptId: params.leaseClaim.attemptId
       },
       build: {
         projectId: params.record.projectId,
@@ -625,7 +641,9 @@ export function createProductionFactoryRuntime(
         signingStatus: params.record.signingStatus,
         metadata: {
           sourcePath: params.record.artifact.filePath,
-          modifiedAtUtc: params.record.artifact.modifiedAtUtc
+          modifiedAtUtc: params.record.artifact.modifiedAtUtc,
+          unityUseCustomKeystore: false,
+          buildConfiguration
         },
         createdBy: "factory-cli-android-pipeline"
       }
@@ -1427,7 +1445,7 @@ export function createProductionFactoryRuntime(
         );
         const outputFormat: UnityAndroidOutputFormat = options.androidOutputFormat ?? "apk";
         const androidBuildMode = options.androidBuildMode ?? "development";
-        const developmentBuild = androidBuildMode !== "release_unsigned";
+        const developmentBuild = androidBuildMode === "development";
 
         // Execute build WITHOUT premature product_artifacts registration or artifact store promotion (V2R-001).
         // Authoritative persistence is deferred until post-build heartbeat, active lease fencing,
@@ -1647,7 +1665,29 @@ export function createProductionFactoryRuntime(
             leaseClaim: heartbeat.currentClaim
           });
         } catch (promotionError) {
+          const isLeaseError =
+            (promotionError instanceof RepositoryError &&
+              promotionError.code === "DB_LEASE_CONFLICT") ||
+            (promotionError instanceof SchedulerError &&
+              (promotionError.code === "SCH_LEASE_EXPIRED" ||
+                promotionError.code === "SCH_STALE_LEASE_FENCING"));
+          const promotionErrorCode = isLeaseError
+            ? "WKR_LEASE_LOST"
+            : promotionError instanceof RepositoryError
+              ? promotionError.code
+              : "CI_BUILD_PROMOTION_FAILED";
           const promotionMsg = `Refused authoritative Android artifact promotion for "${claim.task.taskKey}": ${promotionError instanceof Error ? promotionError.message : "artifact promotion failed"}`;
+          try {
+            // Preserve separate non-authoritative build attempt audit record without registering product_artifacts (V3R-002).
+            await persistNonPromotedAndroidBuildAudit({
+              record: buildRes,
+              buildStatus: "BLOCKED",
+              summary: promotionMsg,
+              errorSlice: promotionMsg
+            });
+          } catch {
+            // Preserve promotion failure handling even if non-authoritative audit telemetry write fails.
+          }
           await workflow.recordFailure({
             taskId: started.task.id,
             attemptId: started.attempt.id,
@@ -1671,13 +1711,14 @@ export function createProductionFactoryRuntime(
             status: "BLOCKED",
             finalTaskState: resolved.task.currentState,
             summary: promotionMsg,
-            errorCode: "WKR_LEASE_LOST",
+            errorCode: promotionErrorCode,
             leaseAlreadyReleased: false,
             humanReviewCompleted: false,
             metadata: {
-              buildStatus: buildRes.status,
+              buildStatus: "BLOCKED",
               outputFormat,
               androidBuildMode,
+              buildConfiguration: buildRes.buildConfiguration,
               signingStatus: buildRes.signingStatus,
               artifactPromoted: false,
               llmTokensUsed: 0
@@ -1920,6 +1961,7 @@ export function createProductionFactoryRuntime(
     unityAdapter,
     engineAdapterBoundary,
     staticCheckRunner,
+    effectiveArtifactsRoot: artifactStore?.rootDirectory ?? null,
     artifactStore,
     androidBuildPipeline,
     iosBuildPipeline,

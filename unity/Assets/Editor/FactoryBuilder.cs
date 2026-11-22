@@ -656,7 +656,10 @@ public static class FactoryBuilder
                 return;
             }
 
-            // Preserve debug-only internal signing invariant (FCT-P2-01 vs FCT-P2-03).
+            // Preserve debug-only internal signing invariant (FCT-P2-01 vs FCT-P2-03, V3R-001):
+            // Unity's `PlayerSettings.Android.useCustomKeystore = false` ALWAYS signs the output
+            // APK/AAB with Unity's default Android debug key regardless of `BuildOptions.Development`.
+            // Production signing credentials NEVER enter Unity Editor.
             var previousUseCustomKeystore = PlayerSettings.Android.useCustomKeystore;
             var previousBuildAppBundle = EditorUserBuildSettings.buildAppBundle;
             try
@@ -703,6 +706,10 @@ public static class FactoryBuilder
                     return;
                 }
 
+                var buildConfigLabel = payload.development
+                    ? "development"
+                    : "non-development release candidate";
+
                 result.buildTargetSupport = new[]
                 {
                     new BuildTargetReportDto
@@ -722,10 +729,11 @@ public static class FactoryBuilder
                 result.status = "PASS";
                 result.succeeded = true;
                 result.summary = string.Format(
-                    "Built internal Android {0} artifact at \"{1}\" ({2} bytes, debug signing only).",
+                    "Built Android {0} artifact at \"{1}\" ({2} bytes; buildConfig={3}; signing=Unity default debug key [useCustomKeystore=false]).",
                     format.ToUpperInvariant(),
                     fullOutputPath,
-                    new FileInfo(fullOutputPath).Length
+                    new FileInfo(fullOutputPath).Length,
+                    buildConfigLabel
                 );
             }
             finally

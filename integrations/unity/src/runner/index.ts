@@ -40,6 +40,7 @@ export {
   computeFileSha256,
   inspectAndroidToolchain,
   type AndroidBuildArtifactInfo,
+  type AndroidBuildConfiguration,
   type AndroidBuildMetadataPort,
   type AndroidBuildResult,
   type AndroidToolchainReport,

@@ -22,6 +22,8 @@ export type ToolchainComponentStatus =
   | "NOT_VERIFIED"
   | "BLOCKED";
 
+export type AndroidBuildConfiguration = "development" | "release_candidate";
+
 export interface ToolchainComponentCheck {
   readonly component:
     | "unity_editor"
@@ -31,8 +33,10 @@ export interface ToolchainComponentCheck {
     | "android_ndk"
     | "jdk"
     | "adb"
+    | "zipalign"
     | "apksigner"
-    | "jarsigner";
+    | "jarsigner"
+    | "keytool";
   readonly status: ToolchainComponentStatus;
   readonly resolvedPath: string | null;
   readonly versionInfo: string | null;
@@ -108,8 +112,20 @@ export interface AndroidBuildResult {
   readonly targetPlatform: "android";
   readonly outputFormat: UnityAndroidOutputFormat;
   readonly developmentBuild: boolean;
-  /** Internal Android pipeline NEVER performs production keystore signing (FCT-P2-03) or publishing. */
-  readonly signingStatus: "debug_internal" | "unsigned";
+  /**
+   * Authoritative Unity build configuration, strictly distinct from cryptographic signing state (V3R-001):
+   * - `"development"`: `BuildOptions.Development` enabled (NOT eligible for production signing).
+   * - `"release_candidate"`: non-development build (`BuildOptions.Development` disabled), still
+   *   initially signed with Unity's default debug key (`useCustomKeystore = false`) until controlled re-signing.
+   */
+  readonly buildConfiguration: AndroidBuildConfiguration;
+  /**
+   * Cryptographic signing state produced by Unity `FactoryBuilder.BuildAndroid`:
+   * always `"debug_internal"` because `PlayerSettings.Android.useCustomKeystore = false` causes
+   * Unity to sign both development and non-development builds with Unity's default debug key (V3R-001).
+   * Internal Android pipeline NEVER performs production keystore signing (FCT-P2-03) or publishing.
+   */
+  readonly signingStatus: "debug_internal";
   readonly productionSigned: false;
   readonly published: false;
   readonly humanReviewCompleted: false;
@@ -359,6 +375,20 @@ export async function inspectAndroidToolchain(
       : `adb unavailable (${adbProbe.spawnError ?? `exit ${String(adbProbe.exitCode)}`}).`
   });
 
+  const zipalignName = process.platform === "win32" ? "zipalign.exe" : "zipalign";
+  const zipalignPath =
+    androidSdkPath !== null ? findNewestBuildToolsBinary(androidSdkPath, zipalignName) : null;
+  components.push({
+    component: "zipalign",
+    status: zipalignPath !== null ? "AVAILABLE" : "MISSING",
+    resolvedPath: zipalignPath,
+    versionInfo: zipalignPath !== null ? basename(dirname(zipalignPath)) : null,
+    detail:
+      zipalignPath !== null
+        ? `zipalign located under build-tools (${basename(dirname(zipalignPath))}).`
+        : "zipalign not found under Android SDK build-tools (required before apksigner for production APK signing in FCT-P2-03)."
+  });
+
   const apksignerName = process.platform === "win32" ? "apksigner.bat" : "apksigner";
   const apksignerPath =
     androidSdkPath !== null ? findNewestBuildToolsBinary(androidSdkPath, apksignerName) : null;
@@ -393,6 +423,28 @@ export async function inspectAndroidToolchain(
     detail: jarsignerAvailable
       ? "jarsigner CLI available (for AAB signing in FCT-P2-03)."
       : "jarsigner CLI unavailable (required for production AAB signing in FCT-P2-03)."
+  });
+
+  const keytoolName = process.platform === "win32" ? "keytool.exe" : "keytool";
+  const keytoolExe =
+    javaHome !== undefined &&
+    javaHome.trim().length > 0 &&
+    existsSync(resolve(javaHome.trim(), "bin", keytoolName))
+      ? resolve(javaHome.trim(), "bin", keytoolName)
+      : "keytool";
+  const keytoolProbe = await runner.run(keytoolExe, ["-help"], {
+    cwd: process.cwd(),
+    timeoutMs: 10_000
+  });
+  const keytoolAvailable = keytoolProbe.executed && keytoolProbe.exitCode === 0;
+  components.push({
+    component: "keytool",
+    status: keytoolAvailable ? "AVAILABLE" : "MISSING",
+    resolvedPath: keytoolAvailable ? keytoolExe : null,
+    versionInfo: null,
+    detail: keytoolAvailable
+      ? "keytool CLI available (for signer certificate inspection in FCT-P2-03)."
+      : "keytool CLI unavailable (recommended for independent AAB signer certificate cross-checking)."
   });
 
   const hasHardBlocker = blockers.length > 0;
@@ -477,7 +529,8 @@ export class AndroidBuildPipeline {
         targetPlatform: "android",
         outputFormat: request.outputFormat,
         developmentBuild: development,
-        signingStatus: development ? "debug_internal" : "unsigned",
+        buildConfiguration: development ? "development" : "release_candidate",
+        signingStatus: "debug_internal",
         productionSigned: false,
         published: false,
         humanReviewCompleted: false,
@@ -684,14 +737,16 @@ export class AndroidBuildPipeline {
       modifiedAtUtc: stats.mtime.toISOString()
     };
 
-    const signingSummaryLabel = development ? "debug signing only" : "unsigned release build";
+    const buildAndSigningSummaryLabel = development
+      ? "development build, Unity debug-signed"
+      : "non-development release candidate, Unity debug-signed (requires controlled re-signing for production)";
     return await finish({
       status: "PASS",
       executed: true,
       exitCode: unityOp.exitCode,
       terminationKind: unityOp.terminationKind,
       errorCode: null,
-      summary: `Built internal Android ${request.outputFormat.toUpperCase()} "${artifact.fileName}" (${artifact.byteLength} bytes, sha256=${artifact.sha256.slice(0, 12)}..., ${signingSummaryLabel}; pending Human Review).`,
+      summary: `Built internal Android ${request.outputFormat.toUpperCase()} "${artifact.fileName}" (${artifact.byteLength} bytes, sha256=${artifact.sha256.slice(0, 12)}..., ${buildAndSigningSummaryLabel}; pending Human Review).`,
       unityEditorVersion: unityOp.builderResult?.unityVersion ?? detectedVersion,
       toolchain,
       preBuildCompileOutcome,

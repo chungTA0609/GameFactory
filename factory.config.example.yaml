@@ -162,11 +162,29 @@ reviewGate:
 signing:
   # Required ONLY for stage: release_sign (Android production signing behind release approval gate).
   # Never expose signing secrets in repository files, logs, or LLM prompts.
+  # Unity builds NEVER receive these secrets (FactoryBuilder.cs forces useCustomKeystore = false).
   android:
     keystorePathSecretRef: "env:FACTORY_ANDROID_KEYSTORE_PATH"
     keystorePasswordSecretRef: "env:FACTORY_ANDROID_KEYSTORE_PASSWORD"
     keyAliasSecretRef: "env:FACTORY_ANDROID_KEY_ALIAS"
     keyPasswordSecretRef: "env:FACTORY_ANDROID_KEY_PASSWORD"
+    # Independently trusted public certificate SHA-256 fingerprint (64 hex) OR PEM/DER certificate file path.
+    # For Google Play AAB uploads, configure the registered Google Play UPLOAD certificate
+    # (distinct from Google Play's managed App Signing certificate).
+    uploadCertSha256: null
+    uploadCertPath: null
+    # For direct APK release distribution (or non-Play release channels), configure the release certificate.
+    releaseCertSha256: null
+    releaseCertPath: null
+    # Optional informational reference to Google Play's managed App Signing certificate (never substituted for uploadCert).
+    playAppSigningCertSha256: null
+    # Optional SHA-256 fingerprints of authorized internal debug certificates that may be stripped during AAB re-signing.
+    allowedDebugCertSha256s: []
+    # Optional explicit Android SDK / JDK signing tool paths (defaults to PATH lookup).
+    zipalignPath: null
+    apksignerPath: null
+    jarsignerPath: null
+    keytoolPath: null
 
 assets:
   # Authorized read-only root directories for `local_copy` assets (empty = fail-closed)

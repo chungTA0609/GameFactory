@@ -17,9 +17,21 @@ allowed_release_channels:
 
 android:
   # APK and AAB use distinct signing procedures (never conflated):
+  # APK order: zipalign -> zipalign -c -> apksigner sign -> apksigner verify --verbose --print-certs -> cert SHA-256 check.
+  # AAB order: inspect/strip old debug META-INF signatures -> jarsigner -> jarsigner -verify -strict -> X.509 cert SHA-256 check.
+  apk_alignment_tool: "zipalign"
   apk_signing_tool: "apksigner"
   aab_signing_tool: "jarsigner"
+  aab_cert_verification_tool: "keytool"
+  aab_resign_strip_existing_signatures: true
   require_signature_verification: true
+  require_expected_certificate_verification: true
+  forbid_development_builds: true
+  # Distinguish Google Play Upload Key (used to sign AABs uploaded to Play Console)
+  # from Google Play's managed App Signing Key (used by Play to re-sign delivered APKs).
+  upload_cert_sha256: "<REPLACE_WITH_GOOGLE_PLAY_UPLOAD_CERT_SHA256_OR_NULL>"
+  release_cert_sha256: "<REPLACE_WITH_DIRECT_RELEASE_CERT_SHA256_OR_NULL>"
+  play_app_signing_cert_sha256: null
   # Secret references ONLY (resolved from env/vault via P0-02 SecretStoreRegistry — never plaintext!):
   keystore_path_secret_ref: "env:FACTORY_ANDROID_KEYSTORE_PATH"
   keystore_password_secret_ref: "env:FACTORY_ANDROID_KEYSTORE_PASSWORD"

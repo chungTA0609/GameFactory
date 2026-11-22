@@ -466,7 +466,17 @@ export function sanitizeConfigForLogging(config: FactoryConfig): Record<string, 
           config.signing.android.keystorePasswordSecretRef
         ),
         keyAliasSecretRef: formatSecretRef(config.signing.android.keyAliasSecretRef),
-        keyPasswordSecretRef: formatSecretRef(config.signing.android.keyPasswordSecretRef)
+        keyPasswordSecretRef: formatSecretRef(config.signing.android.keyPasswordSecretRef),
+        uploadCertSha256: config.signing.android.uploadCertSha256,
+        uploadCertPath: config.signing.android.uploadCertPath,
+        releaseCertSha256: config.signing.android.releaseCertSha256,
+        releaseCertPath: config.signing.android.releaseCertPath,
+        playAppSigningCertSha256: config.signing.android.playAppSigningCertSha256,
+        allowedDebugCertSha256s: [...config.signing.android.allowedDebugCertSha256s],
+        zipalignPath: config.signing.android.zipalignPath,
+        apksignerPath: config.signing.android.apksignerPath,
+        jarsignerPath: config.signing.android.jarsignerPath,
+        keytoolPath: config.signing.android.keytoolPath
       }
     }
   };

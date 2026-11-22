@@ -1,7 +1,10 @@
 <#
 .SYNOPSIS
   Deterministic Internal Android APK/AAB Build Script (FCT-P2-01).
-  Builds strictly internal debug-signed Android artifacts through Unity batchmode (`FactoryBuilder.BuildAndroid`).
+  Builds Android artifacts through Unity batchmode (`FactoryBuilder.BuildAndroid`) with
+  `PlayerSettings.Android.useCustomKeystore = false` (Unity signs with its built-in debug key ->
+  `signingStatus = "debug_internal"`). Keeps `buildConfiguration` (`development` vs `release_candidate`)
+  strictly separate from cryptographic `signingStatus`.
   NEVER performs production release signing (FCT-P2-03) and NEVER auto-publishes.
 #>
 [CmdletBinding()]
@@ -86,6 +89,8 @@ if ($versionRaw -match "m_EditorVersion:\s*(\S+)") {
   $expectedVersion = $Matches[1]
 }
 
+$buildConfiguration = if ([bool]$Development) { "development" } else { "release_candidate" }
+
 $jobPayload = @{
   schemaVersion = "1.0"
   invocationId = $invocationId
@@ -108,6 +113,7 @@ if ($DryRun) {
   Write-Output (@{
     status = "NOT_VERIFIED"
     dryRun = $true
+    buildConfiguration = $buildConfiguration
     signingStatus = "debug_internal"
     productionSigned = $false
     published = $false
@@ -178,6 +184,7 @@ $metadata = @{
   snapshotHash = $SnapshotHash
   unityVersion = $resultJson.unityVersion
   outputFormat = $Format
+  buildConfiguration = $buildConfiguration
   outputPath = $outputPath
   byteLength = $fileInfo.Length
   sha256 = $sha256

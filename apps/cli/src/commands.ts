@@ -1,7 +1,15 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync
+} from "node:fs";
 import { hostname } from "node:os";
-import { resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import {
   ContractValidationError,
   type ReviewGateMode,
@@ -11,6 +19,7 @@ import {
 import {
   aggregateCostTelemetry,
   applyMigrations,
+  ArtifactStoreError,
   createFactoryRepositories,
   createMultiProjectCoordinatorFromFactoryConfig,
   createPostgresDatabaseFromConfig,
@@ -22,6 +31,9 @@ import {
   type VersionedPricingTable,
   FactoryConfigError,
   loadFactoryConfig,
+  MultiProjectError,
+  normalizeForFsCompare,
+  ReleaseGateError,
   resolveAndLoadGuardrailPolicy,
   redactSecretsFromText,
   RepositoryError,
@@ -31,9 +43,11 @@ import {
   SchedulerError,
   SecretStoreRegistry,
   SpecRevisionGovernanceService,
+  validateRelativeStorageRef,
   WorkflowEngine,
   WorkflowError,
   WorktreeError,
+  type AndroidReleaseSignResult,
   type DiskSpecArtifactPaths,
   type FactoryConfig,
   type FactoryRepositories,
@@ -1716,7 +1730,7 @@ async function executeDispatchedRunCommand(
     actor === undefined
   ) {
     process.stderr.write(
-      `Usage: factory ${mode.commandName} --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--commit] [--dry-run] [--format apk|aab] [--build-mode development|release-unsigned] [--scene-job <json>] [--guardrails-policy <yaml>] [--json]\n`
+      `Usage: factory ${mode.commandName} --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--commit] [--dry-run] [--format apk|aab] [--build-mode development|release-unsigned|release-candidate] [--scene-job <json>] [--guardrails-policy <yaml>] [--json]\n`
     );
     return 1;
   }
@@ -1730,15 +1744,17 @@ async function executeDispatchedRunCommand(
     androidOutputFormat = rawFormat;
   }
 
-  let androidBuildMode: "development" | "release_unsigned" | undefined;
+  let androidBuildMode: "development" | "release_unsigned" | "release_candidate" | undefined;
   if (rawBuildMode !== undefined) {
     if (rawBuildMode === "development") {
       androidBuildMode = "development";
     } else if (rawBuildMode === "release-unsigned" || rawBuildMode === "release_unsigned") {
       androidBuildMode = "release_unsigned";
+    } else if (rawBuildMode === "release-candidate" || rawBuildMode === "release_candidate") {
+      androidBuildMode = "release_candidate";
     } else {
       process.stderr.write(
-        'ERROR: --build-mode must be "development" or "release-unsigned" (production signing requires separate approval via `factory release sign`).\n'
+        'ERROR: --build-mode must be "development", "release-unsigned" (non-development release candidate; initially debug-signed by Unity), or "release-candidate". Production signing requires separate approval via `factory release sign`.\n'
       );
       return 1;
     }
@@ -2041,6 +2057,247 @@ export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<
   });
 }
 
+const CLI_FORBIDDEN_OUTPUT_SECRET_EXTENSIONS = [
+  ".jks",
+  ".keystore",
+  ".p12",
+  ".pfx",
+  ".pem",
+  ".key",
+  ".cer",
+  ".crt",
+  ".mobileprovision",
+  ".p8",
+  ".env"
+] as const;
+
+async function computeLocalFileSha256(filePath: string): Promise<string> {
+  return await new Promise<string>((resolvePromise, rejectPromise) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", (err) => rejectPromise(err));
+    stream.on("end", () => resolvePromise(hash.digest("hex")));
+  });
+}
+
+function canonicalizePathPreservingMissingTail(absPath: string): string {
+  const normalized = resolve(absPath);
+  const missingTail: string[] = [];
+  let cursor = normalized;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return normalized;
+    }
+    missingTail.unshift(basename(cursor));
+    cursor = parent;
+  }
+  const canonicalExisting = realpathSync.native(cursor);
+  return missingTail.length > 0 ? resolve(canonicalExisting, ...missingTail) : canonicalExisting;
+}
+
+function assertNoSymlinkInExistingAncestors(absPath: string, label: string): void {
+  const normalized = resolve(absPath);
+  const chain: string[] = [];
+  let cursor = normalized;
+  while (true) {
+    chain.unshift(cursor);
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+  for (const segmentPath of chain) {
+    if (!existsSync(segmentPath)) {
+      break;
+    }
+    const lstat = lstatSync(segmentPath);
+    if (lstat.isSymbolicLink()) {
+      throw new ArtifactStoreError(
+        "ART_SYMLINK_FORBIDDEN",
+        `${label} encounters symlink/reparse point at "${segmentPath}"; refusing operation.`
+      );
+    }
+  }
+}
+
+function isPathInsideOrEqual(parentCanonical: string, candidateCanonical: string): boolean {
+  const normParent = normalizeForFsCompare(parentCanonical);
+  const normCandidate = normalizeForFsCompare(candidateCanonical);
+  if (normParent === normCandidate) {
+    return true;
+  }
+  const sep = normParent.endsWith("/") ? "" : "/";
+  return normCandidate.startsWith(`${normParent}${sep}`);
+}
+
+function resolveSingleProjectFallbackArtifactPath(
+  repoRoot: string,
+  storageRef: string
+): { readonly canonicalFallbackRoot: string; readonly resolvedSourcePath: string } {
+  const canonicalRepoRoot = existsSync(resolve(repoRoot))
+    ? realpathSync.native(resolve(repoRoot))
+    : resolve(repoRoot);
+  const fallbackRoot = resolve(canonicalRepoRoot, ".factory-artifacts");
+  assertNoSymlinkInExistingAncestors(fallbackRoot, "Single-project fallback artifact root");
+  const canonicalFallbackRoot = existsSync(fallbackRoot)
+    ? realpathSync.native(fallbackRoot)
+    : fallbackRoot;
+
+  if (/[\u0000-\u001f\u007f]/.test(storageRef) || storageRef.trim().length === 0) {
+    throw new ArtifactStoreError(
+      "ART_PATH_ESCAPE",
+      `Artifact storageRef "${storageRef}" is empty or contains control characters.`
+    );
+  }
+
+  let candidatePath: string;
+  if (isAbsolute(storageRef) || /^[A-Za-z]:/.test(storageRef) || storageRef.startsWith("\\\\")) {
+    // Allow legacy single-project staging paths ONLY when strictly confined inside <repoRoot>/.factory-artifacts.
+    candidatePath = resolve(storageRef);
+  } else {
+    const { segments } = validateRelativeStorageRef(storageRef);
+    candidatePath = resolve(canonicalFallbackRoot, ...segments);
+  }
+
+  assertNoSymlinkInExistingAncestors(candidatePath, "Source artifact path");
+  const canonicalCandidate = canonicalizePathPreservingMissingTail(candidatePath);
+  if (!isPathInsideOrEqual(canonicalFallbackRoot, canonicalCandidate)) {
+    throw new ArtifactStoreError(
+      "ART_PATH_ESCAPE",
+      `Artifact storageRef "${storageRef}" resolves outside authorized single-project artifact root "${canonicalFallbackRoot}".`
+    );
+  }
+
+  return { canonicalFallbackRoot, resolvedSourcePath: canonicalCandidate };
+}
+
+function validateCustomSignedOutputPath(input: {
+  readonly rawOutputPath: string;
+  readonly format: "apk" | "aab";
+  readonly sourceArtifactPath: string;
+  readonly activeProjectId: string;
+  readonly activeProjectKey: string;
+  readonly artifactStoreRoot: string | null;
+  readonly otherManagedProjects: readonly {
+    readonly projectKey: string;
+    readonly repoRoot: string;
+    readonly worktreesRoot: string;
+    readonly artifactsRoot: string;
+  }[];
+}): string {
+  const trimmed = input.rawOutputPath.trim();
+  if (trimmed.length === 0 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new ArtifactStoreError(
+      "ART_INVALID_INPUT",
+      "Custom --output signed artifact path must be non-empty and free of control characters."
+    );
+  }
+  const expectedExt = `.${input.format}`;
+  const lowerName = basename(trimmed).toLowerCase();
+  if (!lowerName.endsWith(expectedExt)) {
+    throw new ArtifactStoreError(
+      "ART_INVALID_INPUT",
+      `Custom --output path "${trimmed}" must end with "${expectedExt}".`
+    );
+  }
+  for (const forbiddenExt of CLI_FORBIDDEN_OUTPUT_SECRET_EXTENSIONS) {
+    if (lowerName === ".env" || lowerName.startsWith(".env.") || lowerName.endsWith(forbiddenExt)) {
+      throw new ArtifactStoreError(
+        "ART_FORBIDDEN_SECRET_MATERIAL",
+        `Custom --output path "${trimmed}" uses forbidden credential/secret filename.`
+      );
+    }
+  }
+
+  const absOutput = resolve(trimmed);
+  assertNoSymlinkInExistingAncestors(absOutput, "Custom --output signed artifact path");
+  const canonicalOutput = canonicalizePathPreservingMissingTail(absOutput);
+  const canonicalSource = canonicalizePathPreservingMissingTail(input.sourceArtifactPath);
+
+  if (normalizeForFsCompare(canonicalOutput) === normalizeForFsCompare(canonicalSource)) {
+    throw new ArtifactStoreError(
+      "ART_COLLISION_DETECTED",
+      `Custom --output path "${canonicalOutput}" must not equal source artifact path; source artifacts are immutable.`
+    );
+  }
+  if (existsSync(absOutput)) {
+    throw new ArtifactStoreError(
+      "ART_COLLISION_DETECTED",
+      `Custom --output path "${canonicalOutput}" already exists; refusing to overwrite existing artifact data.`
+    );
+  }
+
+  // Prevent writing directly into the active store's content-addressed raw bucket (<storeRoot>/<projectKey>/...).
+  if (input.artifactStoreRoot !== null) {
+    const rawBucketRoot = resolve(input.artifactStoreRoot, input.activeProjectKey);
+    if (isPathInsideOrEqual(rawBucketRoot, canonicalOutput)) {
+      throw new ArtifactStoreError(
+        "ART_PATH_ESCAPE",
+        `Custom --output path "${canonicalOutput}" must not target the immutable content-addressed artifact bucket "${rawBucketRoot}".`
+      );
+    }
+  }
+
+  // Prevent writing into another managed project's roots in multi-project mode (V3R-003).
+  for (const other of input.otherManagedProjects) {
+    const forbiddenRoots = [
+      { label: "artifactsRoot", path: other.artifactsRoot },
+      { label: "repoRoot", path: other.repoRoot },
+      { label: "worktreesRoot", path: other.worktreesRoot }
+    ];
+    for (const root of forbiddenRoots) {
+      const canonicalForbidden = canonicalizePathPreservingMissingTail(root.path);
+      if (isPathInsideOrEqual(canonicalForbidden, canonicalOutput)) {
+        throw new ArtifactStoreError(
+          "ART_PATH_ESCAPE",
+          `Cross-project output denied: custom --output path "${canonicalOutput}" targets project "${other.projectKey}" ${root.label} ("${canonicalForbidden}").`
+        );
+      }
+    }
+  }
+
+  return canonicalOutput;
+}
+
+function buildBlockedSignResult(input: {
+  readonly status: "BLOCKED" | "FAIL";
+  readonly errorCode: string | null;
+  readonly summary: string;
+  readonly signingTool: "apksigner" | "jarsigner";
+  readonly sourceArtifactId: string;
+  readonly sourceArtifactSha256: string | null;
+  readonly releaseApprovalId: string | null;
+  readonly releaseChannel: string;
+  readonly artifactFormat: "apk" | "aab";
+}): AndroidReleaseSignResult {
+  return {
+    status: input.status,
+    executed: false,
+    errorCode: input.errorCode,
+    summary: input.summary,
+    signingTool: input.signingTool,
+    signingKeyRole:
+      input.artifactFormat === "aab" ? "google_play_upload_key" : "direct_release_key",
+    sourceArtifactId: input.sourceArtifactId,
+    sourceArtifactSha256: input.sourceArtifactSha256,
+    signedArtifactPath: null,
+    signedArtifactSha256: null,
+    signatureVerified: false,
+    verifiedSignerSha256: null,
+    verifiedSignerSubject: null,
+    strippedExistingSignatureFiles: [],
+    apkAlignedBeforeSigning: input.artifactFormat === "apk" ? false : null,
+    releaseApprovalId: input.releaseApprovalId,
+    releaseChannel: input.releaseChannel,
+    published: false as const,
+    publishAuthorizationRequired: true as const,
+    completedAtUtc: new Date().toISOString()
+  };
+}
+
 export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<number> {
   const projectKey = getStringFlag(args, "project");
   const featureId = getStringFlag(args, "feature");
@@ -2088,6 +2345,46 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
     }
 
     const runtime = createProductionFactoryRuntime({ config, db, repos, project });
+    if (runtime.multiProjectCoordinator !== null) {
+      runtime.multiProjectCoordinator.assertProjectScopedRecord(
+        project.id,
+        feature,
+        "feature"
+      );
+      runtime.multiProjectCoordinator.assertProjectScopedRecord(
+        project.id,
+        artifact,
+        "product_artifact"
+      );
+    }
+
+    if (artifact.storageBackend !== "local_fs") {
+      throw new ArtifactStoreError(
+        "ART_INVALID_INPUT",
+        `Unsupported storageBackend "${artifact.storageBackend}" for local Android release signing; only "local_fs" artifacts can be resolved by the local signing pipeline.`
+      );
+    }
+
+    // Load linked authoritative BuildRecord (when present) to cross-verify buildConfiguration & PASS status (V3R-001).
+    let linkedBuildConfiguration: string | null | undefined;
+    let linkedBuildError: string | null = null;
+    if (artifact.buildRecordId !== null) {
+      const linkedBuild = await repos.artifactsRelease.getBuildById(artifact.buildRecordId);
+      if (linkedBuild === undefined) {
+        linkedBuildError = `Linked build_records row "${artifact.buildRecordId}" for artifact "${artifact.id}" was not found.`;
+      } else if (
+        linkedBuild.projectId !== project.id ||
+        linkedBuild.featureRecordId !== feature.id ||
+        linkedBuild.specRevisionId !== artifact.specRevisionId
+      ) {
+        linkedBuildError = `Linked build_records row "${artifact.buildRecordId}" ownership does not match artifact "${artifact.id}".`;
+      } else if (linkedBuild.buildStatus !== "PASS") {
+        linkedBuildError = `Linked build_records row "${artifact.buildRecordId}" has non-PASS status "${linkedBuild.buildStatus}".`;
+      } else {
+        linkedBuildConfiguration = linkedBuild.buildConfiguration;
+      }
+    }
+
     const releaseApproval = await repos.artifactsRelease.getApprovedReleaseForArtifact(
       artifact.id,
       releaseChannel
@@ -2122,157 +2419,408 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
       requireVerifiedApproverIdentity: true as const
     };
 
-    const sourceArtifactPath =
-      runtime.artifactStore !== null && artifact.storageBackend === "local_fs"
-        ? resolve(config.paths.artifactsRoot!, artifact.storageRef)
-        : resolve(artifact.storageRef);
+    // V3R-003: Resolve source & default signed output paths strictly through the authoritative
+    // runtime artifact store (`runtime.artifactStore`) selected for the active project —
+    // NEVER directly via `config.paths.artifactsRoot!`.
+    let sourceArtifactPath: string;
+    let defaultSignedOutputPath: string;
+
+    if (runtime.artifactStore !== null) {
+      sourceArtifactPath = runtime.artifactStore.resolveStoredArtifactPath(artifact.storageRef, {
+        expectedProjectKey: project.projectKey,
+        expectedFeatureId: feature.featureId,
+        expectedArtifactType: artifact.artifactType,
+        requireExists: false
+      });
+      defaultSignedOutputPath =
+        outputPath === undefined
+          ? runtime.artifactStore.resolveSignedOutputPath({
+              projectKey: project.projectKey,
+              featureId: feature.featureId,
+              sourceArtifactId: artifact.id,
+              format: artifact.artifactType
+            })
+          : "";
+    } else {
+      if (runtime.multiProjectCoordinator !== null) {
+        throw new MultiProjectError(
+          "MP_INVALID_CONFIG",
+          `Multi-project runtime for "${project.projectKey}" is missing an initialized project artifactStore.`
+        );
+      }
+      const fallback = resolveSingleProjectFallbackArtifactPath(
+        project.repoRoot,
+        artifact.storageRef
+      );
+      sourceArtifactPath = fallback.resolvedSourcePath;
+      if (outputPath === undefined) {
+        const candidateDefault = resolve(
+          fallback.canonicalFallbackRoot,
+          "signed",
+          project.projectKey,
+          feature.featureId,
+          `${artifact.id}-signed.${artifact.artifactType}`
+        );
+        assertNoSymlinkInExistingAncestors(candidateDefault, "Default signed artifact output path");
+        const canonicalDefault = canonicalizePathPreservingMissingTail(candidateDefault);
+        if (!isPathInsideOrEqual(fallback.canonicalFallbackRoot, canonicalDefault)) {
+          throw new ArtifactStoreError(
+            "ART_PATH_ESCAPE",
+            `Default signed output path "${canonicalDefault}" escapes single-project artifact root "${fallback.canonicalFallbackRoot}".`
+          );
+        }
+        if (existsSync(candidateDefault)) {
+          throw new ArtifactStoreError(
+            "ART_COLLISION_DETECTED",
+            `Default signed output path "${canonicalDefault}" already exists; refusing to overwrite existing artifact data.`
+          );
+        }
+        defaultSignedOutputPath = canonicalDefault;
+      } else {
+        defaultSignedOutputPath = "";
+      }
+    }
+
+    const otherManagedProjects =
+      runtime.multiProjectCoordinator !== null
+        ? runtime.multiProjectCoordinator
+            .listProjects()
+            .filter((p) => p.projectId !== project.id)
+        : [];
 
     const outputSignedPath =
       outputPath !== undefined
-        ? resolve(outputPath)
-        : resolve(
-            config.paths.artifactsRoot ?? resolve(project.repoRoot, ".factory-artifacts"),
-            "signed",
-            project.projectKey,
-            feature.featureId,
-            `${artifact.id}-signed.${artifact.artifactType}`
-          );
+        ? validateCustomSignedOutputPath({
+            rawOutputPath: outputPath,
+            format: artifact.artifactType,
+            sourceArtifactPath,
+            activeProjectId: project.id,
+            activeProjectKey: project.projectKey,
+            artifactStoreRoot: runtime.effectiveArtifactsRoot,
+            otherManagedProjects
+          })
+        : defaultSignedOutputPath;
 
-    // Pre-evaluate gate cleanly for truthful reporting even if source file is absent on disk.
-    const preGate = evaluateReleaseSigningGate({
-      policy,
-      projectId: project.id,
-      featureRecordId: feature.id,
-      specRevisionId: artifact.specRevisionId,
-      specRevision: artifact.specRevision,
-      snapshotHash: artifact.snapshotHash,
-      specApproved,
-      humanReviewCompleted: completion.eligibleForCompletion,
-      artifactId: artifact.id,
-      artifactFormat: artifact.artifactType,
-      actualArtifactSha256: artifact.sha256,
-      releaseChannel,
-      releaseApproval
-    });
+    const requiredTool: "apksigner" | "jarsigner" =
+      artifact.artifactType === "apk" ? "apksigner" : "jarsigner";
 
-    const signResult = preGate.allowed
-      ? await runtime.releaseSigner.signApprovedAndroidRelease({
-          policy,
-          factoryConfig: config,
-          secretStores: runtime.secretStores,
-          projectId: project.id,
-          featureRecordId: feature.id,
-          specRevisionId: artifact.specRevisionId,
-          specRevision: artifact.specRevision,
-          snapshotHash: artifact.snapshotHash,
-          specApproved,
-          humanReviewCompleted: completion.eligibleForCompletion,
-          sourceArtifactId: artifact.id,
-          sourceArtifactPath,
-          outputSignedPath,
-          artifactFormat: artifact.artifactType,
-          releaseChannel,
-          releaseApproval,
-          actor
-        })
-      : {
-          status: "BLOCKED" as const,
-          executed: false,
-          errorCode: preGate.errorCode,
-          summary: preGate.reason,
-          signingTool: preGate.requiredSigningTool as "apksigner" | "jarsigner",
-          sourceArtifactId: artifact.id,
-          sourceArtifactSha256: artifact.sha256,
-          signedArtifactPath: null,
-          signedArtifactSha256: null,
-          signatureVerified: false,
-          releaseApprovalId: releaseApproval?.id ?? null,
-          releaseChannel,
-          published: false as const,
-          publishAuthorizationRequired: true as const,
-          completedAtUtc: new Date().toISOString()
-        };
+    let signResult: AndroidReleaseSignResult;
 
-    let signedArtifactId: string | null = null;
-    if (
-      signResult.status === "PASS" &&
-      signResult.signedArtifactPath !== null &&
-      signResult.signedArtifactSha256 !== null
-    ) {
-      let storageRef = signResult.signedArtifactPath;
-      let fileName = `${artifact.id}-signed.${artifact.artifactType}`;
-      let byteLength: number | null = null;
-      if (runtime.artifactStore !== null) {
-        const stored = await runtime.artifactStore.storeArtifactFile({
-          projectKey: project.projectKey,
-          featureId: feature.featureId,
-          artifactType: artifact.artifactType,
-          sourceFilePath: signResult.signedArtifactPath,
-          preferredFileName: fileName,
-          expectedSha256: signResult.signedArtifactSha256
-        });
-        storageRef = stored.storageRef;
-        fileName = stored.fileName;
-        byteLength = stored.byteLength;
-      }
-      const signedRecord = await repos.artifactsRelease.registerProductArtifact({
+    if (linkedBuildError !== null) {
+      signResult = buildBlockedSignResult({
+        status: "BLOCKED",
+        errorCode: "REL_DEVELOPMENT_BUILD_FORBIDDEN",
+        summary: linkedBuildError,
+        signingTool: requiredTool,
+        sourceArtifactId: artifact.id,
+        sourceArtifactSha256: artifact.sha256,
+        releaseApprovalId: releaseApproval?.id ?? null,
+        releaseChannel,
+        artifactFormat: artifact.artifactType
+      });
+    } else {
+      // Pre-evaluate gate cleanly for truthful reporting even if source file is absent on disk.
+      const preGate = evaluateReleaseSigningGate({
+        policy,
         projectId: project.id,
         featureRecordId: feature.id,
         specRevisionId: artifact.specRevisionId,
         specRevision: artifact.specRevision,
         snapshotHash: artifact.snapshotHash,
-        taskId: artifact.taskId,
-        attemptId: artifact.attemptId,
-        buildRecordId: artifact.buildRecordId,
-        gitCommitSha: artifact.gitCommitSha,
-        artifactType: artifact.artifactType,
-        storageBackend: "local_fs",
-        storageRef,
-        fileName,
-        byteLength,
-        sha256: signResult.signedArtifactSha256,
-        buildTarget: "android",
-        unityVersion: artifact.unityVersion,
-        buildConfiguration: "production_signed",
-        signingStatus: "production_signed",
-        metadata: {
-          sourceArtifactId: artifact.id,
-          releaseApprovalId: releaseApproval?.id ?? null,
-          releaseChannel
-        },
-        createdBy: actor
+        specApproved,
+        humanReviewCompleted: completion.eligibleForCompletion,
+        artifactId: artifact.id,
+        artifactFormat: artifact.artifactType,
+        artifactBuildConfiguration: artifact.buildConfiguration,
+        ...(linkedBuildConfiguration !== undefined ? { linkedBuildConfiguration } : {}),
+        sourceSigningStatus: artifact.signingStatus,
+        actualArtifactSha256: artifact.sha256,
+        releaseChannel,
+        releaseApproval
       });
-      signedArtifactId = signedRecord.id;
+
+      if (!preGate.allowed) {
+        signResult = buildBlockedSignResult({
+          status: "BLOCKED",
+          errorCode: preGate.errorCode,
+          summary: preGate.reason,
+          signingTool: preGate.requiredSigningTool as "apksigner" | "jarsigner",
+          sourceArtifactId: artifact.id,
+          sourceArtifactSha256: artifact.sha256,
+          releaseApprovalId: releaseApproval?.id ?? null,
+          releaseChannel,
+          artifactFormat: artifact.artifactType
+        });
+      } else {
+        // V3R-003: Verify source artifact exists as a regular non-symlink file inside the active
+        // project's artifact store AND matches the persisted SHA-256 BEFORE invoking signing tools.
+        let sourceIntegrityOk = false;
+        let sourceIntegrityErrorCode: string = "REL_SOURCE_ARTIFACT_MISSING";
+        let sourceIntegrityErrorMsg = "";
+        let verifiedSourceSha256: string | null = null;
+
+        try {
+          if (runtime.artifactStore !== null) {
+            const verified = await runtime.artifactStore.resolveAndVerifyStoredArtifact({
+              storageRef: artifact.storageRef,
+              expectedSha256: artifact.sha256,
+              expectedProjectKey: project.projectKey,
+              expectedFeatureId: feature.featureId,
+              expectedArtifactType: artifact.artifactType
+            });
+            sourceArtifactPath = verified.absolutePath;
+            verifiedSourceSha256 = verified.sha256;
+            sourceIntegrityOk = true;
+          } else {
+            if (!existsSync(sourceArtifactPath)) {
+              throw new ArtifactStoreError(
+                "ART_SOURCE_MISSING",
+                `Source artifact missing on disk at "${sourceArtifactPath}".`
+              );
+            }
+            const srcLstat = lstatSync(sourceArtifactPath);
+            if (srcLstat.isSymbolicLink() || !srcLstat.isFile()) {
+              throw new ArtifactStoreError(
+                "ART_SYMLINK_FORBIDDEN",
+                `Source artifact "${sourceArtifactPath}" must be a regular non-symlink file.`
+              );
+            }
+            const actualDiskSha256 = await computeLocalFileSha256(sourceArtifactPath);
+            if (actualDiskSha256.toLowerCase() !== artifact.sha256.toLowerCase()) {
+              throw new ArtifactStoreError(
+                "ART_HASH_MISMATCH",
+                `Source artifact on-disk SHA-256 (${actualDiskSha256}) disagrees with persisted artifact SHA-256 (${artifact.sha256}).`
+              );
+            }
+            verifiedSourceSha256 = actualDiskSha256;
+            sourceIntegrityOk = true;
+          }
+        } catch (integrityError) {
+          sourceIntegrityOk = false;
+          if (integrityError instanceof ArtifactStoreError) {
+            sourceIntegrityErrorCode =
+              integrityError.code === "ART_HASH_MISMATCH"
+                ? "REL_APPROVAL_HASH_MISMATCH"
+                : integrityError.code === "ART_SOURCE_MISSING"
+                  ? "REL_SOURCE_ARTIFACT_MISSING"
+                  : integrityError.code;
+            sourceIntegrityErrorMsg = integrityError.message;
+          } else {
+            sourceIntegrityErrorCode = "REL_SOURCE_ARTIFACT_MISSING";
+            sourceIntegrityErrorMsg =
+              integrityError instanceof Error
+                ? integrityError.message
+                : "Failed to verify source artifact integrity on disk.";
+          }
+        }
+
+        if (!sourceIntegrityOk) {
+          signResult = buildBlockedSignResult({
+            status: "BLOCKED",
+            errorCode: sourceIntegrityErrorCode,
+            summary: sourceIntegrityErrorMsg,
+            signingTool: requiredTool,
+            sourceArtifactId: artifact.id,
+            sourceArtifactSha256: verifiedSourceSha256 ?? artifact.sha256,
+            releaseApprovalId: releaseApproval?.id ?? null,
+            releaseChannel,
+            artifactFormat: artifact.artifactType
+          });
+        } else {
+          signResult = await runtime.releaseSigner.signApprovedAndroidRelease({
+            policy,
+            factoryConfig: config,
+            secretStores: runtime.secretStores,
+            projectId: project.id,
+            featureRecordId: feature.id,
+            specRevisionId: artifact.specRevisionId,
+            specRevision: artifact.specRevision,
+            snapshotHash: artifact.snapshotHash,
+            specApproved,
+            humanReviewCompleted: completion.eligibleForCompletion,
+            sourceArtifactId: artifact.id,
+            sourceArtifactPath,
+            outputSignedPath,
+            artifactFormat: artifact.artifactType,
+            artifactBuildConfiguration: artifact.buildConfiguration,
+            ...(linkedBuildConfiguration !== undefined ? { linkedBuildConfiguration } : {}),
+            sourceSigningStatus: artifact.signingStatus,
+            releaseChannel,
+            releaseApproval,
+            actor
+          });
+        }
+      }
     }
 
-    await repos.artifactsRelease.recordSigningEvent({
-      projectId: project.id,
-      featureRecordId: feature.id,
-      specRevisionId: artifact.specRevisionId,
-      releaseApprovalId: releaseApproval?.id ?? null,
-      sourceArtifactId: artifact.id,
-      sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
-      signedArtifactId,
-      signedArtifactSha256: signResult.signedArtifactSha256,
-      releaseChannel,
-      signingTool: signResult.signingTool,
-      status: signResult.status,
-      actor,
-      summary: signResult.summary
-    });
+    let signedArtifactId: string | null = null;
+    let finalSignResult: AndroidReleaseSignResult = signResult;
 
-    writeJsonOrText(asJson, { signResult, signedArtifactId }, () =>
+    if (
+      signResult.status === "PASS" &&
+      signResult.signedArtifactPath !== null &&
+      signResult.signedArtifactSha256 !== null &&
+      signResult.signatureVerified
+    ) {
+      let storedNonDeduplicatedPath: string | null = null;
+      try {
+        let storageRef = signResult.signedArtifactPath;
+        let fileName = `${artifact.id}-signed.${artifact.artifactType}`;
+        let byteLength: number | null = statSync(signResult.signedArtifactPath).size;
+        if (runtime.artifactStore !== null) {
+          const stored = await runtime.artifactStore.storeArtifactFile({
+            projectKey: project.projectKey,
+            featureId: feature.featureId,
+            artifactType: artifact.artifactType,
+            sourceFilePath: signResult.signedArtifactPath,
+            preferredFileName: fileName,
+            expectedSha256: signResult.signedArtifactSha256
+          });
+          storageRef = stored.storageRef;
+          fileName = stored.fileName;
+          byteLength = stored.byteLength;
+          if (!stored.deduplicated) {
+            storedNonDeduplicatedPath = stored.absolutePath;
+          }
+        }
+
+        const effectiveBuildConfiguration =
+          artifact.buildConfiguration ?? linkedBuildConfiguration ?? "release_candidate";
+
+        // V3R-001 Scenario 15: Persist signed product_artifacts row + PASS signing_events row
+        // atomically in ONE PostgreSQL transaction so registration failures never emit PASS.
+        const persisted = await repos.artifactsRelease.recordSignedArtifactAndSigningEvent({
+          signedArtifact: {
+            projectId: project.id,
+            featureRecordId: feature.id,
+            specRevisionId: artifact.specRevisionId,
+            specRevision: artifact.specRevision,
+            snapshotHash: artifact.snapshotHash,
+            taskId: artifact.taskId,
+            attemptId: artifact.attemptId,
+            buildRecordId: artifact.buildRecordId,
+            gitCommitSha: artifact.gitCommitSha,
+            artifactType: artifact.artifactType,
+            storageBackend: "local_fs",
+            storageRef,
+            fileName,
+            byteLength,
+            sha256: signResult.signedArtifactSha256,
+            buildTarget: "android",
+            unityVersion: artifact.unityVersion,
+            buildConfiguration: effectiveBuildConfiguration,
+            signingStatus: "production_signed",
+            metadata: {
+              sourceArtifactId: artifact.id,
+              sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
+              releaseApprovalId: releaseApproval?.id ?? null,
+              releaseChannel,
+              signingTool: signResult.signingTool,
+              signingKeyRole: signResult.signingKeyRole,
+              verifiedSignerSha256: signResult.verifiedSignerSha256,
+              verifiedSignerSubject: signResult.verifiedSignerSubject,
+              strippedExistingSignatureFiles: signResult.strippedExistingSignatureFiles,
+              apkAlignedBeforeSigning: signResult.apkAlignedBeforeSigning,
+              signedOutputPath: signResult.signedArtifactPath
+            },
+            createdBy: actor
+          },
+          signingEvent: {
+            projectId: project.id,
+            featureRecordId: feature.id,
+            specRevisionId: artifact.specRevisionId,
+            releaseApprovalId: releaseApproval?.id ?? null,
+            sourceArtifactId: artifact.id,
+            sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
+            releaseChannel,
+            signingTool: signResult.signingTool,
+            actor,
+            summary: signResult.summary
+          }
+        });
+        signedArtifactId = persisted.signedArtifact.id;
+      } catch (registrationError) {
+        // V3R-001 Failure Scenario 15: Clean up unregistered signed output & newly copied store file
+        // (NEVER touching sourceArtifactPath!), record a FAIL signing event with null signedArtifactId,
+        // and refuse PASS output.
+        for (const candidateCleanup of [signResult.signedArtifactPath, storedNonDeduplicatedPath]) {
+          if (
+            candidateCleanup !== null &&
+            normalizeForFsCompare(candidateCleanup) !== normalizeForFsCompare(sourceArtifactPath)
+          ) {
+            try {
+              rmSync(candidateCleanup, { force: true });
+            } catch {
+              // Best-effort cleanup of unregistered output file.
+            }
+          }
+        }
+        const regReason = `Signed artifact registration failed after cryptographic signing: ${registrationError instanceof Error ? registrationError.message : String(registrationError)}`;
+        finalSignResult = {
+          ...signResult,
+          status: "FAIL",
+          errorCode:
+            registrationError instanceof RepositoryError ||
+            registrationError instanceof ArtifactStoreError
+              ? registrationError.code
+              : "REL_SIGNING_EXECUTION_FAILED",
+          summary: regReason,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false
+        };
+        try {
+          await repos.artifactsRelease.recordSigningEvent({
+            projectId: project.id,
+            featureRecordId: feature.id,
+            specRevisionId: artifact.specRevisionId,
+            releaseApprovalId: releaseApproval?.id ?? null,
+            sourceArtifactId: artifact.id,
+            sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
+            signedArtifactId: null,
+            signedArtifactSha256: null,
+            releaseChannel,
+            signingTool: signResult.signingTool,
+            status: "FAIL",
+            actor,
+            summary: regReason
+          });
+        } catch {
+          // Preserve primary registration failure reporting.
+        }
+      }
+    } else {
+      await repos.artifactsRelease.recordSigningEvent({
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: artifact.specRevisionId,
+        releaseApprovalId: releaseApproval?.id ?? null,
+        sourceArtifactId: artifact.id,
+        sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
+        signedArtifactId: null,
+        signedArtifactSha256: null,
+        releaseChannel,
+        signingTool: signResult.signingTool,
+        status: signResult.status,
+        actor,
+        summary: signResult.summary
+      });
+    }
+
+    writeJsonOrText(asJson, { signResult: finalSignResult, signedArtifactId }, () =>
       [
-        `Release Signing ${signResult.status} [${signResult.signingTool}] (${projectKey}/${featureId})`,
-        `  source_artifact:  ${artifact.id} (${artifact.sha256.slice(0, 12)}...)`,
+        `Release Signing ${finalSignResult.status} [${finalSignResult.signingTool}] (${projectKey}/${featureId})`,
+        `  source_artifact:  ${artifact.id} (${artifact.sha256.slice(0, 12)}..., config=${artifact.buildConfiguration ?? "unknown"}, signing=${artifact.signingStatus})`,
         `  signed_artifact:  ${signedArtifactId ?? "none"}`,
-        `  error_code:       ${signResult.errorCode ?? "none"}`,
+        `  signer_cert_sha:  ${finalSignResult.verifiedSignerSha256 ?? "unverified"}`,
+        `  key_role:         ${finalSignResult.signingKeyRole ?? "none"}`,
+        `  error_code:       ${finalSignResult.errorCode ?? "none"}`,
         `  published:        false (separate PublishApprovalRecord required)`,
-        `  summary:          ${signResult.summary}`
+        `  summary:          ${finalSignResult.summary}`
       ].join("\n")
     );
 
-    return signResult.status === "PASS" ? 0 : signResult.status === "BLOCKED" ? 2 : 1;
+    return finalSignResult.status === "PASS" ? 0 : finalSignResult.status === "BLOCKED" ? 2 : 1;
   });
 }
 
@@ -2284,7 +2832,10 @@ export function formatCliError(error: unknown): string {
     error instanceof RepositoryError ||
     error instanceof CliArgError ||
     error instanceof SchedulerError ||
-    error instanceof WorktreeError
+    error instanceof WorktreeError ||
+    error instanceof ArtifactStoreError ||
+    error instanceof ReleaseGateError ||
+    error instanceof MultiProjectError
   ) {
     const prefix = `[${error.code}] `;
     const msg = error.message.startsWith(prefix) ? error.message : `${prefix}${error.message}`;

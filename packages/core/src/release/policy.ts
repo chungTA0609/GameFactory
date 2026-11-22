@@ -21,6 +21,30 @@ const FORBIDDEN_NON_HUMAN_ACTORS = new Set([
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
+/**
+ * Persisted non-development build configurations eligible to enter controlled production signing.
+ * `"release_unsigned"` is retained as a legacy/CLI-compatible non-development release candidate alias;
+ * `"development"` and null/unknown configurations are strictly forbidden for production signing (V3R-001).
+ */
+export const PRODUCTION_ELIGIBLE_BUILD_CONFIGURATIONS: ReadonlySet<string> = new Set([
+  "release",
+  "release_candidate",
+  "release_unsigned"
+]);
+
+export function isProductionEligibleBuildConfiguration(
+  buildConfiguration: string | null | undefined
+): boolean {
+  if (buildConfiguration === null || buildConfiguration === undefined) {
+    return false;
+  }
+  const normalized = buildConfiguration.trim().toLowerCase();
+  if (normalized.length === 0 || normalized === "development" || normalized === "debug") {
+    return false;
+  }
+  return PRODUCTION_ELIGIBLE_BUILD_CONFIGURATIONS.has(normalized);
+}
+
 export const DEFAULT_RELEASE_SIGNING_POLICY: ReleaseSigningPolicy = {
   signingEnabled: false,
   requireExplicitReleaseApproval: true,
@@ -99,6 +123,60 @@ export function evaluateReleaseSigningGate(
       requiredSigningTool,
       reason:
         "Required Human Review is incomplete; internal build success never authorizes production signing.",
+      publishAuthorized: false
+    };
+  }
+
+  // Enforce persisted non-development build eligibility BEFORE release approval or signing secrets (V3R-001).
+  // A development build is NEVER eligible for production signing, even if signed with a debug key.
+  if (!isProductionEligibleBuildConfiguration(input.artifactBuildConfiguration)) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: "REL_DEVELOPMENT_BUILD_FORBIDDEN",
+      requiredSigningTool,
+      reason: `Artifact "${input.artifactId}" has persisted build_configuration="${String(input.artifactBuildConfiguration ?? "null")}", which is ineligible for production signing (expected a non-development release candidate configuration, never "development").`,
+      publishAuthorized: false
+    };
+  }
+
+  if (input.linkedBuildConfiguration !== undefined) {
+    if (!isProductionEligibleBuildConfiguration(input.linkedBuildConfiguration)) {
+      return {
+        allowed: false,
+        status: "BLOCKED",
+        errorCode: "REL_DEVELOPMENT_BUILD_FORBIDDEN",
+        requiredSigningTool,
+        reason: `Linked build_records row for artifact "${input.artifactId}" has persisted build_configuration="${String(input.linkedBuildConfiguration ?? "null")}", which is ineligible for production signing.`,
+        publishAuthorized: false
+      };
+    }
+    if (
+      input.linkedBuildConfiguration!.trim().toLowerCase() !==
+      input.artifactBuildConfiguration!.trim().toLowerCase()
+    ) {
+      return {
+        allowed: false,
+        status: "BLOCKED",
+        errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+        requiredSigningTool,
+        reason: `Persisted build_configuration mismatch between product_artifacts ("${input.artifactBuildConfiguration}") and linked build_records ("${input.linkedBuildConfiguration}") for artifact "${input.artifactId}".`,
+        publishAuthorized: false
+      };
+    }
+  }
+
+  if (
+    input.sourceSigningStatus !== undefined &&
+    input.sourceSigningStatus !== "debug_internal" &&
+    input.sourceSigningStatus !== "unsigned"
+  ) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+      requiredSigningTool,
+      reason: `Source artifact "${input.artifactId}" has signing_status="${input.sourceSigningStatus}"; only "debug_internal" or "unsigned" non-development source artifacts may enter production signing.`,
       publishAuthorized: false
     };
   }

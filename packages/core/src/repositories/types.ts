@@ -494,6 +494,9 @@ export interface AcquireLeaseInput {
 
 export interface RenewLeaseInput {
   readonly leaseId: string;
+  readonly projectId?: string;
+  readonly resourceType?: LeaseResourceType;
+  readonly resourceKey?: string;
   readonly holderId: string;
   readonly fencingToken: number;
   readonly ttlMs: number;
@@ -504,6 +507,10 @@ export interface RenewLeaseInput {
 
 export interface VerifyLeaseInput {
   readonly leaseId: string;
+  readonly projectId?: string;
+  readonly resourceType?: LeaseResourceType;
+  readonly resourceKey?: string;
+  readonly slotId?: string;
   readonly holderId: string;
   readonly fencingToken: number;
   readonly taskId?: string | null;

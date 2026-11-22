@@ -1,14 +1,45 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, createReadStream, existsSync, mkdirSync, rmSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync
+} from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import {
   redactSecretsFromText,
   resolveConfiguredSecret,
   type RedactedSecret
 } from "../config/index.js";
 import { ChildProcessCommandRunner } from "../static-checks/index.js";
+import {
+  ArchiveSecurityError,
+  inspectAabArchive,
+  inspectApkArchiveStructure,
+  sanitizeAabArchiveForResigning
+} from "./aab-archive.js";
+import {
+  isAndroidDebugCertificate,
+  isAuthorizedReplaceableSourceDebugSigner,
+  loadTrustedPublicCertificate,
+  normalizeCertificateSha256,
+  parseApksignerVerifyOutput,
+  parseJarsignerVerifyOutput,
+  parseKeytoolPrintcertJarfileOutput
+} from "./cert-verify.js";
+import type { ReleaseGateErrorCode } from "./errors.js";
 import { evaluateReleaseSigningGate } from "./policy.js";
-import type { AndroidReleaseSignRequest, AndroidReleaseSignResult } from "./types.js";
+import type {
+  AndroidReleaseSignRequest,
+  AndroidReleaseSignResult,
+  AndroidSigningKeyRole,
+  VerifiedSignerCertificateInfo
+} from "./types.js";
 
 async function sha256File(filePath: string): Promise<string> {
   return await new Promise<string>((resolvePromise, rejectPromise) => {
@@ -20,15 +51,230 @@ async function sha256File(filePath: string): Promise<string> {
   });
 }
 
+function normalizeFsPathKey(p: string): string {
+  const normalized = resolve(p).replaceAll("/", "\\").replace(/\\+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function discoverBuildToolsBinary(
+  env: Readonly<Record<string, string | undefined>>,
+  binaryName: string
+): string | null {
+  const sdkRoot = env["ANDROID_HOME"] ?? env["ANDROID_SDK_ROOT"];
+  if (sdkRoot === undefined || sdkRoot.trim().length === 0) {
+    return null;
+  }
+  const buildToolsDir = resolve(sdkRoot.trim(), "build-tools");
+  if (!existsSync(buildToolsDir)) {
+    return null;
+  }
+  try {
+    const versions = readdirSync(buildToolsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    for (const ver of versions) {
+      const candidate = resolve(buildToolsDir, ver, binaryName);
+      if (existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function discoverJdkBinary(
+  env: Readonly<Record<string, string | undefined>>,
+  binaryName: string
+): string | null {
+  const javaHome = env["JAVA_HOME"];
+  if (javaHome === undefined || javaHome.trim().length === 0) {
+    return null;
+  }
+  const candidate = resolve(javaHome.trim(), "bin", binaryName);
+  return existsSync(candidate) ? candidate : null;
+}
+
+function resolveSiblingKeytoolFromJarsigner(jarsignerExe: string): string | null {
+  const trimmed = jarsignerExe.trim();
+  if (!trimmed.includes("/") && !trimmed.includes("\\")) {
+    return null;
+  }
+  const keytoolName = process.platform === "win32" ? "keytool.exe" : "keytool";
+  const sibling = resolve(dirname(trimmed), keytoolName);
+  return existsSync(sibling) ? sibling : null;
+}
+
+interface ResolvedExpectedCertificate {
+  readonly keyRole: AndroidSigningKeyRole;
+  readonly expectedSha256: string;
+  readonly sourceDescription: string;
+}
+
+function resolveExpectedSigningCertificate(
+  request: AndroidReleaseSignRequest,
+  allowedDebugFingerprints: ReadonlySet<string>
+):
+  | { readonly ok: true; readonly value: ResolvedExpectedCertificate }
+  | { readonly ok: false; readonly errorCode: ReleaseGateErrorCode; readonly reason: string } {
+  const androidSigning = request.factoryConfig.signing.android;
+  const keyRole: AndroidSigningKeyRole =
+    request.expectedSigningKeyRole ??
+    (request.artifactFormat === "aab" ? "google_play_upload_key" : "direct_release_key");
+
+  // Explicitly separate Google Play Upload Key (AAB), Direct Release Key (APK / other channels),
+  // and Google Play App Signing Key (managed by Google Play — NEVER substituted for upload signing).
+  const rawSha =
+    request.expectedCertificateSha256 ??
+    (keyRole === "google_play_upload_key"
+      ? androidSigning.uploadCertSha256
+      : androidSigning.releaseCertSha256);
+
+  const rawCertPath =
+    request.expectedCertificatePath ??
+    (keyRole === "google_play_upload_key"
+      ? androidSigning.uploadCertPath
+      : androidSigning.releaseCertPath);
+
+  if (rawSha === undefined && rawCertPath === undefined) {
+    const expectedFields =
+      keyRole === "google_play_upload_key"
+        ? "signing.android.uploadCertSha256 / uploadCertPath (Google Play upload certificate, distinct from playAppSigningCertSha256)"
+        : "signing.android.releaseCertSha256 / releaseCertPath";
+    return {
+      ok: false,
+      errorCode: "REL_EXPECTED_CERT_MISSING",
+      reason: `Missing independently trusted expected certificate configuration for ${request.artifactFormat.toUpperCase()} (${keyRole}). Configure ${expectedFields} before production signing.`
+    };
+  }
+
+  let normalizedFromSha: string | null = null;
+  if (rawSha !== undefined) {
+    normalizedFromSha = normalizeCertificateSha256(rawSha);
+    if (normalizedFromSha === null) {
+      return {
+        ok: false,
+        errorCode: "REL_EXPECTED_CERT_INVALID",
+        reason: `Configured expected certificate SHA-256 fingerprint for ${keyRole} is malformed or still a placeholder.`
+      };
+    }
+  }
+
+  let loadedCertInfo: VerifiedSignerCertificateInfo | null = null;
+  if (rawCertPath !== undefined) {
+    try {
+      loadedCertInfo = loadTrustedPublicCertificate(rawCertPath);
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: "REL_EXPECTED_CERT_INVALID",
+        reason: `Failed to load trusted public signing certificate for ${keyRole}: ${error instanceof Error ? error.message : String(error)}`
+      };
+    }
+  }
+
+  if (
+    normalizedFromSha !== null &&
+    loadedCertInfo !== null &&
+    normalizedFromSha !== loadedCertInfo.sha256Fingerprint
+  ) {
+    return {
+      ok: false,
+      errorCode: "REL_EXPECTED_CERT_INVALID",
+      reason: `Configured expected certificate SHA-256 (${normalizedFromSha}) disagrees with trusted certificate file (${loadedCertInfo.sha256Fingerprint}) for ${keyRole}.`
+    };
+  }
+
+  const expectedSha256 = normalizedFromSha ?? loadedCertInfo!.sha256Fingerprint;
+
+  if (allowedDebugFingerprints.has(expectedSha256)) {
+    return {
+      ok: false,
+      errorCode: "REL_EXPECTED_CERT_INVALID",
+      reason: `Refusing to use a configured debug certificate fingerprint (${expectedSha256.slice(0, 12)}...) as the authorized production/upload signing certificate.`
+    };
+  }
+  if (loadedCertInfo !== null && isAndroidDebugCertificate(loadedCertInfo, allowedDebugFingerprints)) {
+    return {
+      ok: false,
+      errorCode: "REL_EXPECTED_CERT_INVALID",
+      reason: "Configured trusted public certificate appears to be a self-signed Android Debug certificate; refusing production signing."
+    };
+  }
+
+  const sourceDescription =
+    loadedCertInfo !== null && normalizedFromSha !== null
+      ? `${keyRole} (SHA-256 + public certificate file cross-checked)`
+      : loadedCertInfo !== null
+        ? `${keyRole} (public certificate file)`
+        : `${keyRole} (configured SHA-256 fingerprint)`;
+
+  return {
+    ok: true,
+    value: {
+      keyRole,
+      expectedSha256,
+      sourceDescription
+    }
+  };
+}
+
+function resolveAllowedDebugFingerprints(request: AndroidReleaseSignRequest):
+  | { readonly ok: true; readonly fingerprints: ReadonlySet<string> }
+  | { readonly ok: false; readonly reason: string } {
+  const combined = [
+    ...(request.factoryConfig.signing.android.allowedDebugCertSha256s ?? []),
+    ...(request.allowedDebugCertSha256s ?? [])
+  ];
+  const fingerprints = new Set<string>();
+  for (const raw of combined) {
+    const norm = normalizeCertificateSha256(raw);
+    if (norm === null) {
+      return {
+        ok: false,
+        reason: `Malformed debug certificate SHA-256 entry in signing.android.allowedDebugCertSha256s.`
+      };
+    }
+    fingerprints.add(norm);
+  }
+  return { ok: true, fingerprints };
+}
+
+function commitWorkingArtifactToDestination(workingFile: string, destinationPath: string): void {
+  mkdirSync(dirname(destinationPath), { recursive: true });
+  if (existsSync(destinationPath)) {
+    throw new Error(`Refusing to overwrite existing file at "${destinationPath}".`);
+  }
+  try {
+    renameSync(workingFile, destinationPath);
+  } catch {
+    copyFileSync(workingFile, destinationPath);
+  }
+}
+
 /**
- * Approval-Gated Production Android Release Signer (FCT-P2-03).
+ * Approval-Gated Production Android Release Signer (FCT-P2-03 + V3R-001).
  *
  * Security invariants:
- * - Verifies actual source artifact SHA-256 and explicit ReleaseApprovalRecord BEFORE resolving any secret.
- * - Uses `apksigner` (+ optional `zipalign`) for APK and `jarsigner` for AAB (distinct procedures!).
- * - Never passes keystore/key passwords as raw CLI arguments; passes via short-lived child env vars only
- *   and redacts all secrets from any error diagnostics.
- * - Always verifies the signed artifact signature before reporting PASS.
+ * - Rejects development builds via authoritative persisted build_configuration metadata.
+ * - Verifies actual source artifact SHA-256 and explicit ReleaseApprovalRecord BEFORE resolving secrets.
+ * - Requires an independently trusted expected signing certificate (Google Play Upload Key for AAB,
+ *   direct release key for APK; strictly distinct from Google Play managed App Signing Key).
+ * - Never modifies the registered source artifact in place; operates strictly inside an isolated
+ *   temporary working directory and cleans up on every success, failure, or cancellation path.
+ * - APK path: validates ZIP/APK structure -> `zipalign` -> `zipalign -c` -> `apksigner sign` ->
+ *   `apksigner verify --verbose --print-certs` -> verifies single signer & exact SHA-256 fingerprint.
+ * - AAB path: validates ZIP/AAB structure & existing signatures -> rejects corrupt archives,
+ *   multiple existing signature sets, and unexpected third-party signers -> removes old debug
+ *   signature material (`META-INF/*.SF`, `*.RSA`, `*.DSA`, `*.EC`, `SIG-*`, digest entries in
+ *   `MANIFEST.MF`) while preserving legitimate non-signature `META-INF/` metadata -> verifies
+ *   sanitized archive -> `jarsigner` -> `jarsigner -verify -strict -verbose -certs` -> verifies
+ *   single authorized signer via direct PKCS#7/X.509 certificate inspection (+ `keytool` cross-check)
+ *   matching exact expected SHA-256 fingerprint with zero debug/unauthorized signers remaining.
+ * - Never passes keystore/key passwords as CLI arguments or mutates global `process.env`; injects
+ *   ephemeral child env vars ONLY into the single signing subprocess and redacts all diagnostics.
  * - Never auto-publishes (`published: false`, `publishAuthorizationRequired: true`).
  */
 export class AndroidReleaseSigner {
@@ -37,6 +283,7 @@ export class AndroidReleaseSigner {
   ): Promise<AndroidReleaseSignResult> {
     const signingTool = request.artifactFormat === "apk" ? "apksigner" : "jarsigner";
     const runner = request.processRunner ?? new ChildProcessCommandRunner();
+    const env = request.env ?? process.env;
     const knownSecrets: (RedactedSecret | string)[] = [];
 
     const finish = (partial: {
@@ -44,21 +291,31 @@ export class AndroidReleaseSigner {
       readonly executed: boolean;
       readonly errorCode: AndroidReleaseSignResult["errorCode"];
       readonly summary: string;
+      readonly signingKeyRole?: AndroidSigningKeyRole | null;
       readonly sourceArtifactSha256: string | null;
       readonly signedArtifactPath: string | null;
       readonly signedArtifactSha256: string | null;
       readonly signatureVerified: boolean;
+      readonly verifiedSignerSha256?: string | null;
+      readonly verifiedSignerSubject?: string | null;
+      readonly strippedExistingSignatureFiles?: readonly string[];
+      readonly apkAlignedBeforeSigning?: boolean | null;
     }): AndroidReleaseSignResult => ({
       status: partial.status,
       executed: partial.executed,
       errorCode: partial.errorCode,
       summary: redactSecretsFromText(partial.summary, knownSecrets),
       signingTool,
+      signingKeyRole: partial.signingKeyRole ?? null,
       sourceArtifactId: request.sourceArtifactId,
       sourceArtifactSha256: partial.sourceArtifactSha256,
       signedArtifactPath: partial.signedArtifactPath,
       signedArtifactSha256: partial.signedArtifactSha256,
       signatureVerified: partial.signatureVerified,
+      verifiedSignerSha256: partial.verifiedSignerSha256 ?? null,
+      verifiedSignerSubject: partial.verifiedSignerSubject ?? null,
+      strippedExistingSignatureFiles: partial.strippedExistingSignatureFiles ?? [],
+      apkAlignedBeforeSigning: partial.apkAlignedBeforeSigning ?? null,
       releaseApprovalId: request.releaseApproval?.id ?? null,
       releaseChannel: request.releaseChannel,
       published: false,
@@ -66,13 +323,81 @@ export class AndroidReleaseSigner {
       completedAtUtc: new Date().toISOString()
     });
 
+    const checkCancelled = (
+      sourceSha256: string | null,
+      keyRole: AndroidSigningKeyRole | null,
+      executed: boolean,
+      strippedFiles: readonly string[] = []
+    ): AndroidReleaseSignResult | null => {
+      if (request.abortSignal?.aborted === true) {
+        return finish({
+          status: "BLOCKED",
+          executed,
+          errorCode: "REL_SIGNING_CANCELLED",
+          summary: "Android release signing was cancelled before verified completion.",
+          signingKeyRole: keyRole,
+          sourceArtifactSha256: sourceSha256,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false,
+          strippedExistingSignatureFiles: strippedFiles
+        });
+      }
+      return null;
+    };
+
+    const preCancel = checkCancelled(null, null, false);
+    if (preCancel !== null) {
+      return preCancel;
+    }
+
     const sourcePath = resolve(request.sourceArtifactPath);
     if (!existsSync(sourcePath)) {
       return finish({
         status: "BLOCKED",
         executed: false,
-        errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+        errorCode: "REL_SOURCE_ARTIFACT_MISSING",
         summary: `Source artifact does not exist on disk: "${sourcePath}".`,
+        sourceArtifactSha256: null,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+
+    const sourceLstat = lstatSync(sourcePath);
+    if (sourceLstat.isSymbolicLink() || !sourceLstat.isFile()) {
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+        summary: `Source artifact "${sourcePath}" must be a regular non-symlink file.`,
+        sourceArtifactSha256: null,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+
+    const signedPath = resolve(request.outputSignedPath);
+    if (normalizeFsPathKey(sourcePath) === normalizeFsPathKey(signedPath)) {
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: "REL_OUTPUT_OVERWRITE_FORBIDDEN",
+        summary: "Output signed artifact path must differ from source artifact path (source artifacts are immutable).",
+        sourceArtifactSha256: null,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+    if (existsSync(signedPath)) {
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: "REL_OUTPUT_OVERWRITE_FORBIDDEN",
+        summary: `Refusing to overwrite existing output file at "${signedPath}".`,
         sourceArtifactSha256: null,
         signedArtifactPath: null,
         signedArtifactSha256: null,
@@ -82,7 +407,8 @@ export class AndroidReleaseSigner {
 
     const sourceSha256 = await sha256File(sourcePath);
 
-    // 1. Evaluate explicit human release gate BEFORE accessing any signing secret store!
+    // 1. Evaluate explicit human release gate (including persisted buildConfiguration check)
+    //    BEFORE accessing any signing secret store!
     const gate = evaluateReleaseSigningGate({
       policy: request.policy,
       projectId: request.projectId,
@@ -94,6 +420,13 @@ export class AndroidReleaseSigner {
       humanReviewCompleted: request.humanReviewCompleted,
       artifactId: request.sourceArtifactId,
       artifactFormat: request.artifactFormat,
+      artifactBuildConfiguration: request.artifactBuildConfiguration,
+      ...(request.linkedBuildConfiguration !== undefined
+        ? { linkedBuildConfiguration: request.linkedBuildConfiguration }
+        : {}),
+      ...(request.sourceSigningStatus !== undefined
+        ? { sourceSigningStatus: request.sourceSigningStatus }
+        : {}),
       actualArtifactSha256: sourceSha256,
       releaseChannel: request.releaseChannel,
       releaseApproval: request.releaseApproval
@@ -112,7 +445,127 @@ export class AndroidReleaseSigner {
       });
     }
 
-    // 2. Resolve Android signing secrets strictly via P0-02 SecretStoreRegistry (never embedded/logged).
+    // 2. Resolve independently trusted expected signing certificate BEFORE touching signing credentials.
+    const debugFpResult = resolveAllowedDebugFingerprints(request);
+    if (!debugFpResult.ok) {
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: "REL_EXPECTED_CERT_INVALID",
+        summary: debugFpResult.reason,
+        sourceArtifactSha256: sourceSha256,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+    const allowedDebugFingerprints = debugFpResult.fingerprints;
+
+    const expectedCertRes = resolveExpectedSigningCertificate(request, allowedDebugFingerprints);
+    if (!expectedCertRes.ok) {
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: expectedCertRes.errorCode,
+        summary: expectedCertRes.reason,
+        sourceArtifactSha256: sourceSha256,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+    const expectedCert = expectedCertRes.value;
+
+    // 3. Validate source archive security & existing signatures BEFORE resolving signing secrets.
+    let preAabInspection: ReturnType<typeof inspectAabArchive> | null = null;
+    try {
+      if (request.artifactFormat === "apk") {
+        inspectApkArchiveStructure(sourcePath);
+      } else {
+        preAabInspection = inspectAabArchive(sourcePath);
+        if (
+          preAabInspection.signatureSets.length > 1 ||
+          (preAabInspection.signatureSets.length >= 1 && preAabInspection.customSigEntries.length > 0) ||
+          preAabInspection.customSigEntries.length > 1
+        ) {
+          return finish({
+            status: "BLOCKED",
+            executed: false,
+            errorCode: "REL_ARCHIVE_MULTIPLE_SIGNATURES",
+            summary: `Source AAB contains multiple existing signature sets (${preAabInspection.allSignatureEntryNames.join(", ")}); refusing ambiguous re-signing fail-closed.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false
+          });
+        }
+        if (preAabInspection.customSigEntries.length > 0) {
+          return finish({
+            status: "BLOCKED",
+            executed: false,
+            errorCode: "REL_UNEXPECTED_SIGNATURE_FORMAT",
+            summary: `Source AAB contains unrecognized custom JAR signature entry (${preAabInspection.customSigEntries.join(", ")}); refusing re-signing fail-closed.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false
+          });
+        }
+        if (preAabInspection.signatureSets.length === 1) {
+          const existingSet = preAabInspection.signatureSets[0]!;
+          if (existingSet.signers.length !== 1) {
+            return finish({
+              status: "BLOCKED",
+              executed: false,
+              errorCode: "REL_ARCHIVE_MULTIPLE_SIGNATURES",
+              summary: `Source AAB signature block "${existingSet.blockEntryName}" contains ${existingSet.signers.length} SignerInfo entries; expected 1.`,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false
+            });
+          }
+          const existingSigner = existingSet.signers[0]!;
+          const replaceCheck = isAuthorizedReplaceableSourceDebugSigner({
+            cert: existingSigner,
+            allowedDebugFingerprintsSha256: allowedDebugFingerprints,
+            sourceSigningStatus: request.sourceSigningStatus
+          });
+          if (!replaceCheck.replaceable) {
+            return finish({
+              status: "BLOCKED",
+              executed: false,
+              errorCode: "REL_UNEXPECTED_EXISTING_SIGNER",
+              summary: replaceCheck.reason,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false
+            });
+          }
+        }
+      }
+    } catch (error) {
+      const code: ReleaseGateErrorCode =
+        error instanceof ArchiveSecurityError ? error.code : "REL_ARCHIVE_CORRUPT_OR_UNSAFE";
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: code,
+        summary: `Source ${request.artifactFormat.toUpperCase()} archive validation failed: ${error instanceof Error ? error.message : String(error)}`,
+        signingKeyRole: expectedCert.keyRole,
+        sourceArtifactSha256: sourceSha256,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+
+    // 4. Resolve Android signing secrets strictly via P0-02 SecretStoreRegistry (never embedded/logged).
     const androidSigning = request.factoryConfig.signing.android;
     let keystorePathSecret: RedactedSecret;
     let keystorePassSecret: RedactedSecret;
@@ -151,6 +604,7 @@ export class AndroidReleaseSigner {
         executed: false,
         errorCode: "REL_CREDENTIALS_MISSING",
         summary: `Signing credentials could not be resolved from secret store: ${error instanceof Error ? error.message : "missing secret"}`,
+        signingKeyRole: expectedCert.keyRole,
         sourceArtifactSha256: sourceSha256,
         signedArtifactPath: null,
         signedArtifactSha256: null,
@@ -165,6 +619,7 @@ export class AndroidReleaseSigner {
         executed: false,
         errorCode: "REL_CREDENTIALS_MISSING",
         summary: "Resolved Android keystore file does not exist on disk.",
+        signingKeyRole: expectedCert.keyRole,
         sourceArtifactSha256: sourceSha256,
         signedArtifactPath: null,
         signedArtifactSha256: null,
@@ -172,18 +627,152 @@ export class AndroidReleaseSigner {
       });
     }
 
-    const signedPath = resolve(request.outputSignedPath);
     mkdirSync(dirname(signedPath), { recursive: true });
-
-    // Inject short-lived process env vars ONLY during signing invocation and delete immediately in finally.
+    const workingDir = mkdtempSync(resolve(dirname(signedPath), ".factory-sign-work-"));
     const ksPassEnvVar = "FACTORY_SIGN_KS_PASS_EPHEMERAL";
     const keyPassEnvVar = "FACTORY_SIGN_KEY_PASS_EPHEMERAL";
-    process.env[ksPassEnvVar] = keystorePassSecret.expose();
-    process.env[keyPassEnvVar] = keyPassSecret.expose();
+    const signingSubprocessEnv: Readonly<Record<string, string>> = {
+      [ksPassEnvVar]: keystorePassSecret.expose(),
+      [keyPassEnvVar]: keyPassSecret.expose()
+    };
+
+    const runOptions = (
+      timeoutMs: number,
+      withSecrets: boolean
+    ): {
+      readonly cwd: string;
+      readonly timeoutMs: number;
+      readonly abortSignal?: AbortSignal;
+      readonly env?: Readonly<Record<string, string | undefined>>;
+    } => ({
+      cwd: workingDir,
+      timeoutMs,
+      ...(request.abortSignal !== undefined ? { abortSignal: request.abortSignal } : {}),
+      ...(withSecrets ? { env: signingSubprocessEnv } : {})
+    });
 
     try {
+      let verifiedWorkingOutputPath: string;
+      let verifiedSignerSha256: string;
+      let verifiedSignerSubject: string | null = null;
+      let strippedExistingSignatureFiles: readonly string[] = [];
+      let apkAlignedBeforeSigning: boolean | null = null;
+
       if (request.artifactFormat === "apk") {
-        const apksignerExe = request.apksignerPath ?? "apksigner";
+        // APK sequence (Android official documentation):
+        //   Verified source APK -> isolated copy -> zipalign -p -f 4 -> zipalign -c -v -p 4
+        //   -> apksigner sign -> apksigner verify --verbose --print-certs -> cert verification.
+        // NEVER align after signing.
+        const zipalignExe =
+          request.zipalignPath ??
+          androidSigning.zipalignPath ??
+          discoverBuildToolsBinary(env, process.platform === "win32" ? "zipalign.exe" : "zipalign") ??
+          "zipalign";
+        const apksignerExe =
+          request.apksignerPath ??
+          androidSigning.apksignerPath ??
+          discoverBuildToolsBinary(env, process.platform === "win32" ? "apksigner.bat" : "apksigner") ??
+          "apksigner";
+
+        const workingSourceApk = resolve(workingDir, `source-${basename(sourcePath)}`);
+        const workingAlignedApk = resolve(workingDir, "aligned.apk");
+        const workingSignedApk = resolve(workingDir, "signed.apk");
+
+        copyFileSync(sourcePath, workingSourceApk);
+
+        const cancelledBeforeAlign = checkCancelled(sourceSha256, expectedCert.keyRole, false);
+        if (cancelledBeforeAlign !== null) {
+          return cancelledBeforeAlign;
+        }
+
+        const alignOut = await runner.run(
+          zipalignExe,
+          ["-p", "-f", "4", workingSourceApk, workingAlignedApk],
+          runOptions(120_000, false)
+        );
+        if (alignOut.aborted === true || alignOut.terminationKind === "aborted") {
+          return finish({
+            status: "BLOCKED",
+            executed: alignOut.executed,
+            errorCode: "REL_SIGNING_CANCELLED",
+            summary: "zipalign was cancelled prior to APK signing.",
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning: false
+          });
+        }
+        if (!alignOut.executed) {
+          return finish({
+            status: "BLOCKED",
+            executed: false,
+            errorCode: "REL_SIGNING_TOOL_UNSUPPORTED",
+            summary: `zipalign tool unavailable (${alignOut.spawnError ?? "spawn failed"}); APK alignment is required before apksigner.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning: false
+          });
+        }
+        if (alignOut.exitCode !== 0 || !existsSync(workingAlignedApk)) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_ALIGNMENT_FAILED",
+            summary: `zipalign preparation failed (exit=${String(alignOut.exitCode)}): ${alignOut.stderr || alignOut.stdout}`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning: false
+          });
+        }
+
+        const alignVerifyOut = await runner.run(
+          zipalignExe,
+          ["-c", "-v", "-p", "4", workingAlignedApk],
+          runOptions(60_000, false)
+        );
+        if (alignVerifyOut.aborted === true || alignVerifyOut.terminationKind === "aborted") {
+          return finish({
+            status: "BLOCKED",
+            executed: true,
+            errorCode: "REL_SIGNING_CANCELLED",
+            summary: "zipalign verification was cancelled prior to APK signing.",
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning: false
+          });
+        }
+        if (!alignVerifyOut.executed || alignVerifyOut.exitCode !== 0) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_ALIGNMENT_FAILED",
+            summary: `zipalign -c verification failed (exit=${String(alignVerifyOut.exitCode)}): ${alignVerifyOut.stderr || alignVerifyOut.stdout}`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning: false
+          });
+        }
+        apkAlignedBeforeSigning = true;
+
+        const cancelledBeforeSign = checkCancelled(sourceSha256, expectedCert.keyRole, true);
+        if (cancelledBeforeSign !== null) {
+          return cancelledBeforeSign;
+        }
+
         const signOut = await runner.run(
           apksignerExe,
           [
@@ -197,60 +786,204 @@ export class AndroidReleaseSigner {
             "--key-pass",
             `env:${keyPassEnvVar}`,
             "--out",
-            signedPath,
-            sourcePath
+            workingSignedApk,
+            workingAlignedApk
           ],
-          { cwd: dirname(signedPath), timeoutMs: 120_000 }
+          runOptions(120_000, true)
         );
-
+        if (signOut.aborted === true || signOut.terminationKind === "aborted") {
+          return finish({
+            status: "BLOCKED",
+            executed: signOut.executed,
+            errorCode: "REL_SIGNING_CANCELLED",
+            summary: "apksigner sign was cancelled before completion.",
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
         if (!signOut.executed) {
           return finish({
             status: "BLOCKED",
             executed: false,
             errorCode: "REL_SIGNING_TOOL_UNSUPPORTED",
             summary: `apksigner tool unavailable (${signOut.spawnError ?? "spawn failed"}).`,
+            signingKeyRole: expectedCert.keyRole,
             sourceArtifactSha256: sourceSha256,
             signedArtifactPath: null,
             signedArtifactSha256: null,
-            signatureVerified: false
+            signatureVerified: false,
+            apkAlignedBeforeSigning
           });
         }
-        if (signOut.exitCode !== 0 || !existsSync(signedPath)) {
+        if (signOut.exitCode !== 0 || !existsSync(workingSignedApk)) {
           return finish({
             status: "FAIL",
             executed: true,
-            errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+            errorCode: "REL_SIGNING_EXECUTION_FAILED",
             summary: `apksigner sign failed (exit=${String(signOut.exitCode)}): ${signOut.stderr || signOut.stdout}`,
+            signingKeyRole: expectedCert.keyRole,
             sourceArtifactSha256: sourceSha256,
             signedArtifactPath: null,
             signedArtifactSha256: null,
-            signatureVerified: false
+            signatureVerified: false,
+            apkAlignedBeforeSigning
           });
         }
 
-        const verifyOut = await runner.run(apksignerExe, ["verify", "--verbose", signedPath], {
-          cwd: dirname(signedPath),
-          timeoutMs: 60_000
-        });
+        const verifyOut = await runner.run(
+          apksignerExe,
+          ["verify", "--verbose", "--print-certs", workingSignedApk],
+          runOptions(60_000, false)
+        );
+        if (verifyOut.aborted === true || verifyOut.terminationKind === "aborted") {
+          return finish({
+            status: "BLOCKED",
+            executed: true,
+            errorCode: "REL_SIGNING_CANCELLED",
+            summary: "apksigner verify was cancelled before certificate verification completed.",
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
         if (!verifyOut.executed || verifyOut.exitCode !== 0) {
-          try {
-            rmSync(signedPath, { force: true });
-          } catch {}
           return finish({
             status: "FAIL",
             executed: true,
             errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
             summary: `apksigner verify failed (exit=${String(verifyOut.exitCode)}): ${verifyOut.stderr || verifyOut.stdout}`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
+
+        const parsedApkVerify = parseApksignerVerifyOutput(verifyOut.stdout, verifyOut.stderr);
+        if (!parsedApkVerify.verified) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+            summary: `apksigner certificate verification failed: ${parsedApkVerify.failureReason ?? "unverified APK signature"}`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
+        if (parsedApkVerify.signers.length !== 1) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_UNEXPECTED_SIGNER_REMAINING",
+            summary: `Signed APK contains ${parsedApkVerify.signers.length} signer(s); expected exactly 1 authorized signer.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
+
+        const apkSigner = parsedApkVerify.signers[0]!;
+        if (
+          allowedDebugFingerprints.has(apkSigner.sha256Fingerprint) ||
+          (apkSigner.dn !== null &&
+            /CN\s*=\s*Android Debug/i.test(apkSigner.dn) &&
+            /O\s*=\s*Android/i.test(apkSigner.dn))
+        ) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_DEBUG_SIGNER_REMAINING",
+            summary: `Signed APK is signed by an Android Debug certificate (${apkSigner.sha256Fingerprint}); refusing production_signed registration.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
+        if (apkSigner.sha256Fingerprint !== expectedCert.expectedSha256) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_CERT_FINGERPRINT_MISMATCH",
+            summary: `Signed APK certificate SHA-256 (${apkSigner.sha256Fingerprint}) does not match expected ${expectedCert.sourceDescription} (${expectedCert.expectedSha256}).`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            apkAlignedBeforeSigning
+          });
+        }
+
+        verifiedWorkingOutputPath = workingSignedApk;
+        verifiedSignerSha256 = apkSigner.sha256Fingerprint;
+        verifiedSignerSubject = apkSigner.dn;
+      } else {
+        // AAB sequence (V3R-001):
+        //   Verified source AAB -> isolated sanitized working copy (old debug signature material
+        //   stripped, MANIFEST.MF digests stripped, non-signature META-INF preserved) ->
+        //   sanitized archive integrity verified -> jarsigner -> jarsigner -verify -strict -verbose -certs ->
+        //   direct ZIP/PKCS#7 single-signer X.509 certificate verification (+ keytool cross-check) ->
+        //   exact expected SHA-256 fingerprint match + zero debug/unauthorized signers remaining.
+        const jarsignerExe =
+          request.jarsignerPath ??
+          androidSigning.jarsignerPath ??
+          discoverJdkBinary(env, process.platform === "win32" ? "jarsigner.exe" : "jarsigner") ??
+          "jarsigner";
+        const explicitKeytool =
+          request.keytoolPath ??
+          androidSigning.keytoolPath ??
+          resolveSiblingKeytoolFromJarsigner(jarsignerExe) ??
+          discoverJdkBinary(env, process.platform === "win32" ? "keytool.exe" : "keytool");
+
+        const workingAabPath = resolve(workingDir, "working-resign.aab");
+        let sanitizedResult;
+        try {
+          sanitizedResult = sanitizeAabArchiveForResigning(sourcePath, workingAabPath);
+        } catch (error) {
+          const code: ReleaseGateErrorCode =
+            error instanceof ArchiveSecurityError ? error.code : "REL_ARCHIVE_CORRUPT_OR_UNSAFE";
+          return finish({
+            status: "BLOCKED",
+            executed: false,
+            errorCode: code,
+            summary: `Failed to sanitize AAB working copy for re-signing: ${error instanceof Error ? error.message : String(error)}`,
+            signingKeyRole: expectedCert.keyRole,
             sourceArtifactSha256: sourceSha256,
             signedArtifactPath: null,
             signedArtifactSha256: null,
             signatureVerified: false
           });
         }
-      } else {
-        // AAB signing uses jarsigner (distinct from APK apksigner!).
-        const jarsignerExe = request.jarsignerPath ?? "jarsigner";
-        copyFileSync(sourcePath, signedPath);
+        strippedExistingSignatureFiles = sanitizedResult.removedSignatureEntries;
+
+        const cancelledBeforeJarSign = checkCancelled(
+          sourceSha256,
+          expectedCert.keyRole,
+          false,
+          strippedExistingSignatureFiles
+        );
+        if (cancelledBeforeJarSign !== null) {
+          return cancelledBeforeJarSign;
+        }
 
         const signOut = await runner.run(
           jarsignerExe,
@@ -265,78 +998,364 @@ export class AndroidReleaseSigner {
             ksPassEnvVar,
             "-keypass:env",
             keyPassEnvVar,
-            signedPath,
+            workingAabPath,
             keyAliasSecret.expose()
           ],
-          { cwd: dirname(signedPath), timeoutMs: 120_000 }
+          runOptions(120_000, true)
         );
 
+        if (signOut.aborted === true || signOut.terminationKind === "aborted") {
+          return finish({
+            status: "BLOCKED",
+            executed: signOut.executed,
+            errorCode: "REL_SIGNING_CANCELLED",
+            summary: "jarsigner signing was cancelled before completion.",
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
         if (!signOut.executed) {
-          try {
-            rmSync(signedPath, { force: true });
-          } catch {}
           return finish({
             status: "BLOCKED",
             executed: false,
             errorCode: "REL_SIGNING_TOOL_UNSUPPORTED",
             summary: `jarsigner tool unavailable (${signOut.spawnError ?? "spawn failed"}).`,
+            signingKeyRole: expectedCert.keyRole,
             sourceArtifactSha256: sourceSha256,
             signedArtifactPath: null,
             signedArtifactSha256: null,
-            signatureVerified: false
+            signatureVerified: false,
+            strippedExistingSignatureFiles
           });
         }
         if (signOut.exitCode !== 0) {
-          try {
-            rmSync(signedPath, { force: true });
-          } catch {}
           return finish({
             status: "FAIL",
             executed: true,
-            errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+            errorCode: "REL_SIGNING_EXECUTION_FAILED",
             summary: `jarsigner failed for AAB (exit=${String(signOut.exitCode)}): ${signOut.stderr || signOut.stdout}`,
+            signingKeyRole: expectedCert.keyRole,
             sourceArtifactSha256: sourceSha256,
             signedArtifactPath: null,
             signedArtifactSha256: null,
-            signatureVerified: false
+            signatureVerified: false,
+            strippedExistingSignatureFiles
           });
         }
 
-        const verifyOut = await runner.run(jarsignerExe, ["-verify", "-strict", signedPath], {
-          cwd: dirname(signedPath),
-          timeoutMs: 60_000
-        });
+        const verifyOut = await runner.run(
+          jarsignerExe,
+          ["-verify", "-strict", "-verbose", "-certs", workingAabPath],
+          runOptions(60_000, false)
+        );
+        if (verifyOut.aborted === true || verifyOut.terminationKind === "aborted") {
+          return finish({
+            status: "BLOCKED",
+            executed: true,
+            errorCode: "REL_SIGNING_CANCELLED",
+            summary: "jarsigner verification was cancelled prior to certificate validation.",
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
         if (!verifyOut.executed || verifyOut.exitCode !== 0) {
-          try {
-            rmSync(signedPath, { force: true });
-          } catch {}
           return finish({
             status: "FAIL",
             executed: true,
             errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
-            summary: `jarsigner -verify failed for signed AAB (exit=${String(verifyOut.exitCode)}): ${verifyOut.stderr || verifyOut.stdout}`,
+            summary: `jarsigner -verify -strict failed for signed AAB (exit=${String(verifyOut.exitCode)}): ${verifyOut.stderr || verifyOut.stdout}`,
+            signingKeyRole: expectedCert.keyRole,
             sourceArtifactSha256: sourceSha256,
             signedArtifactPath: null,
             signedArtifactSha256: null,
-            signatureVerified: false
+            signatureVerified: false,
+            strippedExistingSignatureFiles
           });
         }
+
+        const parsedJarVerify = parseJarsignerVerifyOutput(verifyOut.stdout, verifyOut.stderr);
+        if (!parsedJarVerify.verified) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+            summary: `jarsigner verification output check failed: ${parsedJarVerify.failureReason ?? "unverified AAB"}`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+        if (parsedJarVerify.distinctSignerDns.length > 1) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_UNEXPECTED_SIGNER_REMAINING",
+            summary: `jarsigner -verify reported ${parsedJarVerify.distinctSignerDns.length} distinct signer identities in signed AAB; expected exactly 1.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+
+        // Direct cryptographic inspection of the signed AAB archive:
+        // Never infer signer identity from jarsigner exit code 0 alone (V3R-001 Section 6.D).
+        let postAabInspection;
+        try {
+          postAabInspection = inspectAabArchive(workingAabPath);
+        } catch (error) {
+          const code: ReleaseGateErrorCode =
+            error instanceof ArchiveSecurityError ? error.code : "REL_ARCHIVE_CORRUPT_OR_UNSAFE";
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: code,
+            summary: `Signed AAB post-signing archive inspection failed: ${error instanceof Error ? error.message : String(error)}`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+
+        if (
+          postAabInspection.signatureSets.length !== 1 ||
+          postAabInspection.customSigEntries.length !== 0
+        ) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_UNEXPECTED_SIGNER_REMAINING",
+            summary: `Signed AAB contains ${postAabInspection.signatureSets.length} signature set(s) and ${postAabInspection.customSigEntries.length} custom SIG-* entries (${postAabInspection.allSignatureEntryNames.join(", ") || "none"}); expected exactly 1 authorized signature set.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+
+        const finalSigSet = postAabInspection.signatureSets[0]!;
+        if (finalSigSet.signers.length !== 1) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_UNEXPECTED_SIGNER_REMAINING",
+            summary: `Signed AAB signature block "${finalSigSet.blockEntryName}" contains ${finalSigSet.signers.length} SignerInfo records; expected exactly 1.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+
+        const finalSigner = finalSigSet.signers[0]!;
+        if (isAndroidDebugCertificate(finalSigner, allowedDebugFingerprints)) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_DEBUG_SIGNER_REMAINING",
+            summary: `Signed AAB contains an Android Debug signer (${finalSigner.sha256Fingerprint}); refusing production_signed registration.`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+
+        if (finalSigner.sha256Fingerprint !== expectedCert.expectedSha256) {
+          return finish({
+            status: "FAIL",
+            executed: true,
+            errorCode: "REL_CERT_FINGERPRINT_MISMATCH",
+            summary: `Signed AAB signer certificate SHA-256 (${finalSigner.sha256Fingerprint}) does not match expected ${expectedCert.sourceDescription} (${expectedCert.expectedSha256}).`,
+            signingKeyRole: expectedCert.keyRole,
+            sourceArtifactSha256: sourceSha256,
+            signedArtifactPath: null,
+            signedArtifactSha256: null,
+            signatureVerified: false,
+            strippedExistingSignatureFiles
+          });
+        }
+
+        // Cross-check with JDK `keytool -printcert -rfc -jarfile` when keytool is configured/discovered.
+        if (explicitKeytool !== null) {
+          const keytoolOut = await runner.run(
+            explicitKeytool,
+            ["-printcert", "-rfc", "-jarfile", workingAabPath],
+            runOptions(60_000, false)
+          );
+          if (keytoolOut.aborted === true || keytoolOut.terminationKind === "aborted") {
+            return finish({
+              status: "BLOCKED",
+              executed: true,
+              errorCode: "REL_SIGNING_CANCELLED",
+              summary: "keytool certificate cross-check was cancelled prior to completion.",
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false,
+              strippedExistingSignatureFiles
+            });
+          }
+          if (!keytoolOut.executed || keytoolOut.exitCode !== 0) {
+            return finish({
+              status: "FAIL",
+              executed: true,
+              errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+              summary: `keytool -printcert -rfc -jarfile failed (exit=${String(keytoolOut.exitCode)}): ${keytoolOut.stderr || keytoolOut.stdout}`,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false,
+              strippedExistingSignatureFiles
+            });
+          }
+          let keytoolSigners: readonly VerifiedSignerCertificateInfo[];
+          try {
+            keytoolSigners = parseKeytoolPrintcertJarfileOutput(keytoolOut.stdout);
+          } catch (error) {
+            return finish({
+              status: "FAIL",
+              executed: true,
+              errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+              summary: `Failed to parse keytool certificate output: ${error instanceof Error ? error.message : String(error)}`,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false,
+              strippedExistingSignatureFiles
+            });
+          }
+          if (keytoolSigners.length !== 1) {
+            return finish({
+              status: "FAIL",
+              executed: true,
+              errorCode: "REL_UNEXPECTED_SIGNER_REMAINING",
+              summary: `keytool reported ${keytoolSigners.length} signer(s) on signed AAB; expected exactly 1.`,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false,
+              strippedExistingSignatureFiles
+            });
+          }
+          if (keytoolSigners[0]!.sha256Fingerprint !== expectedCert.expectedSha256) {
+            return finish({
+              status: "FAIL",
+              executed: true,
+              errorCode: "REL_CERT_FINGERPRINT_MISMATCH",
+              summary: `keytool signer certificate SHA-256 (${keytoolSigners[0]!.sha256Fingerprint}) does not match expected ${expectedCert.sourceDescription} (${expectedCert.expectedSha256}).`,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false,
+              strippedExistingSignatureFiles
+            });
+          }
+        }
+
+        verifiedWorkingOutputPath = workingAabPath;
+        verifiedSignerSha256 = finalSigner.sha256Fingerprint;
+        verifiedSignerSubject = finalSigner.subject;
       }
 
-      const signedSha256 = await sha256File(signedPath);
+      const cancelledBeforeCommit = checkCancelled(
+        sourceSha256,
+        expectedCert.keyRole,
+        true,
+        strippedExistingSignatureFiles
+      );
+      if (cancelledBeforeCommit !== null) {
+        return cancelledBeforeCommit;
+      }
+
+      // Compute verified SHA-256 before moving into destination, then recompute on final destination.
+      const workingSha256 = await sha256File(verifiedWorkingOutputPath);
+      try {
+        commitWorkingArtifactToDestination(verifiedWorkingOutputPath, signedPath);
+      } catch (error) {
+        return finish({
+          status: "FAIL",
+          executed: true,
+          errorCode: "REL_OUTPUT_OVERWRITE_FORBIDDEN",
+          summary: `Failed to commit verified signed artifact to "${signedPath}": ${error instanceof Error ? error.message : String(error)}`,
+          signingKeyRole: expectedCert.keyRole,
+          sourceArtifactSha256: sourceSha256,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false,
+          strippedExistingSignatureFiles,
+          apkAlignedBeforeSigning
+        });
+      }
+
+      const finalSha256 = await sha256File(signedPath);
+      if (finalSha256 !== workingSha256) {
+        try {
+          rmSync(signedPath, { force: true });
+        } catch {}
+        return finish({
+          status: "FAIL",
+          executed: true,
+          errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+          summary: "Post-write output SHA-256 verification failed; removed corrupted output artifact.",
+          signingKeyRole: expectedCert.keyRole,
+          sourceArtifactSha256: sourceSha256,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false,
+          strippedExistingSignatureFiles,
+          apkAlignedBeforeSigning
+        });
+      }
+
       return finish({
         status: "PASS",
         executed: true,
         errorCode: null,
-        summary: `Signed and verified ${request.artifactFormat.toUpperCase()} release candidate via ${signingTool} (sha256=${signedSha256.slice(0, 12)}...); NOT published (separate publishing approval required).`,
+        summary: `Signed and cryptographically verified ${request.artifactFormat.toUpperCase()} via ${signingTool} (${expectedCert.sourceDescription}; signerSha256=${verifiedSignerSha256.slice(0, 12)}...; artifactSha256=${finalSha256.slice(0, 12)}...); NOT published (separate publishing approval required).`,
+        signingKeyRole: expectedCert.keyRole,
         sourceArtifactSha256: sourceSha256,
         signedArtifactPath: signedPath,
-        signedArtifactSha256: signedSha256,
-        signatureVerified: true
+        signedArtifactSha256: finalSha256,
+        signatureVerified: true,
+        verifiedSignerSha256,
+        verifiedSignerSubject,
+        strippedExistingSignatureFiles,
+        apkAlignedBeforeSigning
       });
     } finally {
-      delete process.env[ksPassEnvVar];
-      delete process.env[keyPassEnvVar];
+      try {
+        rmSync(workingDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of ephemeral working directory.
+      }
     }
   }
 }

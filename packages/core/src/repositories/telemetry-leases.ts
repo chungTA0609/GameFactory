@@ -365,7 +365,10 @@ export class AuditUsageLeaseRepository {
         VALUES (
           $1, $2, $3, $4, $5, $6, $7,
           $8, $9, $10, $11,
-          'active', NOW(), NOW(), NOW() + ($12::double precision * INTERVAL '1 millisecond')
+          'active',
+          clock_timestamp(),
+          clock_timestamp(),
+          clock_timestamp() + ($12::double precision * INTERVAL '1 millisecond')
         )
         RETURNING *
         `,
@@ -400,20 +403,25 @@ export class AuditUsageLeaseRepository {
       throw new RepositoryError("DB_INVALID_INPUT", "Lease ttlMs must be a positive integer.");
     }
 
+    // Use PostgreSQL clock_timestamp() (real wall-clock time at statement evaluation, not
+    // transaction start NOW()) so lock waits cannot renew an already-expired lease (V3R-002).
     const result = await executor.query<ResourceLeaseRow>(
       `
       UPDATE resource_leases
       SET
-        heartbeat_at = NOW(),
-        expires_at = NOW() + ($4::double precision * INTERVAL '1 millisecond')
+        heartbeat_at = clock_timestamp(),
+        expires_at = clock_timestamp() + ($4::double precision * INTERVAL '1 millisecond')
       WHERE id = $1
         AND holder_id = $2
         AND fencing_token = $3
         AND status = 'active'
-        AND expires_at > NOW()
+        AND expires_at > clock_timestamp()
         AND ($5::text IS NULL OR slot_id = $5::text)
         AND ($6::uuid IS NULL OR task_id = $6::uuid)
         AND ($7::uuid IS NULL OR attempt_id = $7::uuid)
+        AND ($8::uuid IS NULL OR project_id = $8::uuid)
+        AND ($9::text IS NULL OR resource_type = $9::text)
+        AND ($10::text IS NULL OR resource_key = $10::text)
       RETURNING *
       `,
       [
@@ -423,7 +431,10 @@ export class AuditUsageLeaseRepository {
         input.ttlMs,
         input.slotId ?? null,
         input.taskId ?? null,
-        input.attemptId ?? null
+        input.attemptId ?? null,
+        input.projectId ?? null,
+        input.resourceType ?? null,
+        input.resourceKey ?? null
       ]
     );
     return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
@@ -431,30 +442,69 @@ export class AuditUsageLeaseRepository {
 
   public async verifyActiveLease(
     input: VerifyLeaseInput,
-    executor: SqlExecutor = this.#db
+    executor?: SqlExecutor
   ): Promise<ResourceLeaseRecord | undefined> {
-    const result = await executor.query<ResourceLeaseRow>(
-      `
-      SELECT * FROM resource_leases
-      WHERE id = $1
-        AND holder_id = $2
-        AND fencing_token = $3
-        AND status = 'active'
-        AND expires_at > NOW()
-        AND ($4::uuid IS NULL OR task_id = $4::uuid)
-        AND ($5::uuid IS NULL OR attempt_id = $5::uuid)
-      LIMIT 1
-      FOR SHARE
-      `,
-      [
-        input.leaseId,
-        input.holderId,
-        input.fencingToken,
-        input.taskId ?? null,
-        input.attemptId ?? null
-      ]
-    );
-    return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
+    return this.#runInTx(executor, async (tx) => {
+      // Step 1: Acquire FOR SHARE row lock on the lease BEFORE evaluating expiration time
+      // so any wait on a concurrent lease update cannot reuse a stale pre-wait timestamp (V3R-002).
+      const lockedRes = await tx.query<ResourceLeaseRow>(
+        `
+        SELECT * FROM resource_leases
+        WHERE id = $1
+        FOR SHARE
+        `,
+        [input.leaseId]
+      );
+      const row = lockedRes.rows[0];
+      if (row === undefined) {
+        return undefined;
+      }
+
+      // Step 2: Evaluate expiration strictly AFTER lock acquisition using fresh DB clock_timestamp().
+      const freshnessRes = await tx.query<{ readonly is_unexpired: boolean }>(
+        `
+        SELECT (status = 'active' AND expires_at IS NOT NULL AND expires_at > clock_timestamp()) AS is_unexpired
+        FROM resource_leases
+        WHERE id = $1
+        `,
+        [input.leaseId]
+      );
+      if (freshnessRes.rows[0]?.is_unexpired !== true) {
+        return undefined;
+      }
+
+      if (
+        row.status !== "active" ||
+        row.holder_id !== input.holderId ||
+        Number(row.fencing_token) !== input.fencingToken
+      ) {
+        return undefined;
+      }
+      if (input.projectId !== undefined && row.project_id !== input.projectId) {
+        return undefined;
+      }
+      if (input.resourceType !== undefined && row.resource_type !== input.resourceType) {
+        return undefined;
+      }
+      if (input.resourceKey !== undefined && row.resource_key !== input.resourceKey) {
+        return undefined;
+      }
+      if (input.slotId !== undefined && row.slot_id !== input.slotId) {
+        return undefined;
+      }
+      if (input.taskId !== undefined && input.taskId !== null && row.task_id !== input.taskId) {
+        return undefined;
+      }
+      if (
+        input.attemptId !== undefined &&
+        input.attemptId !== null &&
+        row.attempt_id !== input.attemptId
+      ) {
+        return undefined;
+      }
+
+      return mapLeaseRow(row);
+    });
   }
 
   public async getLeaseById(
@@ -477,7 +527,7 @@ export class AuditUsageLeaseRepository {
     const result = await executor.query<ResourceLeaseRow>(
       `
       UPDATE resource_leases
-      SET status = 'released', released_at = NOW()
+      SET status = 'released', released_at = clock_timestamp()
       WHERE id = $1
         AND holder_id = $2
         AND status = 'active'
@@ -545,7 +595,7 @@ export class AuditUsageLeaseRepository {
       `
       UPDATE resource_leases
       SET status = 'recovery_blocked', recovery_reason = $2
-      WHERE project_id = $1 AND status = 'active' AND expires_at <= NOW()
+      WHERE project_id = $1 AND status = 'active' AND expires_at <= clock_timestamp()
       RETURNING *
       `,
       [projectId, reason]
@@ -564,7 +614,7 @@ export class AuditUsageLeaseRepository {
         status = 'expired',
         recovered_by = $3,
         recovery_reason = $4,
-        recovered_at = NOW()
+        recovered_at = clock_timestamp()
       WHERE id = $1
         AND fencing_token = $2
         AND status = 'recovery_blocked'
@@ -589,7 +639,7 @@ export class AuditUsageLeaseRepository {
       `
       UPDATE resource_leases
       SET status = 'recovery_blocked', recovery_reason = 'Lease TTL elapsed; blocked pending safe recovery'
-      WHERE status = 'active' AND expires_at <= NOW()
+      WHERE status = 'active' AND expires_at <= clock_timestamp()
       RETURNING *
       `
     );

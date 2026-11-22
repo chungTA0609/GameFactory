@@ -596,6 +596,57 @@ function buildEnvLayer(
     parseOptionalEnvString(env, "FACTORY_REVIEW_GATE_MODE")
   );
 
+  setNested(
+    out,
+    ["signing", "android", "uploadCertSha256"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_UPLOAD_CERT_SHA256")
+  );
+  setNested(
+    out,
+    ["signing", "android", "uploadCertPath"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_UPLOAD_CERT_PATH")
+  );
+  setNested(
+    out,
+    ["signing", "android", "releaseCertSha256"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_RELEASE_CERT_SHA256")
+  );
+  setNested(
+    out,
+    ["signing", "android", "releaseCertPath"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_RELEASE_CERT_PATH")
+  );
+  setNested(
+    out,
+    ["signing", "android", "playAppSigningCertSha256"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_PLAY_APP_SIGNING_CERT_SHA256")
+  );
+  setNested(
+    out,
+    ["signing", "android", "allowedDebugCertSha256s"],
+    parseOptionalEnvList(env, "FACTORY_ANDROID_ALLOWED_DEBUG_CERT_SHA256S")
+  );
+  setNested(
+    out,
+    ["signing", "android", "zipalignPath"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_ZIPALIGN_PATH")
+  );
+  setNested(
+    out,
+    ["signing", "android", "apksignerPath"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_APKSIGNER_PATH")
+  );
+  setNested(
+    out,
+    ["signing", "android", "jarsignerPath"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_JARSIGNER_PATH")
+  );
+  setNested(
+    out,
+    ["signing", "android", "keytoolPath"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_KEYTOOL_PATH")
+  );
+
   return out;
 }
 
@@ -1365,6 +1416,21 @@ function validateStageRequirements(
             stage,
             "Android release key password"
           );
+          const hasTrustedExpectedCert =
+            config.signing.android.uploadCertSha256 !== undefined ||
+            config.signing.android.uploadCertPath !== undefined ||
+            config.signing.android.releaseCertSha256 !== undefined ||
+            config.signing.android.releaseCertPath !== undefined;
+          if (!hasTrustedExpectedCert) {
+            issues.push(
+              createIssue(
+                "CFG_MISSING_REQUIRED",
+                "signing.android.uploadCertSha256",
+                stage,
+                "Configure an independently trusted signing certificate reference (signing.android.uploadCertSha256 / uploadCertPath for Google Play AAB uploads, and/or releaseCertSha256 / releaseCertPath for direct APK releases)."
+              )
+            );
+          }
         }
         break;
       }
@@ -1747,7 +1813,17 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           "keystorePathSecretRef",
           "keystorePasswordSecretRef",
           "keyAliasSecretRef",
-          "keyPasswordSecretRef"
+          "keyPasswordSecretRef",
+          "uploadCertSha256",
+          "uploadCertPath",
+          "releaseCertSha256",
+          "releaseCertPath",
+          "playAppSigningCertSha256",
+          "allowedDebugCertSha256s",
+          "zipalignPath",
+          "apksignerPath",
+          "jarsignerPath",
+          "keytoolPath"
         ]),
         "signing.android",
         issues
@@ -2361,6 +2437,67 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           androidSigningObj,
           "keyPasswordSecretRef",
           "signing.android.keyPasswordSecretRef",
+          issues
+        ),
+        uploadCertSha256: readOptionalString(
+          androidSigningObj,
+          "uploadCertSha256",
+          "signing.android.uploadCertSha256",
+          issues
+        ),
+        uploadCertPath: readOptionalString(
+          androidSigningObj,
+          "uploadCertPath",
+          "signing.android.uploadCertPath",
+          issues
+        ),
+        releaseCertSha256: readOptionalString(
+          androidSigningObj,
+          "releaseCertSha256",
+          "signing.android.releaseCertSha256",
+          issues
+        ),
+        releaseCertPath: readOptionalString(
+          androidSigningObj,
+          "releaseCertPath",
+          "signing.android.releaseCertPath",
+          issues
+        ),
+        playAppSigningCertSha256: readOptionalString(
+          androidSigningObj,
+          "playAppSigningCertSha256",
+          "signing.android.playAppSigningCertSha256",
+          issues
+        ),
+        allowedDebugCertSha256s:
+          readOptionalStringArray(
+            androidSigningObj,
+            "allowedDebugCertSha256s",
+            "signing.android.allowedDebugCertSha256s",
+            issues
+          ) ?? [],
+        zipalignPath: readOptionalString(
+          androidSigningObj,
+          "zipalignPath",
+          "signing.android.zipalignPath",
+          issues
+        ),
+        apksignerPath: readOptionalString(
+          androidSigningObj,
+          "apksignerPath",
+          "signing.android.apksignerPath",
+          issues
+        ),
+        jarsignerPath: readOptionalString(
+          androidSigningObj,
+          "jarsignerPath",
+          "signing.android.jarsignerPath",
+          issues
+        ),
+        keytoolPath: readOptionalString(
+          androidSigningObj,
+          "keytoolPath",
+          "signing.android.keytoolPath",
           issues
         )
       }
