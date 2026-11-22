@@ -1,8 +1,11 @@
 import { createHash, X509Certificate } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isPlaceholderSecretOrValue } from "../config/secrets.js";
-import type { VerifiedSignerCertificateInfo } from "./types.js";
+import type {
+  AndroidAabSignatureAlgorithm,
+  VerifiedSignerCertificateInfo
+} from "./types.js";
 
 const PLAIN_SHA256_PATTERN = /^[a-f0-9]{64}$/i;
 const COLON_SHA256_PATTERN = /^[a-f0-9]{2}(?::[a-f0-9]{2}){31}$/i;
@@ -150,8 +153,35 @@ function x509ToInfo(
     validFrom: cert.validFrom,
     validTo: cert.validTo,
     isSelfSigned,
-    chainFingerprintsSha256
+    chainFingerprintsSha256,
+    publicKeyAlgorithm: cert.publicKey.asymmetricKeyType ?? null
   };
+}
+
+/**
+ * Maps an X.509 certificate's verified asymmetric public key algorithm to the
+ * compatible JDK `jarsigner -sigalg` algorithm (V4R-004).
+ * Fails closed on unsupported key algorithms (e.g., Ed25519/Ed448/unknown).
+ */
+export function resolveAabSignatureAlgorithmFromPublicKeyType(
+  publicKeyType: string | null | undefined
+):
+  | { readonly ok: true; readonly algorithm: AndroidAabSignatureAlgorithm }
+  | { readonly ok: false; readonly reason: string } {
+  const normalized = publicKeyType?.trim().toLowerCase() ?? "";
+  switch (normalized) {
+    case "rsa":
+      return { ok: true, algorithm: "SHA256withRSA" };
+    case "ec":
+      return { ok: true, algorithm: "SHA256withECDSA" };
+    case "dsa":
+      return { ok: true, algorithm: "SHA256withDSA" };
+    default:
+      return {
+        ok: false,
+        reason: `Unsupported AAB signing key algorithm "${publicKeyType ?? "unknown"}"; supported key algorithms for jarsigner AAB signing are RSA (SHA256withRSA), EC (SHA256withECDSA), and DSA (SHA256withDSA).`
+      };
+  }
 }
 
 /**
@@ -181,10 +211,21 @@ export function normalizeCertificateSha256(raw: string | undefined): string | nu
  */
 export function loadTrustedPublicCertificate(certPath: string): VerifiedSignerCertificateInfo {
   const resolvedPath = resolve(certPath.trim());
-  if (!existsSync(resolvedPath)) {
-    throw new Error(`Trusted public certificate file does not exist: "${resolvedPath}".`);
+  let stat;
+  try {
+    stat = lstatSync(resolvedPath);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      throw new Error(`Trusted public certificate file does not exist: "${resolvedPath}".`);
+    }
+    throw new Error(
+      `Failed to inspect trusted public certificate path "${resolvedPath}": ${error instanceof Error ? error.message : String(error)}`
+    );
   }
-  const stat = lstatSync(resolvedPath);
   if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new Error(`Trusted public certificate path must be a regular non-symlink file: "${resolvedPath}".`);
   }

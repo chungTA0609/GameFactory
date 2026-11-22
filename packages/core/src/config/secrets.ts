@@ -473,6 +473,7 @@ export function sanitizeConfigForLogging(config: FactoryConfig): Record<string, 
         releaseCertPath: config.signing.android.releaseCertPath,
         playAppSigningCertSha256: config.signing.android.playAppSigningCertSha256,
         allowedDebugCertSha256s: [...config.signing.android.allowedDebugCertSha256s],
+        aabSignatureAlgorithm: config.signing.android.aabSignatureAlgorithm,
         zipalignPath: config.signing.android.zipalignPath,
         apksignerPath: config.signing.android.apksignerPath,
         jarsignerPath: config.signing.android.jarsignerPath,
@@ -480,4 +481,30 @@ export function sanitizeConfigForLogging(config: FactoryConfig): Record<string, 
       }
     }
   };
+}
+
+/**
+ * Collects all `env:` SecretRef variable names configured in a `FactoryConfig`
+ * so subprocess environment sanitizers (V4R-002) explicitly exclude them even if
+ * they use custom operator-defined names.
+ */
+export function collectConfiguredSecretEnvKeys(config: FactoryConfig): readonly string[] {
+  const refs: readonly (SecretRef | undefined)[] = [
+    config.database.urlSecretRef,
+    config.database.passwordSecretRef,
+    config.providers.specGenerator.apiKeySecretRef,
+    config.providers.codex.apiKeySecretRef,
+    config.providers.antigravity.authTokenSecretRef,
+    config.signing.android.keystorePathSecretRef,
+    config.signing.android.keystorePasswordSecretRef,
+    config.signing.android.keyAliasSecretRef,
+    config.signing.android.keyPasswordSecretRef
+  ];
+  const keys = new Set<string>();
+  for (const ref of refs) {
+    if (ref !== undefined && ref.source === "env" && ref.key.trim().length > 0) {
+      keys.add(ref.key.trim());
+    }
+  }
+  return [...keys];
 }

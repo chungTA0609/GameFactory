@@ -20,6 +20,10 @@ import {
   aggregateCostTelemetry,
   applyMigrations,
   ArtifactStoreError,
+  assertNoSymlinkInAncestorsAndTarget,
+  assertPathAbsentAndNotSymlink,
+  assertRegularNonSymlinkFile,
+  canonicalizePathSafely,
   createFactoryRepositories,
   createMultiProjectCoordinatorFromFactoryConfig,
   createPostgresDatabaseFromConfig,
@@ -30,6 +34,9 @@ import {
   evaluateReleaseSigningGate,
   type VersionedPricingTable,
   FactoryConfigError,
+  inspectPathLstat,
+  isCanonicalPathInsideOrEqual,
+  isCanonicalPathStrictlyInside,
   loadFactoryConfig,
   MultiProjectError,
   normalizeForFsCompare,
@@ -2081,70 +2088,17 @@ async function computeLocalFileSha256(filePath: string): Promise<string> {
   });
 }
 
-function canonicalizePathPreservingMissingTail(absPath: string): string {
-  const normalized = resolve(absPath);
-  const missingTail: string[] = [];
-  let cursor = normalized;
-  while (!existsSync(cursor)) {
-    const parent = dirname(cursor);
-    if (parent === cursor) {
-      return normalized;
-    }
-    missingTail.unshift(basename(cursor));
-    cursor = parent;
-  }
-  const canonicalExisting = realpathSync.native(cursor);
-  return missingTail.length > 0 ? resolve(canonicalExisting, ...missingTail) : canonicalExisting;
-}
-
-function assertNoSymlinkInExistingAncestors(absPath: string, label: string): void {
-  const normalized = resolve(absPath);
-  const chain: string[] = [];
-  let cursor = normalized;
-  while (true) {
-    chain.unshift(cursor);
-    const parent = dirname(cursor);
-    if (parent === cursor) {
-      break;
-    }
-    cursor = parent;
-  }
-  for (const segmentPath of chain) {
-    if (!existsSync(segmentPath)) {
-      break;
-    }
-    const lstat = lstatSync(segmentPath);
-    if (lstat.isSymbolicLink()) {
-      throw new ArtifactStoreError(
-        "ART_SYMLINK_FORBIDDEN",
-        `${label} encounters symlink/reparse point at "${segmentPath}"; refusing operation.`
-      );
-    }
-  }
-}
-
-function isPathInsideOrEqual(parentCanonical: string, candidateCanonical: string): boolean {
-  const normParent = normalizeForFsCompare(parentCanonical);
-  const normCandidate = normalizeForFsCompare(candidateCanonical);
-  if (normParent === normCandidate) {
-    return true;
-  }
-  const sep = normParent.endsWith("/") ? "" : "/";
-  return normCandidate.startsWith(`${normParent}${sep}`);
-}
-
 function resolveSingleProjectFallbackArtifactPath(
   repoRoot: string,
   storageRef: string
 ): { readonly canonicalFallbackRoot: string; readonly resolvedSourcePath: string } {
-  const canonicalRepoRoot = existsSync(resolve(repoRoot))
-    ? realpathSync.native(resolve(repoRoot))
-    : resolve(repoRoot);
+  const canonicalRepoRoot = canonicalizePathSafely(repoRoot, "Project repository root");
   const fallbackRoot = resolve(canonicalRepoRoot, ".factory-artifacts");
-  assertNoSymlinkInExistingAncestors(fallbackRoot, "Single-project fallback artifact root");
-  const canonicalFallbackRoot = existsSync(fallbackRoot)
-    ? realpathSync.native(fallbackRoot)
-    : fallbackRoot;
+  assertNoSymlinkInAncestorsAndTarget(fallbackRoot, "Single-project fallback artifact root");
+  const canonicalFallbackRoot = canonicalizePathSafely(
+    fallbackRoot,
+    "Single-project fallback artifact root"
+  );
 
   if (/[\u0000-\u001f\u007f]/.test(storageRef) || storageRef.trim().length === 0) {
     throw new ArtifactStoreError(
@@ -2162,9 +2116,9 @@ function resolveSingleProjectFallbackArtifactPath(
     candidatePath = resolve(canonicalFallbackRoot, ...segments);
   }
 
-  assertNoSymlinkInExistingAncestors(candidatePath, "Source artifact path");
-  const canonicalCandidate = canonicalizePathPreservingMissingTail(candidatePath);
-  if (!isPathInsideOrEqual(canonicalFallbackRoot, canonicalCandidate)) {
+  assertNoSymlinkInAncestorsAndTarget(candidatePath, "Source artifact path");
+  const canonicalCandidate = canonicalizePathSafely(candidatePath, "Source artifact path");
+  if (!isCanonicalPathInsideOrEqual(canonicalFallbackRoot, canonicalCandidate)) {
     throw new ArtifactStoreError(
       "ART_PATH_ESCAPE",
       `Artifact storageRef "${storageRef}" resolves outside authorized single-project artifact root "${canonicalFallbackRoot}".`
@@ -2174,18 +2128,38 @@ function resolveSingleProjectFallbackArtifactPath(
   return { canonicalFallbackRoot, resolvedSourcePath: canonicalCandidate };
 }
 
+/**
+ * Positive allowlist validator for custom `--output` signed artifact paths (V4R-003).
+ *
+ * Security invariants:
+ * - Confines custom output strictly INSIDE the active project's authorized signed-output
+ *   subtree (`<effectiveArtifactsRoot>/signed/<activeProjectKey>/...`, or
+ *   `<canonicalFallbackRoot>/signed/<activeProjectKey>/...` in single-project fallback mode).
+ * - Rejects arbitrary host paths outside the active project's signed-output boundary.
+ * - Rejects live AND dangling symlinks/junctions via `lstatSync()` directly (never `existsSync()`).
+ * - Rejects existing destination files and source==destination collisions.
+ * - Rejects raw content-addressed buckets, active/other project repos, worktrees, Unity dirs,
+ *   and other projects' project-specific artifact buckets (including DB-registered projects),
+ *   while cleanly allowing shared parent `artifactsRoot` directories with separate
+ *   `signed/<projectKey>/` subtrees.
+ */
 function validateCustomSignedOutputPath(input: {
   readonly rawOutputPath: string;
   readonly format: "apk" | "aab";
   readonly sourceArtifactPath: string;
   readonly activeProjectId: string;
   readonly activeProjectKey: string;
-  readonly artifactStoreRoot: string | null;
-  readonly otherManagedProjects: readonly {
+  readonly activeArtifactsBaseRoot: string;
+  readonly isSingleProjectFallbackRoot: boolean;
+  readonly activeProjectRepoRoot: string;
+  readonly activeProjectUnityRoot: string | null;
+  readonly activeProjectWorktreesRoot: string | null;
+  readonly otherProjects: readonly {
     readonly projectKey: string;
     readonly repoRoot: string;
-    readonly worktreesRoot: string;
-    readonly artifactsRoot: string;
+    readonly unityProjectPath?: string | null;
+    readonly worktreesRoot?: string | null;
+    readonly artifactsRoot?: string | null;
   }[];
 }): string {
   const trimmed = input.rawOutputPath.trim();
@@ -2212,10 +2186,26 @@ function validateCustomSignedOutputPath(input: {
     }
   }
 
+  const canonicalBaseArtifactsRoot = canonicalizePathSafely(
+    input.activeArtifactsBaseRoot,
+    "Authorized artifact root"
+  );
+  const authorizedSignedRoot = resolve(
+    canonicalBaseArtifactsRoot,
+    "signed",
+    input.activeProjectKey
+  );
+  const canonicalAuthorizedSignedRoot = canonicalizePathSafely(
+    authorizedSignedRoot,
+    "Authorized project signed-output root"
+  );
+
   const absOutput = resolve(trimmed);
-  assertNoSymlinkInExistingAncestors(absOutput, "Custom --output signed artifact path");
-  const canonicalOutput = canonicalizePathPreservingMissingTail(absOutput);
-  const canonicalSource = canonicalizePathPreservingMissingTail(input.sourceArtifactPath);
+  assertNoSymlinkInAncestorsAndTarget(absOutput, "Custom --output signed artifact path");
+  assertPathAbsentAndNotSymlink(absOutput, "Custom --output signed artifact path");
+
+  const canonicalOutput = canonicalizePathSafely(absOutput, "Custom --output signed artifact path");
+  const canonicalSource = canonicalizePathSafely(input.sourceArtifactPath, "Source artifact path");
 
   if (normalizeForFsCompare(canonicalOutput) === normalizeForFsCompare(canonicalSource)) {
     throw new ArtifactStoreError(
@@ -2223,34 +2213,73 @@ function validateCustomSignedOutputPath(input: {
       `Custom --output path "${canonicalOutput}" must not equal source artifact path; source artifacts are immutable.`
     );
   }
-  if (existsSync(absOutput)) {
+
+  // Positive allowlist boundary: custom output MUST be strictly inside
+  // `<activeArtifactsBaseRoot>/signed/<activeProjectKey>/...`.
+  if (!isCanonicalPathStrictlyInside(canonicalAuthorizedSignedRoot, canonicalOutput)) {
     throw new ArtifactStoreError(
-      "ART_COLLISION_DETECTED",
-      `Custom --output path "${canonicalOutput}" already exists; refusing to overwrite existing artifact data.`
+      "ART_PATH_ESCAPE",
+      `Custom --output path "${canonicalOutput}" is outside the active project's authorized signed-output boundary "${canonicalAuthorizedSignedRoot}".`
     );
   }
 
-  // Prevent writing directly into the active store's content-addressed raw bucket (<storeRoot>/<projectKey>/...).
-  if (input.artifactStoreRoot !== null) {
-    const rawBucketRoot = resolve(input.artifactStoreRoot, input.activeProjectKey);
-    if (isPathInsideOrEqual(rawBucketRoot, canonicalOutput)) {
+  // Defense-in-depth: forbid writing directly into the raw content-addressed bucket (<baseRoot>/<projectKey>/...).
+  const rawBucketRoot = resolve(canonicalBaseArtifactsRoot, input.activeProjectKey);
+  if (isCanonicalPathInsideOrEqual(rawBucketRoot, canonicalOutput)) {
+    throw new ArtifactStoreError(
+      "ART_PATH_ESCAPE",
+      `Custom --output path "${canonicalOutput}" must not target the immutable content-addressed artifact bucket "${rawBucketRoot}".`
+    );
+  }
+
+  // Defense-in-depth: reject active project's repo/worktree/Unity source directories
+  // (in single-project fallback mode, `.factory-artifacts/signed/<key>` is deliberately nested under repoRoot).
+  const activeForbiddenRoots: { readonly label: string; readonly path: string }[] = [];
+  if (!input.isSingleProjectFallbackRoot) {
+    activeForbiddenRoots.push({ label: "repoRoot", path: input.activeProjectRepoRoot });
+    if (input.activeProjectUnityRoot !== null) {
+      activeForbiddenRoots.push({ label: "unityProjectPath", path: input.activeProjectUnityRoot });
+    }
+  }
+  if (input.activeProjectWorktreesRoot !== null) {
+    activeForbiddenRoots.push({ label: "worktreesRoot", path: input.activeProjectWorktreesRoot });
+  }
+  for (const forbidden of activeForbiddenRoots) {
+    const canonicalForbidden = canonicalizePathSafely(forbidden.path, `Active project ${forbidden.label}`);
+    if (isCanonicalPathInsideOrEqual(canonicalForbidden, canonicalOutput)) {
       throw new ArtifactStoreError(
         "ART_PATH_ESCAPE",
-        `Custom --output path "${canonicalOutput}" must not target the immutable content-addressed artifact bucket "${rawBucketRoot}".`
+        `Custom --output path "${canonicalOutput}" must not target active project ${forbidden.label} ("${canonicalForbidden}").`
       );
     }
   }
 
-  // Prevent writing into another managed project's roots in multi-project mode (V3R-003).
-  for (const other of input.otherManagedProjects) {
-    const forbiddenRoots = [
-      { label: "artifactsRoot", path: other.artifactsRoot },
-      { label: "repoRoot", path: other.repoRoot },
-      { label: "worktreesRoot", path: other.worktreesRoot }
+  // Defense-in-depth cross-project isolation across both YAML-managed and DB-registered projects.
+  // Enforces project-scoped bucket isolation (`<otherArtifactsRoot>/<otherKey>` and
+  // `<otherArtifactsRoot>/signed/<otherKey>`) so shared parent `artifactsRoot` directories work
+  // cleanly while preventing any cross-project write.
+  for (const other of input.otherProjects) {
+    const forbiddenRoots: { readonly label: string; readonly path: string }[] = [
+      { label: "repoRoot", path: other.repoRoot }
     ];
+    if (other.unityProjectPath !== undefined && other.unityProjectPath !== null) {
+      forbiddenRoots.push({ label: "unityProjectPath", path: other.unityProjectPath });
+    }
+    if (other.worktreesRoot !== undefined && other.worktreesRoot !== null) {
+      forbiddenRoots.push({ label: "worktreesRoot", path: other.worktreesRoot });
+    }
+    if (other.artifactsRoot !== undefined && other.artifactsRoot !== null) {
+      forbiddenRoots.push(
+        { label: "raw artifact bucket", path: resolve(other.artifactsRoot, other.projectKey) },
+        { label: "signed artifact bucket", path: resolve(other.artifactsRoot, "signed", other.projectKey) }
+      );
+    }
     for (const root of forbiddenRoots) {
-      const canonicalForbidden = canonicalizePathPreservingMissingTail(root.path);
-      if (isPathInsideOrEqual(canonicalForbidden, canonicalOutput)) {
+      const canonicalForbidden = canonicalizePathSafely(
+        root.path,
+        `Project "${other.projectKey}" ${root.label}`
+      );
+      if (isCanonicalPathInsideOrEqual(canonicalForbidden, canonicalOutput)) {
         throw new ArtifactStoreError(
           "ART_PATH_ESCAPE",
           `Cross-project output denied: custom --output path "${canonicalOutput}" targets project "${other.projectKey}" ${root.label} ("${canonicalForbidden}").`
@@ -2419,13 +2448,16 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
       requireVerifiedApproverIdentity: true as const
     };
 
-    // V3R-003: Resolve source & default signed output paths strictly through the authoritative
-    // runtime artifact store (`runtime.artifactStore`) selected for the active project —
+    // V3R-003 / V4R-003: Resolve source & default signed output paths strictly through the
+    // authoritative runtime artifact store (`runtime.artifactStore`) selected for the active project —
     // NEVER directly via `config.paths.artifactsRoot!`.
     let sourceArtifactPath: string;
     let defaultSignedOutputPath: string;
+    let activeArtifactsBaseRoot: string;
+    let isSingleProjectFallbackRoot = false;
 
     if (runtime.artifactStore !== null) {
+      activeArtifactsBaseRoot = runtime.artifactStore.rootDirectory;
       sourceArtifactPath = runtime.artifactStore.resolveStoredArtifactPath(artifact.storageRef, {
         expectedProjectKey: project.projectKey,
         expectedFeatureId: feature.featureId,
@@ -2452,6 +2484,8 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
         project.repoRoot,
         artifact.storageRef
       );
+      activeArtifactsBaseRoot = fallback.canonicalFallbackRoot;
+      isSingleProjectFallbackRoot = true;
       sourceArtifactPath = fallback.resolvedSourcePath;
       if (outputPath === undefined) {
         const candidateDefault = resolve(
@@ -2461,18 +2495,21 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
           feature.featureId,
           `${artifact.id}-signed.${artifact.artifactType}`
         );
-        assertNoSymlinkInExistingAncestors(candidateDefault, "Default signed artifact output path");
-        const canonicalDefault = canonicalizePathPreservingMissingTail(candidateDefault);
-        if (!isPathInsideOrEqual(fallback.canonicalFallbackRoot, canonicalDefault)) {
+        assertNoSymlinkInAncestorsAndTarget(candidateDefault, "Default signed artifact output path");
+        assertPathAbsentAndNotSymlink(candidateDefault, "Default signed artifact output path");
+        const canonicalDefault = canonicalizePathSafely(
+          candidateDefault,
+          "Default signed artifact output path"
+        );
+        if (
+          !isCanonicalPathStrictlyInside(
+            resolve(fallback.canonicalFallbackRoot, "signed", project.projectKey),
+            canonicalDefault
+          )
+        ) {
           throw new ArtifactStoreError(
             "ART_PATH_ESCAPE",
-            `Default signed output path "${canonicalDefault}" escapes single-project artifact root "${fallback.canonicalFallbackRoot}".`
-          );
-        }
-        if (existsSync(candidateDefault)) {
-          throw new ArtifactStoreError(
-            "ART_COLLISION_DETECTED",
-            `Default signed output path "${canonicalDefault}" already exists; refusing to overwrite existing artifact data.`
+            `Default signed output path "${canonicalDefault}" escapes single-project signed artifact root "${fallback.canonicalFallbackRoot}".`
           );
         }
         defaultSignedOutputPath = canonicalDefault;
@@ -2481,12 +2518,49 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
       }
     }
 
-    const otherManagedProjects =
+    const otherProjectsByKey = new Map<
+      string,
+      {
+        readonly projectKey: string;
+        readonly repoRoot: string;
+        readonly unityProjectPath?: string | null;
+        readonly worktreesRoot?: string | null;
+        readonly artifactsRoot?: string | null;
+      }
+    >();
+    if (runtime.multiProjectCoordinator !== null) {
+      for (const managed of runtime.multiProjectCoordinator.listProjects()) {
+        if (managed.projectId !== project.id) {
+          otherProjectsByKey.set(managed.projectKey.toLowerCase(), {
+            projectKey: managed.projectKey,
+            repoRoot: managed.repoRoot,
+            worktreesRoot: managed.worktreesRoot,
+            artifactsRoot: managed.artifactsRoot
+          });
+        }
+      }
+    }
+    const dbProjects = await repos.projects.listProjects();
+    for (const dbProj of dbProjects) {
+      if (dbProj.id !== project.id) {
+        const keyLower = dbProj.projectKey.toLowerCase();
+        const existing = otherProjectsByKey.get(keyLower);
+        otherProjectsByKey.set(keyLower, {
+          projectKey: dbProj.projectKey,
+          repoRoot: existing?.repoRoot ?? dbProj.repoRoot,
+          unityProjectPath: dbProj.unityProjectPath,
+          worktreesRoot: existing?.worktreesRoot ?? null,
+          artifactsRoot: existing?.artifactsRoot ?? null
+        });
+      }
+    }
+
+    const activeManagedEntry =
       runtime.multiProjectCoordinator !== null
         ? runtime.multiProjectCoordinator
             .listProjects()
-            .filter((p) => p.projectId !== project.id)
-        : [];
+            .find((p) => p.projectId === project.id)
+        : undefined;
 
     const outputSignedPath =
       outputPath !== undefined
@@ -2496,8 +2570,13 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
             sourceArtifactPath,
             activeProjectId: project.id,
             activeProjectKey: project.projectKey,
-            artifactStoreRoot: runtime.effectiveArtifactsRoot,
-            otherManagedProjects
+            activeArtifactsBaseRoot,
+            isSingleProjectFallbackRoot,
+            activeProjectRepoRoot: activeManagedEntry?.repoRoot ?? project.repoRoot,
+            activeProjectUnityRoot: project.unityProjectPath,
+            activeProjectWorktreesRoot:
+              activeManagedEntry?.worktreesRoot ?? config.paths.worktreesRoot ?? null,
+            otherProjects: [...otherProjectsByKey.values()]
           })
         : defaultSignedOutputPath;
 
@@ -2572,19 +2651,7 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
             verifiedSourceSha256 = verified.sha256;
             sourceIntegrityOk = true;
           } else {
-            if (!existsSync(sourceArtifactPath)) {
-              throw new ArtifactStoreError(
-                "ART_SOURCE_MISSING",
-                `Source artifact missing on disk at "${sourceArtifactPath}".`
-              );
-            }
-            const srcLstat = lstatSync(sourceArtifactPath);
-            if (srcLstat.isSymbolicLink() || !srcLstat.isFile()) {
-              throw new ArtifactStoreError(
-                "ART_SYMLINK_FORBIDDEN",
-                `Source artifact "${sourceArtifactPath}" must be a regular non-symlink file.`
-              );
-            }
+            assertRegularNonSymlinkFile(sourceArtifactPath, "Source artifact");
             const actualDiskSha256 = await computeLocalFileSha256(sourceArtifactPath);
             if (actualDiskSha256.toLowerCase() !== artifact.sha256.toLowerCase()) {
               throw new ArtifactStoreError(
@@ -2749,9 +2816,12 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
             normalizeForFsCompare(candidateCleanup) !== normalizeForFsCompare(sourceArtifactPath)
           ) {
             try {
-              rmSync(candidateCleanup, { force: true });
+              const cleanupCheck = inspectPathLstat(candidateCleanup);
+              if (cleanupCheck.status === "present" && !cleanupCheck.stats.isSymbolicLink()) {
+                rmSync(candidateCleanup, { force: true });
+              }
             } catch {
-              // Best-effort cleanup of unregistered output file.
+              // Best-effort cleanup of unregistered output file created by this invocation.
             }
           }
         }

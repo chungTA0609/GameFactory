@@ -211,7 +211,10 @@ corepack pnpm run factory -- release approve `
 
 # Evaluate signing gate and sign approved Android APK/AAB (fail-closed by default; never auto-publishes):
 # Source and default signed outputs are resolved strictly through the active project's authoritative artifact store.
-# Requires a non-development release candidate (built with --build-mode release-unsigned / release-candidate)
+# Any custom --output path must stay strictly inside `<effectiveArtifactsRoot>/signed/<projectKey>/...`,
+# must not exist or traverse any live/dangling symlink, and is committed with exclusive no-clobber creation.
+# Requires a non-development release candidate (built with --build-mode release-unsigned / release-candidate),
+# a persisted verified release approval, FACTORY_RELEASE_SIGNING_ENABLED=true,
 # and an independently configured expected signer certificate (uploadCertSha256 / releaseCertSha256 or cert path).
 corepack pnpm run factory -- release sign `
   --config .\factory.config.yaml `
@@ -220,6 +223,16 @@ corepack pnpm run factory -- release sign `
   --artifact <artifact-uuid> `
   --channel closed-beta `
   --actor release-manager
+
+# Thin PowerShell convenience wrapper (delegates strictly to the same Factory CLI release sign command;
+# legacy standalone flags such as -ReleaseApprovalJsonPath or -AllowUnverifiedLocalIdentity fail closed with SIGNING_BLOCKED):
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/sign-android-release.ps1 `
+  -ConfigPath .\factory.config.yaml `
+  -Project my-mobile-game `
+  -Feature market-stall-interaction `
+  -Artifact <artifact-uuid> `
+  -Channel closed-beta `
+  -Actor release-manager
 ```
 
 Notes on Android `--build-mode` (`factory run` / `factory run deterministic`):

@@ -1,10 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  constants as fsConstants,
   copyFileSync,
   createReadStream,
-  existsSync,
-  lstatSync,
-  mkdirSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -13,6 +11,13 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { ArtifactStoreError } from "./errors.js";
+import {
+  assertNoSymlinkInRootChain,
+  assertPathAbsentAndNotSymlink,
+  assertRegularNonSymlinkFile,
+  ensureSafeDirectoryNoSymlinks,
+  inspectPathLstat
+} from "./fs-guard.js";
 import {
   PRODUCT_ARTIFACT_TYPES,
   type ArtifactRetentionCleanupResult,
@@ -98,27 +103,7 @@ function sanitizeFileName(raw: string): string {
 }
 
 function assertNoSymlinkInChain(rootDir: string, targetPath: string): void {
-  const rel = relative(rootDir, targetPath);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
-    throw new ArtifactStoreError(
-      "ART_PATH_ESCAPE",
-      `Target path "${targetPath}" escapes artifact storage root "${rootDir}".`
-    );
-  }
-  const segments = rel.split(/[\\/]+/).filter((s) => s.length > 0);
-  let cursor = rootDir;
-  for (const seg of segments) {
-    cursor = resolve(cursor, seg);
-    if (existsSync(cursor)) {
-      const lstat = lstatSync(cursor);
-      if (lstat.isSymbolicLink()) {
-        throw new ArtifactStoreError(
-          "ART_SYMLINK_FORBIDDEN",
-          `Symlink/reparse point encountered at "${cursor}"; refusing artifact store operation.`
-        );
-      }
-    }
-  }
+  assertNoSymlinkInRootChain(rootDir, targetPath);
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -240,8 +225,14 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       throw new ArtifactStoreError("ART_INVALID_INPUT", "Artifact store root directory must be non-empty.");
     }
     const resolved = resolve(trimmed);
-    mkdirSync(resolved, { recursive: true });
-    this.#rootDir = realpathSync.native(resolved);
+    const rootInspection = inspectPathLstat(resolved);
+    if (rootInspection.status === "present" && rootInspection.stats.isSymbolicLink()) {
+      throw new ArtifactStoreError(
+        "ART_SYMLINK_FORBIDDEN",
+        `Artifact store root "${resolved}" is a symlink/reparse point (live or dangling); refusing initialization.`
+      );
+    }
+    this.#rootDir = ensureSafeDirectoryNoSymlinks(resolved, "Artifact store root");
   }
 
   public get rootDirectory(): string {
@@ -262,19 +253,7 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
     const featureId = sanitizeSlug(input.featureId, "featureId");
     const sourcePath = resolve(input.sourceFilePath);
 
-    if (!existsSync(sourcePath)) {
-      throw new ArtifactStoreError(
-        "ART_SOURCE_MISSING",
-        `Source artifact file not found: "${sourcePath}".`
-      );
-    }
-    const srcLstat = lstatSync(sourcePath);
-    if (srcLstat.isSymbolicLink() || !srcLstat.isFile()) {
-      throw new ArtifactStoreError(
-        "ART_SYMLINK_FORBIDDEN",
-        `Source artifact "${sourcePath}" must be a regular non-symlink file.`
-      );
-    }
+    assertRegularNonSymlinkFile(sourcePath, "Source artifact");
 
     const fileName = sanitizeFileName(input.preferredFileName ?? basename(sourcePath));
     const sha256 = await computeFileSha256(sourcePath);
@@ -293,18 +272,30 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
     const destPath = resolve(this.#rootDir, projectKey, featureId, input.artifactType, shaPrefix, fileName);
 
     assertNoSymlinkInChain(this.#rootDir, destPath);
-    mkdirSync(dirname(destPath), { recursive: true });
+    ensureSafeDirectoryNoSymlinks(dirname(destPath), "Artifact storage bucket directory");
 
-    if (existsSync(destPath)) {
+    const destInspection = inspectPathLstat(destPath);
+    if (destInspection.status === "present") {
+      if (destInspection.stats.isSymbolicLink()) {
+        throw new ArtifactStoreError(
+          "ART_SYMLINK_FORBIDDEN",
+          `Destination artifact path "${storageRef}" is a symlink/reparse point (live or dangling); refusing overwrite.`
+        );
+      }
+      if (!destInspection.stats.isFile()) {
+        throw new ArtifactStoreError(
+          "ART_COLLISION_DETECTED",
+          `Destination artifact path "${storageRef}" exists and is not a regular file.`
+        );
+      }
       const existingSha = await computeFileSha256(destPath);
       if (existingSha === sha256) {
-        const existingStats = statSync(destPath);
         return {
           storageBackend: "local_fs",
           storageRef,
           absolutePath: destPath,
           fileName,
-          byteLength: existingStats.size,
+          byteLength: destInspection.stats.size,
           sha256,
           deduplicated: true
         };
@@ -317,12 +308,38 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
 
     const tempPath = resolve(dirname(destPath), `.tmp-${randomUUID()}-${fileName}`);
     try {
-      copyFileSync(sourcePath, tempPath);
+      copyFileSync(sourcePath, tempPath, fsConstants.COPYFILE_EXCL);
       const writtenSha = await computeFileSha256(tempPath);
       if (writtenSha !== sha256) {
         throw new ArtifactStoreError(
           "ART_HASH_MISMATCH",
           `Post-copy SHA-256 verification failed for "${storageRef}".`
+        );
+      }
+      const preRenameDest = inspectPathLstat(destPath);
+      if (preRenameDest.status === "present") {
+        if (preRenameDest.stats.isSymbolicLink()) {
+          throw new ArtifactStoreError(
+            "ART_SYMLINK_FORBIDDEN",
+            `Destination artifact path "${storageRef}" became a symlink/reparse point before commit.`
+          );
+        }
+        const racedSha = await computeFileSha256(destPath);
+        if (racedSha === sha256) {
+          rmSync(tempPath, { force: true });
+          return {
+            storageBackend: "local_fs",
+            storageRef,
+            absolutePath: destPath,
+            fileName,
+            byteLength: preRenameDest.stats.size,
+            sha256,
+            deduplicated: true
+          };
+        }
+        throw new ArtifactStoreError(
+          "ART_COLLISION_DETECTED",
+          `Concurrent content collision at "${storageRef}": existing SHA-256 ${racedSha} differs from ${sha256}.`
         );
       }
       renameSync(tempPath, destPath);
@@ -340,7 +357,7 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       );
     }
 
-    const finalStats = statSync(destPath);
+    const finalStats = assertRegularNonSymlinkFile(destPath, `Stored artifact "${storageRef}"`);
     return {
       storageBackend: "local_fs",
       storageRef,
@@ -354,8 +371,9 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
 
   /**
    * Authoritatively resolves a relative `storageRef` inside this store's canonical `rootDirectory`
-   * (V3R-003), enforcing strict relative-path validation, symlink/junction rejection across every
-   * path segment, and canonical `realpathSync.native` containment inside `this.#rootDir`.
+   * (V3R-003), enforcing strict relative-path validation, `lstatSync`-first live & dangling
+   * symlink/junction rejection across every path segment, and canonical `realpathSync.native`
+   * containment inside `this.#rootDir`.
    */
   public resolveStoredArtifactPath(
     storageRef: string,
@@ -374,21 +392,21 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
     const targetPath = resolve(this.#rootDir, ...segments);
     assertNoSymlinkInChain(this.#rootDir, targetPath);
 
+    const targetInspection = inspectPathLstat(targetPath);
     if (options.requireExists !== false) {
-      if (!existsSync(targetPath)) {
+      if (targetInspection.status === "missing") {
         throw new ArtifactStoreError(
           "ART_SOURCE_MISSING",
           `Stored artifact missing at "${storageRef}" within artifact root "${this.#rootDir}".`
         );
       }
-      const lstat = lstatSync(targetPath);
-      if (lstat.isSymbolicLink()) {
+      if (targetInspection.stats.isSymbolicLink()) {
         throw new ArtifactStoreError(
           "ART_SYMLINK_FORBIDDEN",
           `Stored artifact "${storageRef}" is a symlink/reparse point; refusing access.`
         );
       }
-      if (!lstat.isFile()) {
+      if (!targetInspection.stats.isFile()) {
         throw new ArtifactStoreError(
           "ART_INVALID_INPUT",
           `Stored artifact "${storageRef}" is not a regular file.`
@@ -405,12 +423,11 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       return canonical;
     }
 
-    if (existsSync(targetPath)) {
-      const lstat = lstatSync(targetPath);
-      if (lstat.isSymbolicLink()) {
+    if (targetInspection.status === "present") {
+      if (targetInspection.stats.isSymbolicLink()) {
         throw new ArtifactStoreError(
           "ART_SYMLINK_FORBIDDEN",
-          `Stored artifact "${storageRef}" is a symlink/reparse point; refusing access.`
+          `Stored artifact "${storageRef}" is a symlink/reparse point (live or dangling); refusing access.`
         );
       }
       const canonical = realpathSync.native(targetPath);
@@ -484,31 +501,45 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
 
     assertNoSymlinkInChain(this.#rootDir, targetPath);
 
-    // Check existing ancestor realpath stays confined inside this.#rootDir.
+    // Check deepest existing ancestor via lstatSync() directly (never existsSync)
+    // and ensure canonical realpath stays confined inside this.#rootDir.
     let probe = dirname(targetPath);
-    while (!existsSync(probe)) {
+    while (true) {
+      const probeInspection = inspectPathLstat(probe);
+      if (probeInspection.status === "present") {
+        if (probeInspection.stats.isSymbolicLink()) {
+          throw new ArtifactStoreError(
+            "ART_SYMLINK_FORBIDDEN",
+            `Signed output parent "${probe}" is a symlink/reparse point (live or dangling).`
+          );
+        }
+        const canonicalAncestor = realpathSync.native(probe);
+        const ancestorRel = relative(this.#rootDir, canonicalAncestor);
+        if (ancestorRel.startsWith("..") || isAbsolute(ancestorRel)) {
+          throw new ArtifactStoreError(
+            "ART_PATH_ESCAPE",
+            `Signed output parent "${canonicalAncestor}" escapes artifact root "${this.#rootDir}".`
+          );
+        }
+        break;
+      }
       const parent = dirname(probe);
       if (parent === probe) {
         break;
       }
       probe = parent;
     }
-    if (existsSync(probe)) {
-      const canonicalAncestor = realpathSync.native(probe);
-      const ancestorRel = relative(this.#rootDir, canonicalAncestor);
-      if (ancestorRel.startsWith("..") || isAbsolute(ancestorRel)) {
+
+    if (input.allowExisting !== true) {
+      assertPathAbsentAndNotSymlink(targetPath, "Signed output path");
+    } else {
+      const targetCheck = inspectPathLstat(targetPath);
+      if (targetCheck.status === "present" && targetCheck.stats.isSymbolicLink()) {
         throw new ArtifactStoreError(
-          "ART_PATH_ESCAPE",
-          `Signed output parent "${canonicalAncestor}" escapes artifact root "${this.#rootDir}".`
+          "ART_SYMLINK_FORBIDDEN",
+          `Signed output path "${targetPath}" is a symlink/reparse point (live or dangling).`
         );
       }
-    }
-
-    if (input.allowExisting !== true && existsSync(targetPath)) {
-      throw new ArtifactStoreError(
-        "ART_COLLISION_DETECTED",
-        `Signed output path "${targetPath}" already exists; refusing to overwrite existing artifact data.`
-      );
     }
 
     return targetPath;
@@ -543,7 +574,20 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       };
     }
 
-    if (!existsSync(targetPath)) {
+    let targetInspection;
+    try {
+      targetInspection = inspectPathLstat(targetPath);
+    } catch (error) {
+      return {
+        valid: false,
+        exists: false,
+        actualSha256: null,
+        actualByteLength: null,
+        reason: error instanceof Error ? error.message : "Failed to inspect stored artifact."
+      };
+    }
+
+    if (targetInspection.status === "missing") {
       return {
         valid: false,
         exists: false,
@@ -553,7 +597,7 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
       };
     }
 
-    const lstat = lstatSync(targetPath);
+    const lstat = targetInspection.stats;
     if (lstat.isSymbolicLink() || !lstat.isFile()) {
       return {
         valid: false,
@@ -602,10 +646,17 @@ export class LocalContentAddressedArtifactStore implements ArtifactStoragePort {
     const safeProject = sanitizeSlug(projectKey, "projectKey");
     const safeFeature = sanitizeSlug(featureId, "featureId");
     const bucketDir = resolve(this.#rootDir, safeProject, safeFeature, artifactType);
-    if (!existsSync(bucketDir)) {
+    assertNoSymlinkInChain(this.#rootDir, bucketDir);
+    const bucketInspection = inspectPathLstat(bucketDir);
+    if (bucketInspection.status === "missing") {
       return { scannedCount: 0, retainedCount: 0, prunedStorageRefs: [], protectedCount: 0 };
     }
-    assertNoSymlinkInChain(this.#rootDir, bucketDir);
+    if (bucketInspection.stats.isSymbolicLink() || !bucketInspection.stats.isDirectory()) {
+      throw new ArtifactStoreError(
+        bucketInspection.stats.isSymbolicLink() ? "ART_SYMLINK_FORBIDDEN" : "ART_INVALID_INPUT",
+        `Artifact retention bucket "${bucketDir}" must be a regular non-symlink directory.`
+      );
+    }
 
     const protectedRefs = policy.protectedStorageRefs ?? new Set<string>();
     const entries: { readonly ref: string; readonly absPath: string; readonly mtimeMs: number }[] = [];

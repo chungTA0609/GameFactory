@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { MultiProjectError } from "./errors.js";
 import {
@@ -40,7 +40,8 @@ export function pathsEqualOrNested(pathA: string, pathB: string): boolean {
 
 /**
  * Canonicalizes a filesystem path (resolving existing ancestor symlinks via realpathSync.native)
- * and detects whether any existing segment is a symlink or Windows junction/reparse point.
+ * and detects whether any existing segment — including a dangling symlink or Windows junction —
+ * is a symbolic link/reparse point using `lstatSync()` directly (never gated by `existsSync()`).
  */
 export function canonicalizeAndCheckSymlink(rawPath: string): {
   readonly canonicalPath: string;
@@ -50,8 +51,44 @@ export function canonicalizeAndCheckSymlink(rawPath: string): {
   const abs = resolve(rawPath);
   const tailSegments: string[] = [];
   let cursor = abs;
+  let hasSymlinkSegment = false;
+  let symlinkPath: string | null = null;
+  let cursorExistsOnDisk = false;
 
-  while (!existsSync(cursor)) {
+  const probeLstat = (target: string):
+    | { readonly kind: "missing" }
+    | { readonly kind: "symlink" }
+    | { readonly kind: "present" }
+    | { readonly kind: "error" } => {
+    try {
+      const stat = lstatSync(target);
+      return stat.isSymbolicLink() ? { kind: "symlink" } : { kind: "present" };
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      return code === "ENOENT" ? { kind: "missing" } : { kind: "error" };
+    }
+  };
+
+  while (true) {
+    const probe = probeLstat(cursor);
+    if (probe.kind === "symlink") {
+      hasSymlinkSegment = true;
+      symlinkPath = cursor;
+      cursorExistsOnDisk = true;
+      break;
+    }
+    if (probe.kind === "present") {
+      cursorExistsOnDisk = true;
+      break;
+    }
+    if (probe.kind === "error") {
+      hasSymlinkSegment = true;
+      symlinkPath = cursor;
+      break;
+    }
     const parent = dirname(cursor);
     if (parent === cursor) {
       break;
@@ -63,18 +100,15 @@ export function canonicalizeAndCheckSymlink(rawPath: string): {
     cursor = parent;
   }
 
-  let hasSymlinkSegment = false;
-  let symlinkPath: string | null = null;
   let checkCursor = cursor;
-  while (existsSync(checkCursor)) {
-    try {
-      const stat = lstatSync(checkCursor);
-      if (stat.isSymbolicLink()) {
-        hasSymlinkSegment = true;
-        symlinkPath = checkCursor;
-        break;
-      }
-    } catch {
+  while (!hasSymlinkSegment) {
+    const probe = probeLstat(checkCursor);
+    if (probe.kind === "symlink" || probe.kind === "error") {
+      hasSymlinkSegment = true;
+      symlinkPath = checkCursor;
+      break;
+    }
+    if (probe.kind === "missing") {
       break;
     }
     const parent = dirname(checkCursor);
@@ -85,7 +119,7 @@ export function canonicalizeAndCheckSymlink(rawPath: string): {
   }
 
   let canonicalAnchor = cursor;
-  if (existsSync(cursor)) {
+  if (cursorExistsOnDisk && !hasSymlinkSegment) {
     try {
       canonicalAnchor = realpathSync.native(cursor);
     } catch {

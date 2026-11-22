@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, statSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { inspectPkcs7SignatureBlock } from "./cert-verify.js";
 import type { VerifiedSignerCertificateInfo } from "./types.js";
@@ -988,11 +988,11 @@ export function inspectAabArchive(
   limits: ZipArchiveSecurityLimits = {}
 ): AabArchiveInspection {
   const maxSigBytes = limits.maxSignatureEntryBytes ?? DEFAULT_MAX_SIGNATURE_ENTRY_BYTES;
-  const stat = statSync(aabPath);
-  if (!stat.isFile()) {
+  const stat = lstatSync(aabPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new ArchiveSecurityError(
       "REL_ARCHIVE_CORRUPT_OR_UNSAFE",
-      `AAB path is not a regular file: "${aabPath}".`
+      `AAB path must be a regular non-symlink file: "${aabPath}".`
     );
   }
 
@@ -1130,11 +1130,11 @@ export function inspectApkArchiveStructure(
   readonly entryCount: number;
   readonly totalUncompressedBytes: number;
 } {
-  const stat = statSync(apkPath);
-  if (!stat.isFile()) {
+  const stat = lstatSync(apkPath);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new ArchiveSecurityError(
       "REL_ARCHIVE_CORRUPT_OR_UNSAFE",
-      `APK path is not a regular file: "${apkPath}".`
+      `APK path must be a regular non-symlink file: "${apkPath}".`
     );
   }
   const fd = openSync(apkPath, "r");
@@ -1188,7 +1188,7 @@ export function sanitizeAabArchiveForResigning(
   const removedSet = new Set(inspection.allSignatureEntryNames);
 
   const srcFd = openSync(sourceAabPath, "r");
-  const dstFd = openSync(destinationWorkingAabPath, "w");
+  const dstFd = openSync(destinationWorkingAabPath, "wx");
 
   interface WrittenCentralEntry {
     readonly nameBytes: Buffer;

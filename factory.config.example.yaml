@@ -180,6 +180,9 @@ signing:
     playAppSigningCertSha256: null
     # Optional SHA-256 fingerprints of authorized internal debug certificates that may be stripped during AAB re-signing.
     allowedDebugCertSha256s: []
+    # Optional explicit AAB jarsigner signature algorithm: "SHA256withRSA" | "SHA256withECDSA" | "SHA256withDSA".
+    # Automatically derived & cross-checked against uploadCertPath public key type when configured.
+    aabSignatureAlgorithm: null
     # Optional explicit Android SDK / JDK signing tool paths (defaults to PATH lookup).
     zipalignPath: null
     apksignerPath: null

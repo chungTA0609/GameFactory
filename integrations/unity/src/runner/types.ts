@@ -2,6 +2,7 @@ import type {
   FactoryBuilderJobDescriptor,
   FactoryBuilderResultPayload,
   ProcessTerminationKind,
+  SubprocessEnvProfile,
   UnityBuildTarget,
   UnityBuildTargetModuleStatus,
   UnityBuilderOperation,
@@ -38,6 +39,9 @@ export interface UnityCommandProcessRunner {
       readonly cwd: string;
       readonly timeoutMs: number;
       readonly abortSignal?: AbortSignal;
+      readonly envProfile?: SubprocessEnvProfile;
+      readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+      readonly excludedEnvKeys?: readonly string[];
     }
   ): Promise<UnityProcessExecutionOutput>;
 }

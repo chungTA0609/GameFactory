@@ -4,6 +4,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import {
+  buildSanitizedSubprocessEnv,
+  type SubprocessEnvProfile
+} from "@game-factory/contracts";
 import { redactSecretsFromText } from "../config/secrets.js";
 import { extractBoundedDiagnostics } from "../diagnostics/slicer.js";
 import type { ScopeDiffGuardrails } from "../guardrails/diff-guardrails.js";
@@ -335,6 +339,10 @@ export class ChildProcessCommandRunner implements CommandProcessRunner {
       readonly timeoutMs: number;
       readonly abortSignal?: AbortSignal;
       readonly env?: Readonly<Record<string, string | undefined>>;
+      readonly envProfile?: SubprocessEnvProfile;
+      readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+      readonly ephemeralSigningEnv?: Readonly<Record<string, string>>;
+      readonly excludedEnvKeys?: readonly string[];
     }
   ): Promise<ProcessExecutionOutput> {
     if (options.abortSignal?.aborted === true) {
@@ -353,15 +361,29 @@ export class ChildProcessCommandRunner implements CommandProcessRunner {
     }
 
     const start = Date.now();
+    const ephemeralSecretValues =
+      options.ephemeralSigningEnv !== undefined
+        ? Object.values(options.ephemeralSigningEnv).filter((v) => v.length > 0)
+        : [];
     try {
-      const childEnv =
-        options.env !== undefined ? { ...process.env, ...options.env } : undefined;
+      const childEnv = buildSanitizedSubprocessEnv({
+        profile: options.envProfile ?? "static_check",
+        parentEnv: options.sourceEnv ?? process.env,
+        ...(options.env !== undefined ? { additionalEnv: options.env } : {}),
+        ...(options.ephemeralSigningEnv !== undefined
+          ? { ephemeralSigningEnv: options.ephemeralSigningEnv }
+          : {}),
+        ...(options.excludedEnvKeys !== undefined
+          ? { excludedKeys: options.excludedEnvKeys }
+          : {}),
+        platform: process.platform
+      });
       const { stdout, stderr } = await execFileAsync(executable, [...args], {
         cwd: options.cwd,
         timeout: options.timeoutMs,
         windowsHide: true,
         maxBuffer: MAX_BUFFER_BYTES,
-        ...(childEnv !== undefined ? { env: childEnv } : {}),
+        env: childEnv,
         ...(options.abortSignal !== undefined ? { signal: options.abortSignal } : {})
       });
       return {
@@ -395,7 +417,7 @@ export class ChildProcessCommandRunner implements CommandProcessRunner {
       const syscall = typeof errObj.syscall === "string" ? errObj.syscall : null;
       const rawMessage =
         typeof errObj.message === "string" && errObj.message.trim().length > 0
-          ? redactSecretsFromText(errObj.message)
+          ? redactSecretsFromText(errObj.message, ephemeralSecretValues)
           : "Process execution failed";
 
       // 1. Abort via AbortSignal (e.g., lease heartbeat/fencing loss — H-09).
@@ -623,6 +645,7 @@ export class UnityBatchmodeCliHook implements UnityBatchmodeCompileHook {
       {
         cwd: projectRoot,
         timeoutMs: context.timeoutMs,
+        envProfile: "unity_execution",
         ...(context.abortSignal !== undefined ? { abortSignal: context.abortSignal } : {})
       }
     );

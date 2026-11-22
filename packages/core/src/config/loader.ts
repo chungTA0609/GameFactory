@@ -19,6 +19,7 @@ import {
   SecretStoreRegistry
 } from "./secrets.js";
 import {
+  ANDROID_AAB_SIGNATURE_ALGORITHMS,
   BRIDGE_TRANSPORTS,
   CONFIG_PRECEDENCE,
   CONFIG_SCHEMA_VERSION,
@@ -628,6 +629,11 @@ function buildEnvLayer(
   );
   setNested(
     out,
+    ["signing", "android", "aabSignatureAlgorithm"],
+    parseOptionalEnvString(env, "FACTORY_ANDROID_AAB_SIGNATURE_ALGORITHM")
+  );
+  setNested(
+    out,
     ["signing", "android", "zipalignPath"],
     parseOptionalEnvString(env, "FACTORY_ANDROID_ZIPALIGN_PATH")
   );
@@ -712,6 +718,31 @@ function readOptionalString(
     return undefined;
   }
   return trimmed;
+}
+
+function readOptionalEnum<T extends string>(
+  obj: PlainObject | undefined,
+  key: string,
+  fieldPath: string,
+  allowedValues: readonly T[],
+  issues: ConfigIssue[]
+): T | undefined {
+  const raw = readOptionalString(obj, key, fieldPath, issues);
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!allowedValues.includes(raw as T)) {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        fieldPath,
+        "global",
+        `${fieldPath} must be one of [${allowedValues.join(", ")}] (received "${raw}").`
+      )
+    );
+    return undefined;
+  }
+  return raw as T;
 }
 
 function readOptionalPositiveInt(
@@ -1820,6 +1851,7 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           "releaseCertPath",
           "playAppSigningCertSha256",
           "allowedDebugCertSha256s",
+          "aabSignatureAlgorithm",
           "zipalignPath",
           "apksignerPath",
           "jarsignerPath",
@@ -2476,6 +2508,13 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
             "signing.android.allowedDebugCertSha256s",
             issues
           ) ?? [],
+        aabSignatureAlgorithm: readOptionalEnum(
+          androidSigningObj,
+          "aabSignatureAlgorithm",
+          "signing.android.aabSignatureAlgorithm",
+          ANDROID_AAB_SIGNATURE_ALGORITHMS,
+          issues
+        ),
         zipalignPath: readOptionalString(
           androidSigningObj,
           "zipalignPath",

@@ -166,6 +166,13 @@ export interface ReviewGateConfig {
   readonly requireHumanReleaseApproval: true;
 }
 
+export const ANDROID_AAB_SIGNATURE_ALGORITHMS = [
+  "SHA256withRSA",
+  "SHA256withECDSA",
+  "SHA256withDSA"
+] as const;
+export type AndroidAabSignatureAlgorithm = (typeof ANDROID_AAB_SIGNATURE_ALGORITHMS)[number];
+
 export interface AndroidSigningConfig {
   readonly keystorePathSecretRef: SecretRef | undefined;
   readonly keystorePasswordSecretRef: SecretRef | undefined;
@@ -196,6 +203,12 @@ export interface AndroidSigningConfig {
    * permitted to be stripped during controlled AAB re-signing.
    */
   readonly allowedDebugCertSha256s: readonly string[];
+  /**
+   * Optional explicit JAR signature algorithm for AAB `jarsigner` signing
+   * (`SHA256withRSA`, `SHA256withECDSA`, or `SHA256withDSA`).
+   * Automatically derived and cross-checked against `uploadCertPath` public key algorithm when present.
+   */
+  readonly aabSignatureAlgorithm: AndroidAabSignatureAlgorithm | undefined;
   /** Optional explicit Android/JDK signing toolchain paths. */
   readonly zipalignPath: string | undefined;
   readonly apksignerPath: string | undefined;

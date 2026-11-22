@@ -1,4 +1,5 @@
 export {
+  ANDROID_AAB_SIGNATURE_ALGORITHMS,
   BRIDGE_TRANSPORTS,
   CONFIG_PRECEDENCE,
   CONFIG_SCHEMA_VERSION,
@@ -8,6 +9,7 @@ export {
   REVIEW_GATE_MODES,
   SECRET_SOURCES,
   TARGET_PLATFORMS,
+  type AndroidAabSignatureAlgorithm,
   type AndroidSigningConfig,
   type AntigravityProviderConfig,
   type BridgeTransport,
@@ -48,6 +50,7 @@ export {
 
 export {
   assertNoSecretsInPromptPayload,
+  collectConfiguredSecretEnvKeys,
   detectInlineSecretIssues,
   EnvSecretStore,
   formatSecretRef,
@@ -59,6 +62,13 @@ export {
   SecretStoreRegistry,
   type SecretStoreProvider
 } from "./secrets.js";
+
+export {
+  buildSanitizedSubprocessEnv,
+  isForbiddenSubprocessEnvKey,
+  type BuildSanitizedSubprocessEnvInput,
+  type SubprocessEnvProfile
+} from "@game-factory/contracts";
 
 export {
   ALLOWED_LLM_COMPILE_RETRIES,

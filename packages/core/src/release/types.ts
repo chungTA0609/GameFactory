@@ -1,7 +1,13 @@
 import type { ArtifactSigningStatus } from "../artifacts/types.js";
-import type { FactoryConfig, SecretStoreRegistry } from "../config/index.js";
+import type {
+  AndroidAabSignatureAlgorithm,
+  FactoryConfig,
+  SecretStoreRegistry
+} from "../config/index.js";
 import type { CommandProcessRunner } from "../static-checks/index.js";
 import type { ReleaseGateErrorCode } from "./errors.js";
+
+export type { AndroidAabSignatureAlgorithm };
 
 export type IdentityAssuranceLevel =
   | "verified_ci_oidc"
@@ -25,6 +31,8 @@ export interface VerifiedSignerCertificateInfo {
   readonly validTo: string;
   readonly isSelfSigned: boolean;
   readonly chainFingerprintsSha256: readonly string[];
+  /** Asymmetric public key algorithm reported by OpenSSL X509Certificate (e.g. "rsa", "ec", "dsa"). */
+  readonly publicKeyAlgorithm?: string | null;
 }
 
 export interface ReleaseApprovalRecord {
@@ -181,6 +189,8 @@ export interface AndroidReleaseSignRequest {
   readonly expectedCertificatePath?: string;
   /** Optional explicit allowlist of replaceable debug certificate SHA-256 fingerprints for AAB re-signing. */
   readonly allowedDebugCertSha256s?: readonly string[];
+  /** Optional explicit AAB JAR signature algorithm override (cross-checked against public key type when known). */
+  readonly aabSignatureAlgorithm?: AndroidAabSignatureAlgorithm;
   readonly apksignerPath?: string;
   readonly zipalignPath?: string;
   readonly jarsignerPath?: string;

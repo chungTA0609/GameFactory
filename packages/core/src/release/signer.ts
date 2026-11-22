@@ -1,20 +1,33 @@
 import { createHash } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
   copyFileSync,
   createReadStream,
   existsSync,
-  lstatSync,
-  mkdirSync,
+  fsyncSync,
   mkdtempSync,
+  openSync,
   readdirSync,
-  renameSync,
-  rmSync
+  readSync,
+  rmSync,
+  writeSync
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import {
+  assertNoSymlinkInAncestorsAndTarget,
+  ensureSafeDirectoryNoSymlinks,
+  inspectPathLstat
+} from "../artifacts/fs-guard.js";
+import {
+  ANDROID_AAB_SIGNATURE_ALGORITHMS,
+  buildSanitizedSubprocessEnv,
+  collectConfiguredSecretEnvKeys,
   redactSecretsFromText,
   resolveConfiguredSecret,
-  type RedactedSecret
+  type AndroidAabSignatureAlgorithm,
+  type RedactedSecret,
+  type SubprocessEnvProfile
 } from "../config/index.js";
 import { ChildProcessCommandRunner } from "../static-checks/index.js";
 import {
@@ -30,7 +43,8 @@ import {
   normalizeCertificateSha256,
   parseApksignerVerifyOutput,
   parseJarsignerVerifyOutput,
-  parseKeytoolPrintcertJarfileOutput
+  parseKeytoolPrintcertJarfileOutput,
+  resolveAabSignatureAlgorithmFromPublicKeyType
 } from "./cert-verify.js";
 import type { ReleaseGateErrorCode } from "./errors.js";
 import { evaluateReleaseSigningGate } from "./policy.js";
@@ -107,10 +121,20 @@ function resolveSiblingKeytoolFromJarsigner(jarsignerExe: string): string | null
   return existsSync(sibling) ? sibling : null;
 }
 
+/**
+ * Deterministic JVM locale arguments for JDK CLI tools (`jarsigner`, `keytool`)
+ * whose stdout/stderr are parsed as English text (V4R-004).
+ * Passed via explicit `-J` argv flags without mutating global `process.env` or `JAVA_TOOL_OPTIONS`.
+ */
+const JDK_ENGLISH_LOCALE_ARGS = ["-J-Duser.language=en", "-J-Duser.country=US"] as const;
+
+const EXCLUSIVE_COPY_CHUNK_BYTES = 256 * 1024;
+
 interface ResolvedExpectedCertificate {
   readonly keyRole: AndroidSigningKeyRole;
   readonly expectedSha256: string;
   readonly sourceDescription: string;
+  readonly loadedCertInfo: VerifiedSignerCertificateInfo | null;
 }
 
 function resolveExpectedSigningCertificate(
@@ -216,8 +240,54 @@ function resolveExpectedSigningCertificate(
     value: {
       keyRole,
       expectedSha256,
-      sourceDescription
+      sourceDescription,
+      loadedCertInfo
     }
+  };
+}
+
+function resolveAabSignatureAlgorithm(
+  request: AndroidReleaseSignRequest,
+  loadedCertInfo: VerifiedSignerCertificateInfo | null
+):
+  | { readonly ok: true; readonly algorithm: AndroidAabSignatureAlgorithm }
+  | { readonly ok: false; readonly errorCode: ReleaseGateErrorCode; readonly reason: string } {
+  const configuredAlg =
+    request.aabSignatureAlgorithm ?? request.factoryConfig.signing.android.aabSignatureAlgorithm;
+
+  if (
+    configuredAlg !== undefined &&
+    !ANDROID_AAB_SIGNATURE_ALGORITHMS.includes(configuredAlg)
+  ) {
+    return {
+      ok: false,
+      errorCode: "REL_SIGNING_TOOL_UNSUPPORTED",
+      reason: `Unsupported configured AAB signature algorithm "${String(configuredAlg)}"; supported values are [${ANDROID_AAB_SIGNATURE_ALGORITHMS.join(", ")}].`
+    };
+  }
+
+  if (loadedCertInfo !== null) {
+    const derived = resolveAabSignatureAlgorithmFromPublicKeyType(loadedCertInfo.publicKeyAlgorithm);
+    if (!derived.ok) {
+      return {
+        ok: false,
+        errorCode: "REL_SIGNING_TOOL_UNSUPPORTED",
+        reason: derived.reason
+      };
+    }
+    if (configuredAlg !== undefined && configuredAlg !== derived.algorithm) {
+      return {
+        ok: false,
+        errorCode: "REL_EXPECTED_CERT_INVALID",
+        reason: `Configured AAB signature algorithm "${configuredAlg}" conflicts with trusted certificate public key algorithm "${loadedCertInfo.publicKeyAlgorithm ?? "unknown"}" (requires "${derived.algorithm}").`
+      };
+    }
+    return { ok: true, algorithm: derived.algorithm };
+  }
+
+  return {
+    ok: true,
+    algorithm: configuredAlg ?? "SHA256withRSA"
   };
 }
 
@@ -242,15 +312,184 @@ function resolveAllowedDebugFingerprints(request: AndroidReleaseSignRequest):
   return { ok: true, fingerprints };
 }
 
-function commitWorkingArtifactToDestination(workingFile: string, destinationPath: string): void {
-  mkdirSync(dirname(destinationPath), { recursive: true });
-  if (existsSync(destinationPath)) {
-    throw new Error(`Refusing to overwrite existing file at "${destinationPath}".`);
+class ExclusiveCommitError extends Error {
+  public readonly kind: "collision" | "symlink" | "cancelled" | "io";
+
+  public constructor(
+    kind: "collision" | "symlink" | "cancelled" | "io",
+    message: string,
+    cause?: unknown
+  ) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "ExclusiveCommitError";
+    this.kind = kind;
   }
+}
+
+function readFsErrnoCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Exclusively commits a verified working signed artifact to `destinationPath` (V4R-003).
+ *
+ * Security invariants:
+ * - Rejects live and dangling symlinks/junctions across destination ancestors and leaf via `lstatSync()`.
+ * - Uses kernel-atomic `O_CREAT | O_EXCL | O_WRONLY` (plus `O_NOFOLLOW` where supported) so:
+ *   - Existing files are NEVER overwritten (fails atomically with `EEXIST`).
+ *   - Pre-existing live or dangling symlinks are NEVER followed.
+ *   - Concurrent signing attempts to the same destination cannot race/clobber each other.
+ *   - Cross-volume destinations work identically without falling back to non-exclusive `copyFileSync`/`renameSync`.
+ * - Tracks `createdDestination` so failure/cancellation cleanup ONLY unlinks a partial file
+ *   definitively created by this exact invocation — NEVER deleting a pre-existing file.
+ */
+function commitWorkingArtifactToDestination(
+  workingFile: string,
+  destinationPath: string,
+  abortSignal?: AbortSignal
+): void {
+  const isAborted = (): boolean => abortSignal?.aborted === true;
+  if (isAborted()) {
+    throw new ExclusiveCommitError("cancelled", "Signed artifact commit cancelled before file creation.");
+  }
+
+  const resolvedWorking = resolve(workingFile);
+  const resolvedDestination = resolve(destinationPath);
+
   try {
-    renameSync(workingFile, destinationPath);
-  } catch {
-    copyFileSync(workingFile, destinationPath);
+    const workingCheck = inspectPathLstat(resolvedWorking);
+    if (workingCheck.status !== "present" || workingCheck.stats.isSymbolicLink() || !workingCheck.stats.isFile()) {
+      throw new ExclusiveCommitError(
+        "io",
+        `Verified working artifact "${resolvedWorking}" is missing or not a regular non-symlink file.`
+      );
+    }
+
+    assertNoSymlinkInAncestorsAndTarget(resolvedDestination, "Signed output artifact path");
+    ensureSafeDirectoryNoSymlinks(dirname(resolvedDestination), "Signed output parent directory");
+
+    const preDest = inspectPathLstat(resolvedDestination);
+    if (preDest.status === "present") {
+      if (preDest.stats.isSymbolicLink()) {
+        throw new ExclusiveCommitError(
+          "symlink",
+          `Destination "${resolvedDestination}" is an existing or dangling symlink/reparse point; refusing commit.`
+        );
+      }
+      throw new ExclusiveCommitError(
+        "collision",
+        `Refusing to overwrite existing file at "${resolvedDestination}".`
+      );
+    }
+  } catch (error) {
+    if (error instanceof ExclusiveCommitError) {
+      throw error;
+    }
+    const msg = error instanceof Error ? error.message : String(error);
+    const isSymlink = msg.toLowerCase().includes("symlink") || msg.toLowerCase().includes("reparse");
+    throw new ExclusiveCommitError(isSymlink ? "symlink" : "io", msg, error);
+  }
+
+  const openFlags =
+    fsConstants.O_CREAT |
+    fsConstants.O_EXCL |
+    fsConstants.O_WRONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+
+  let srcFd: number | null = null;
+  let dstFd: number | null = null;
+  let createdDestination = false;
+
+  try {
+    dstFd = openSync(resolvedDestination, openFlags, 0o600);
+    createdDestination = true;
+    srcFd = openSync(resolvedWorking, fsConstants.O_RDONLY);
+
+    const buffer = Buffer.allocUnsafe(EXCLUSIVE_COPY_CHUNK_BYTES);
+    while (true) {
+      if (isAborted()) {
+        throw new ExclusiveCommitError("cancelled", "Signed artifact commit cancelled during exclusive write.");
+      }
+      const bytesRead = readSync(srcFd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      let offset = 0;
+      while (offset < bytesRead) {
+        const written = writeSync(dstFd, buffer, offset, bytesRead - offset);
+        if (written <= 0) {
+          throw new ExclusiveCommitError("io", `Short write while committing signed artifact to "${resolvedDestination}".`);
+        }
+        offset += written;
+      }
+    }
+
+    try {
+      fsyncSync(dstFd);
+    } catch {
+      // Some virtual/network filesystems do not support fsync on regular files; post-write SHA-256 still verifies bytes.
+    }
+  } catch (error) {
+    if (srcFd !== null) {
+      try {
+        closeSync(srcFd);
+      } catch {}
+      srcFd = null;
+    }
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd);
+      } catch {}
+      dstFd = null;
+    }
+    if (createdDestination) {
+      try {
+        const checkCreated = inspectPathLstat(resolvedDestination);
+        if (checkCreated.status === "present" && !checkCreated.stats.isSymbolicLink()) {
+          rmSync(resolvedDestination, { force: true });
+        }
+      } catch {
+        // Best-effort cleanup of partial file created exclusively by this invocation.
+      }
+    }
+    if (error instanceof ExclusiveCommitError) {
+      throw error;
+    }
+    const errno = readFsErrnoCode(error);
+    if (errno === "EEXIST") {
+      throw new ExclusiveCommitError(
+        "collision",
+        `Refusing to overwrite existing file or symlink at "${resolvedDestination}" (concurrent or pre-existing EEXIST).`,
+        error
+      );
+    }
+    if (errno === "ELOOP") {
+      throw new ExclusiveCommitError(
+        "symlink",
+        `Refusing to follow symlink at destination "${resolvedDestination}" (ELOOP).`,
+        error
+      );
+    }
+    throw new ExclusiveCommitError(
+      "io",
+      `Exclusive write failed for "${resolvedDestination}" (${errno ?? "io"}): ${error instanceof Error ? error.message : String(error)}`,
+      error
+    );
+  } finally {
+    if (srcFd !== null) {
+      try {
+        closeSync(srcFd);
+      } catch {}
+    }
+    if (dstFd !== null) {
+      try {
+        closeSync(dstFd);
+      } catch {}
+    }
   }
 }
 
@@ -352,7 +591,23 @@ export class AndroidReleaseSigner {
     }
 
     const sourcePath = resolve(request.sourceArtifactPath);
-    if (!existsSync(sourcePath)) {
+    let sourceInspection;
+    try {
+      assertNoSymlinkInAncestorsAndTarget(sourcePath, "Source artifact path");
+      sourceInspection = inspectPathLstat(sourcePath);
+    } catch (error) {
+      return finish({
+        status: "BLOCKED",
+        executed: false,
+        errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+        summary: `Source artifact path inspection failed: ${error instanceof Error ? error.message : String(error)}`,
+        sourceArtifactSha256: null,
+        signedArtifactPath: null,
+        signedArtifactSha256: null,
+        signatureVerified: false
+      });
+    }
+    if (sourceInspection.status === "missing") {
       return finish({
         status: "BLOCKED",
         executed: false,
@@ -364,9 +619,7 @@ export class AndroidReleaseSigner {
         signatureVerified: false
       });
     }
-
-    const sourceLstat = lstatSync(sourcePath);
-    if (sourceLstat.isSymbolicLink() || !sourceLstat.isFile()) {
+    if (sourceInspection.stats.isSymbolicLink() || !sourceInspection.stats.isFile()) {
       return finish({
         status: "BLOCKED",
         executed: false,
@@ -392,12 +645,29 @@ export class AndroidReleaseSigner {
         signatureVerified: false
       });
     }
-    if (existsSync(signedPath)) {
+    try {
+      assertNoSymlinkInAncestorsAndTarget(signedPath, "Output signed artifact path");
+      const destInspection = inspectPathLstat(signedPath);
+      if (destInspection.status === "present") {
+        return finish({
+          status: "BLOCKED",
+          executed: false,
+          errorCode: "REL_OUTPUT_OVERWRITE_FORBIDDEN",
+          summary: destInspection.stats.isSymbolicLink()
+            ? `Refusing to write through existing or dangling symlink at "${signedPath}".`
+            : `Refusing to overwrite existing output file at "${signedPath}".`,
+          sourceArtifactSha256: null,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false
+        });
+      }
+    } catch (error) {
       return finish({
         status: "BLOCKED",
         executed: false,
         errorCode: "REL_OUTPUT_OVERWRITE_FORBIDDEN",
-        summary: `Refusing to overwrite existing output file at "${signedPath}".`,
+        summary: `Output signed artifact path rejected: ${error instanceof Error ? error.message : String(error)}`,
         sourceArtifactSha256: null,
         signedArtifactPath: null,
         signedArtifactSha256: null,
@@ -475,6 +745,27 @@ export class AndroidReleaseSigner {
       });
     }
     const expectedCert = expectedCertRes.value;
+
+    // 2b. For AAB signing, validate/select compatible jarsigner signature algorithm upfront
+    //     from the verified trusted certificate (or explicit config) BEFORE touching signing secrets (V4R-004).
+    let resolvedAabSigAlg: AndroidAabSignatureAlgorithm = "SHA256withRSA";
+    if (request.artifactFormat === "aab") {
+      const algRes = resolveAabSignatureAlgorithm(request, expectedCert.loadedCertInfo);
+      if (!algRes.ok) {
+        return finish({
+          status: "BLOCKED",
+          executed: false,
+          errorCode: algRes.errorCode,
+          summary: algRes.reason,
+          signingKeyRole: expectedCert.keyRole,
+          sourceArtifactSha256: sourceSha256,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false
+        });
+      }
+      resolvedAabSigAlg = algRes.algorithm;
+    }
 
     // 3. Validate source archive security & existing signatures BEFORE resolving signing secrets.
     let preAabInspection: ReturnType<typeof inspectAabArchive> | null = null;
@@ -613,12 +904,23 @@ export class AndroidReleaseSigner {
     }
 
     const keystoreFilePath = resolve(keystorePathSecret.expose());
-    if (!existsSync(keystoreFilePath)) {
+    let keystoreInspection;
+    try {
+      keystoreInspection = inspectPathLstat(keystoreFilePath);
+    } catch {
+      keystoreInspection = null;
+    }
+    if (
+      keystoreInspection === null ||
+      keystoreInspection.status !== "present" ||
+      keystoreInspection.stats.isSymbolicLink() ||
+      !keystoreInspection.stats.isFile()
+    ) {
       return finish({
         status: "BLOCKED",
         executed: false,
         errorCode: "REL_CREDENTIALS_MISSING",
-        summary: "Resolved Android keystore file does not exist on disk.",
+        summary: "Resolved Android keystore file does not exist as a regular non-symlink file on disk.",
         signingKeyRole: expectedCert.keyRole,
         sourceArtifactSha256: sourceSha256,
         signedArtifactPath: null,
@@ -627,7 +929,7 @@ export class AndroidReleaseSigner {
       });
     }
 
-    mkdirSync(dirname(signedPath), { recursive: true });
+    ensureSafeDirectoryNoSymlinks(dirname(signedPath), "Signed output parent directory");
     const workingDir = mkdtempSync(resolve(dirname(signedPath), ".factory-sign-work-"));
     const ksPassEnvVar = "FACTORY_SIGN_KS_PASS_EPHEMERAL";
     const keyPassEnvVar = "FACTORY_SIGN_KEY_PASS_EPHEMERAL";
@@ -635,6 +937,24 @@ export class AndroidReleaseSigner {
       [ksPassEnvVar]: keystorePassSecret.expose(),
       [keyPassEnvVar]: keyPassSecret.expose()
     };
+    const excludedSecretEnvKeys = collectConfiguredSecretEnvKeys(request.factoryConfig);
+
+    // V4R-002: Explicitly enforce Profile B (`signing_verify`) for non-signing tools
+    // (`zipalign`, `apksigner verify`, `jarsigner -verify`, `keytool`) and Profile C
+    // (`signing_execute`) with ephemeral passwords ONLY for `apksigner sign` / `jarsigner` sign.
+    const verifySubprocessEnv = buildSanitizedSubprocessEnv({
+      profile: "signing_verify",
+      parentEnv: env,
+      excludedKeys: excludedSecretEnvKeys,
+      platform: process.platform
+    });
+    const executeSubprocessEnv = buildSanitizedSubprocessEnv({
+      profile: "signing_execute",
+      parentEnv: env,
+      ephemeralSigningEnv: signingSubprocessEnv,
+      excludedKeys: excludedSecretEnvKeys,
+      platform: process.platform
+    });
 
     const runOptions = (
       timeoutMs: number,
@@ -643,12 +963,20 @@ export class AndroidReleaseSigner {
       readonly cwd: string;
       readonly timeoutMs: number;
       readonly abortSignal?: AbortSignal;
-      readonly env?: Readonly<Record<string, string | undefined>>;
+      readonly env: Readonly<Record<string, string | undefined>>;
+      readonly envProfile: SubprocessEnvProfile;
+      readonly sourceEnv: Readonly<Record<string, string | undefined>>;
+      readonly ephemeralSigningEnv?: Readonly<Record<string, string>>;
+      readonly excludedEnvKeys: readonly string[];
     } => ({
       cwd: workingDir,
       timeoutMs,
       ...(request.abortSignal !== undefined ? { abortSignal: request.abortSignal } : {}),
-      ...(withSecrets ? { env: signingSubprocessEnv } : {})
+      envProfile: withSecrets ? "signing_execute" : "signing_verify",
+      sourceEnv: env,
+      excludedEnvKeys: excludedSecretEnvKeys,
+      env: withSecrets ? executeSubprocessEnv : verifySubprocessEnv,
+      ...(withSecrets ? { ephemeralSigningEnv: signingSubprocessEnv } : {})
     });
 
     try {
@@ -988,8 +1316,9 @@ export class AndroidReleaseSigner {
         const signOut = await runner.run(
           jarsignerExe,
           [
+            ...JDK_ENGLISH_LOCALE_ARGS,
             "-sigalg",
-            "SHA256withRSA",
+            resolvedAabSigAlg,
             "-digestalg",
             "SHA-256",
             "-keystore",
@@ -1049,7 +1378,7 @@ export class AndroidReleaseSigner {
 
         const verifyOut = await runner.run(
           jarsignerExe,
-          ["-verify", "-strict", "-verbose", "-certs", workingAabPath],
+          [...JDK_ENGLISH_LOCALE_ARGS, "-verify", "-strict", "-verbose", "-certs", workingAabPath],
           runOptions(60_000, false)
         );
         if (verifyOut.aborted === true || verifyOut.terminationKind === "aborted") {
@@ -1198,11 +1527,34 @@ export class AndroidReleaseSigner {
           });
         }
 
+        if (finalSigner.publicKeyAlgorithm !== undefined && finalSigner.publicKeyAlgorithm !== null) {
+          const postAlgCheck = resolveAabSignatureAlgorithmFromPublicKeyType(
+            finalSigner.publicKeyAlgorithm
+          );
+          if (!postAlgCheck.ok || postAlgCheck.algorithm !== resolvedAabSigAlg) {
+            return finish({
+              status: "FAIL",
+              executed: true,
+              errorCode: "REL_SIGNING_TOOL_UNSUPPORTED",
+              summary: postAlgCheck.ok
+                ? `Signed AAB certificate public key algorithm "${finalSigner.publicKeyAlgorithm}" expects "${postAlgCheck.algorithm}", which disagrees with jarsigner -sigalg "${resolvedAabSigAlg}".`
+                : postAlgCheck.reason,
+              signingKeyRole: expectedCert.keyRole,
+              sourceArtifactSha256: sourceSha256,
+              signedArtifactPath: null,
+              signedArtifactSha256: null,
+              signatureVerified: false,
+              strippedExistingSignatureFiles
+            });
+          }
+        }
+
         // Cross-check with JDK `keytool -printcert -rfc -jarfile` when keytool is configured/discovered.
+        // Uses Profile B (`signing_verify`, zero signing passwords) + explicit English JVM locale args.
         if (explicitKeytool !== null) {
           const keytoolOut = await runner.run(
             explicitKeytool,
-            ["-printcert", "-rfc", "-jarfile", workingAabPath],
+            ["-printcert", ...JDK_ENGLISH_LOCALE_ARGS, "-rfc", "-jarfile", workingAabPath],
             runOptions(60_000, false)
           );
           if (keytoolOut.aborted === true || keytoolOut.terminationKind === "aborted") {
@@ -1295,15 +1647,30 @@ export class AndroidReleaseSigner {
         return cancelledBeforeCommit;
       }
 
-      // Compute verified SHA-256 before moving into destination, then recompute on final destination.
+      // Compute verified SHA-256 before exclusive commit, then verify final non-symlink destination SHA-256.
       const workingSha256 = await sha256File(verifiedWorkingOutputPath);
+      let destinationCreatedByCurrentRun = false;
       try {
-        commitWorkingArtifactToDestination(verifiedWorkingOutputPath, signedPath);
+        commitWorkingArtifactToDestination(
+          verifiedWorkingOutputPath,
+          signedPath,
+          request.abortSignal
+        );
+        destinationCreatedByCurrentRun = true;
       } catch (error) {
+        const isCancelled =
+          error instanceof ExclusiveCommitError && error.kind === "cancelled";
+        const isCollisionOrSymlink =
+          error instanceof ExclusiveCommitError &&
+          (error.kind === "collision" || error.kind === "symlink");
         return finish({
-          status: "FAIL",
+          status: isCancelled ? "BLOCKED" : "FAIL",
           executed: true,
-          errorCode: "REL_OUTPUT_OVERWRITE_FORBIDDEN",
+          errorCode: isCancelled
+            ? "REL_SIGNING_CANCELLED"
+            : isCollisionOrSymlink
+              ? "REL_OUTPUT_OVERWRITE_FORBIDDEN"
+              : "REL_SIGNING_EXECUTION_FAILED",
           summary: `Failed to commit verified signed artifact to "${signedPath}": ${error instanceof Error ? error.message : String(error)}`,
           signingKeyRole: expectedCert.keyRole,
           sourceArtifactSha256: sourceSha256,
@@ -1315,11 +1682,50 @@ export class AndroidReleaseSigner {
         });
       }
 
-      const finalSha256 = await sha256File(signedPath);
+      let finalSha256: string;
+      try {
+        const postCommitLstat = inspectPathLstat(signedPath);
+        if (
+          postCommitLstat.status !== "present" ||
+          postCommitLstat.stats.isSymbolicLink() ||
+          !postCommitLstat.stats.isFile()
+        ) {
+          throw new Error("Committed output path is missing or no longer a regular non-symlink file.");
+        }
+        finalSha256 = await sha256File(signedPath);
+      } catch (error) {
+        if (destinationCreatedByCurrentRun) {
+          try {
+            const check = inspectPathLstat(signedPath);
+            if (check.status === "present" && !check.stats.isSymbolicLink()) {
+              rmSync(signedPath, { force: true });
+            }
+          } catch {}
+        }
+        return finish({
+          status: "FAIL",
+          executed: true,
+          errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
+          summary: `Post-write output integrity check failed: ${error instanceof Error ? error.message : String(error)}`,
+          signingKeyRole: expectedCert.keyRole,
+          sourceArtifactSha256: sourceSha256,
+          signedArtifactPath: null,
+          signedArtifactSha256: null,
+          signatureVerified: false,
+          strippedExistingSignatureFiles,
+          apkAlignedBeforeSigning
+        });
+      }
+
       if (finalSha256 !== workingSha256) {
-        try {
-          rmSync(signedPath, { force: true });
-        } catch {}
+        if (destinationCreatedByCurrentRun) {
+          try {
+            const check = inspectPathLstat(signedPath);
+            if (check.status === "present" && !check.stats.isSymbolicLink()) {
+              rmSync(signedPath, { force: true });
+            }
+          } catch {}
+        }
         return finish({
           status: "FAIL",
           executed: true,

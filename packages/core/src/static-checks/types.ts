@@ -1,4 +1,4 @@
-import type { ProcessTerminationKind } from "@game-factory/contracts";
+import type { ProcessTerminationKind, SubprocessEnvProfile } from "@game-factory/contracts";
 import type { DiagnosticSliceResult } from "../diagnostics/types.js";
 import type { GuardrailEvaluationResult, TrustedUnityOperationReceipt } from "../guardrails/types.js";
 import type { StaticCheckStatus } from "../repositories/types.js";
@@ -157,6 +157,10 @@ export interface CommandProcessRunner {
       readonly timeoutMs: number;
       readonly abortSignal?: AbortSignal;
       readonly env?: Readonly<Record<string, string | undefined>>;
+      readonly envProfile?: SubprocessEnvProfile;
+      readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+      readonly ephemeralSigningEnv?: Readonly<Record<string, string>>;
+      readonly excludedEnvKeys?: readonly string[];
     }
   ): Promise<ProcessExecutionOutput>;
 }

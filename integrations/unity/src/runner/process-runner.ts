@@ -1,6 +1,10 @@
 import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
+import {
+  buildSanitizedSubprocessEnv,
+  type SubprocessEnvProfile
+} from "@game-factory/contracts";
 import type {
   UnityActiveProcessDetector,
   UnityActiveProcessInfo,
@@ -50,7 +54,8 @@ function abortReasonMessage(signal?: AbortSignal): string {
 }
 
 /**
- * Safe process runner (`shell: false`, explicit argv array, timeout, AbortSignal)
+ * Safe process runner (`shell: false`, explicit argv array, timeout, AbortSignal,
+ * and least-privilege sanitized child environment per V4R-002)
  * matching M-05 `ProcessTerminationKind` classification semantics in `@game-factory/core`.
  */
 export class DefaultUnityProcessRunner implements UnityCommandProcessRunner {
@@ -61,6 +66,9 @@ export class DefaultUnityProcessRunner implements UnityCommandProcessRunner {
       readonly cwd: string;
       readonly timeoutMs: number;
       readonly abortSignal?: AbortSignal;
+      readonly envProfile?: SubprocessEnvProfile;
+      readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+      readonly excludedEnvKeys?: readonly string[];
     }
   ): Promise<UnityProcessExecutionOutput> {
     if (options.abortSignal?.aborted === true) {
@@ -80,11 +88,20 @@ export class DefaultUnityProcessRunner implements UnityCommandProcessRunner {
 
     const start = Date.now();
     try {
+      const sanitizedEnv = buildSanitizedSubprocessEnv({
+        profile: options.envProfile ?? "unity_execution",
+        parentEnv: options.sourceEnv ?? process.env,
+        ...(options.excludedEnvKeys !== undefined
+          ? { excludedKeys: options.excludedEnvKeys }
+          : {}),
+        platform: process.platform
+      });
       const { stdout, stderr } = await execFileAsync(command, [...args], {
         cwd: options.cwd,
         timeout: options.timeoutMs,
         windowsHide: true,
         maxBuffer: MAX_BUFFER_BYTES,
+        env: sanitizedEnv,
         ...(options.abortSignal !== undefined ? { signal: options.abortSignal } : {})
       });
       return {
@@ -243,10 +260,15 @@ export class DefaultWindowsUnityProcessDetector implements UnityActiveProcessDet
     ].join("; ");
 
     try {
+      const probeEnv = buildSanitizedSubprocessEnv({
+        profile: "static_check",
+        parentEnv: process.env,
+        platform: process.platform
+      });
       const { stdout } = await execFileAsync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", psScript],
-        { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }
+        { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, env: probeEnv }
       );
 
       const trimmed = stdout.trim();
