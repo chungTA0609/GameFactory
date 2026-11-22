@@ -136,6 +136,16 @@ export interface RuleBasedDispatcherDependencies {
   readonly scheduler: DagScheduler;
   readonly leaseManager: ResourceLeaseManager;
   readonly ports: DispatcherHandlerPorts;
+  /**
+   * Optional pre-dispatch hook executed AFTER spec approval verification and strictly
+   * BEFORE `scheduler.scheduleNextTask` acquires an active execution lease (FRR-002).
+   * Ensures persistent worktree slots are safely initialized across all four routes
+   * without deadlocking on `WT_ACTIVE_LEASE_BLOCKS_OP`.
+   */
+  readonly prepareExecutionSlots?: (input: {
+    readonly projectId: string;
+    readonly actor: string;
+  }) => Promise<void>;
 }
 
 export interface DispatchFeatureCycleInput extends ScheduleFeatureInput {

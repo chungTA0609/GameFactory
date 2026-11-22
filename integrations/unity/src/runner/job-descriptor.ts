@@ -168,7 +168,31 @@ export function validateUnityAssetRelativePath(
   return posix;
 }
 
+function projectScopeRuleToRepoRelative(
+  projectRelativePath: string,
+  cleanRule: string
+): string {
+  const cleanPrefix = projectRelativePath.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (cleanPrefix.length === 0) {
+    return cleanRule;
+  }
+  const lowerRule = cleanRule.toLowerCase();
+  const lowerPrefix = `${cleanPrefix.toLowerCase()}/`;
+  if (lowerRule.startsWith(lowerPrefix)) {
+    return cleanRule;
+  }
+  if (
+    lowerRule.startsWith("assets/") ||
+    lowerRule.startsWith("packages/") ||
+    lowerRule.startsWith("projectsettings/")
+  ) {
+    return `${cleanPrefix}/${cleanRule}`;
+  }
+  return cleanRule;
+}
+
 function matchesTaskScope(
+  projectRelativePath: string,
   repoRelativePath: string,
   taskScope: readonly string[] | undefined
 ): boolean {
@@ -185,21 +209,29 @@ function matchesTaskScope(
     if (clean.length === 0) {
       continue;
     }
-    if (clean.endsWith("/**")) {
-      const prefix = normalizePathKey(clean.slice(0, -3));
+    if (
+      clean.startsWith("/") ||
+      WINDOWS_DRIVE_PATTERN.test(clean) ||
+      clean.split("/").some((seg) => seg === "." || seg === "..")
+    ) {
+      continue;
+    }
+    const repoRule = projectScopeRuleToRepoRelative(projectRelativePath, clean);
+    if (repoRule.endsWith("/**")) {
+      const prefix = normalizePathKey(repoRule.slice(0, -3));
       if (target === prefix || target.startsWith(`${prefix}/`)) {
         return true;
       }
       continue;
     }
-    if (clean.endsWith("/*")) {
-      const prefix = normalizePathKey(clean.slice(0, -2));
+    if (repoRule.endsWith("/*")) {
+      const prefix = normalizePathKey(repoRule.slice(0, -2));
       if (target.startsWith(`${prefix}/`) && !target.slice(prefix.length + 1).includes("/")) {
         return true;
       }
       continue;
     }
-    const ruleKey = normalizePathKey(clean);
+    const ruleKey = normalizePathKey(repoRule);
     if (target === ruleKey || target.startsWith(`${ruleKey}/`)) {
       return true;
     }
@@ -211,9 +243,8 @@ export function toRepoRelativeUnityPath(
   projectRelativePath: string,
   unityAssetPath: string
 ): string {
-  return projectRelativePath.length > 0
-    ? `${projectRelativePath}/${unityAssetPath}`
-    : unityAssetPath;
+  const cleanPrefix = projectRelativePath.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  return cleanPrefix.length > 0 ? `${cleanPrefix}/${unityAssetPath}` : unityAssetPath;
 }
 
 function assertWithinTaskScope(
@@ -222,7 +253,7 @@ function assertWithinTaskScope(
   taskScope: readonly string[] | undefined
 ): void {
   const repoRel = toRepoRelativeUnityPath(projectRelativePath, unityAssetPath);
-  if (!matchesTaskScope(repoRel, taskScope)) {
+  if (!matchesTaskScope(projectRelativePath, repoRel, taskScope)) {
     throw new UnityRunnerError(
       "UNITY_JOB_INVALID",
       "FAIL",

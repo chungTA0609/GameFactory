@@ -200,6 +200,79 @@ function safeSha256RegularFile(
   }
 }
 
+const VALID_UNITY_OPERATION_KINDS = new Set<string>([
+  "unity_batchmode_import",
+  "unity_batchmode_builder",
+  "unity_mcp_editor_op"
+]);
+
+const VALID_UNITY_OUTPUT_CHANGE_KINDS = new Set<string>(["created", "modified", "deleted"]);
+const SHA256_OR_HMAC_HEX_PATTERN = /^[a-f0-9]{64}$/i;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * Authoritative structural validator for `TrustedUnityOperationReceipt`.
+ *
+ * Security note: structural shape validation NEVER establishes authenticity by itself.
+ * Callers MUST pass validated receipts through `TrustedUnityProvenanceAuthority.verifyReceiptSignature`
+ * / `validateAndVerifyReceipts` / `verifyUnityChangedPath` so the in-process HMAC key and live
+ * post-Unity disk SHA-256 hashes are verified before authorizing any `.unity`, `.prefab`, or `.meta` change.
+ */
+export function isTrustedUnityOperationReceipt(
+  value: unknown
+): value is TrustedUnityOperationReceipt {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  if (
+    !isNonEmptyString(obj["receiptId"]) ||
+    !isNonEmptyString(obj["taskId"]) ||
+    !isNonEmptyString(obj["attemptId"]) ||
+    !isNonEmptyString(obj["specRevisionId"]) ||
+    !isNonEmptyString(obj["worktreePath"]) ||
+    !isNonEmptyString(obj["executionLabel"]) ||
+    !isNonEmptyString(obj["recordedAt"]) ||
+    obj["unityExitCode"] !== 0 ||
+    typeof obj["operationKind"] !== "string" ||
+    !VALID_UNITY_OPERATION_KINDS.has(obj["operationKind"]) ||
+    typeof obj["attestationMac"] !== "string" ||
+    !SHA256_OR_HMAC_HEX_PATTERN.test(obj["attestationMac"]) ||
+    !Array.isArray(obj["outputs"])
+  ) {
+    return false;
+  }
+
+  for (const entry of obj["outputs"]) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      return false;
+    }
+    const item = entry as Record<string, unknown>;
+    if (
+      !isNonEmptyString(item["path"]) ||
+      typeof item["changeKind"] !== "string" ||
+      !VALID_UNITY_OUTPUT_CHANGE_KINDS.has(item["changeKind"])
+    ) {
+      return false;
+    }
+    if (item["changeKind"] === "deleted") {
+      if (item["sha256"] !== null) {
+        return false;
+      }
+    } else if (
+      typeof item["sha256"] !== "string" ||
+      !SHA256_OR_HMAC_HEX_PATTERN.test(item["sha256"])
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function canonicalReceiptPayload(
   receipt: Omit<TrustedUnityOperationReceipt, "attestationMac">
 ): string {
@@ -407,6 +480,52 @@ export class TrustedUnityProvenanceAuthority {
     }
 
     return { valid: true };
+  }
+
+  /**
+   * Validates unknown receipt objects against the authoritative `TrustedUnityOperationReceipt`
+   * contract AND verifies their Control-Plane HMAC signature and task/attempt/spec/worktree
+   * binding. Fails closed (`ok: false`) if any provided receipt is malformed or forged.
+   */
+  public validateAndVerifyReceipts(
+    candidates: readonly unknown[],
+    expectedBinding: {
+      readonly taskId: string;
+      readonly attemptId: string;
+      readonly specRevisionId: string;
+      readonly worktreePath: string;
+    }
+  ): {
+    readonly ok: boolean;
+    readonly receipts: readonly TrustedUnityOperationReceipt[];
+    readonly rejectedReasons: readonly string[];
+  } {
+    const receipts: TrustedUnityOperationReceipt[] = [];
+    const rejectedReasons: string[] = [];
+
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      if (!isTrustedUnityOperationReceipt(candidate)) {
+        rejectedReasons.push(
+          `Receipt[${i}] does not conform to TrustedUnityOperationReceipt contract (missing or invalid fields/attestationMac).`
+        );
+        continue;
+      }
+      const sigCheck = this.verifyReceiptSignature(candidate, expectedBinding);
+      if (!sigCheck.valid) {
+        rejectedReasons.push(
+          `Receipt[${i}] ("${candidate.receiptId}") failed Control-Plane provenance verification: ${sigCheck.reason ?? "invalid signature"}`
+        );
+        continue;
+      }
+      receipts.push(candidate);
+    }
+
+    return {
+      ok: rejectedReasons.length === 0,
+      receipts,
+      rejectedReasons
+    };
   }
 
   /**

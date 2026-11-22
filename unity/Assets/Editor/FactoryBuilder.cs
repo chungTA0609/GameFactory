@@ -268,7 +268,76 @@ public static class FactoryBuilder
                 return;
             }
 
-            var payload = ctx.Job.buildScene;
+            ExecuteBuildScenePayload(ctx.ProjectRoot, ctx.Job.buildScene, result);
+        });
+    }
+
+    /// <summary>
+    /// Controlled in-Editor entry point allowing authorized Editor helper scripts (such as
+    /// ItemSelectionSceneBuilderConfig) to construct a Unity scene through the exact same
+    /// validated FactoryBuilder.BuildScene pipeline without ever editing .unity YAML directly.
+    /// </summary>
+    public static bool BuildSceneFromJson(string rawJobJson, out string summary)
+    {
+        var projectRoot = Directory.GetParent(Application.dataPath)?.FullName ?? Application.dataPath;
+        var invocationId = "editor-" + Guid.NewGuid().ToString("N");
+        var result = new ResultBuilder("build_scene", invocationId, projectRoot);
+
+        if (string.IsNullOrWhiteSpace(rawJobJson))
+        {
+            summary = "BuildSceneFromJson requires a non-empty JSON job descriptor.";
+            return false;
+        }
+
+        JobDescriptorDto job;
+        try
+        {
+            job = JsonUtility.FromJson<JobDescriptorDto>(rawJobJson);
+        }
+        catch (Exception ex)
+        {
+            summary = "Failed to parse scene job JSON: " + ex.Message;
+            return false;
+        }
+
+        if (job == null || job.buildScene == null)
+        {
+            summary = "Scene job JSON is missing a valid buildScene payload.";
+            return false;
+        }
+
+        if (!string.Equals(job.schemaVersion, ExpectedJobSchemaVersion, StringComparison.Ordinal))
+        {
+            summary = string.Format(
+                "Unsupported job schemaVersion \"{0}\" (expected \"{1}\").",
+                job.schemaVersion ?? "<null>",
+                ExpectedJobSchemaVersion
+            );
+            return false;
+        }
+
+        if (!string.Equals(job.operation, "build_scene", StringComparison.Ordinal))
+        {
+            summary = string.Format(
+                "Job operation \"{0}\" must be \"build_scene\".",
+                job.operation ?? "<null>"
+            );
+            return false;
+        }
+
+        ExecuteBuildScenePayload(projectRoot, job.buildScene, result);
+        summary = !string.IsNullOrEmpty(result.summary)
+            ? result.summary
+            : (result.errors.Count > 0 ? string.Join("; ", result.errors) : "BuildSceneFromJson completed.");
+        return result.succeeded && string.Equals(result.status, "PASS", StringComparison.Ordinal);
+    }
+
+    private static void ExecuteBuildScenePayload(
+        string projectRoot,
+        BuildScenePayloadDto payload,
+        ResultBuilder result
+    )
+    {
             string scenePath;
             string validationError;
             if (!TryValidateUnityAssetPath(payload.scenePath, ".unity", out scenePath, out validationError))
@@ -277,7 +346,7 @@ public static class FactoryBuilder
                 return;
             }
 
-            var fullScenePath = ResolveAbsolutePathInsideProject(ctx.ProjectRoot, scenePath);
+            var fullScenePath = ResolveAbsolutePathInsideProject(projectRoot, scenePath);
             if (string.IsNullOrEmpty(fullScenePath))
             {
                 result.Fail("Scene path resolved outside Unity project root: " + scenePath);
@@ -371,7 +440,6 @@ public static class FactoryBuilder
                 scenePath,
                 sceneGuid
             );
-        });
     }
 
     /// <summary>

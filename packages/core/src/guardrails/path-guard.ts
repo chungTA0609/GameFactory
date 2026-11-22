@@ -23,6 +23,181 @@ import type {
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const EXACT_FILE_LEAF_PATTERN = /^[^.].*\.[^.]+$/;
+const APPROVED_UNITY_ROOT_PREFIXES = ["Assets/", "Packages/", "ProjectSettings/"] as const;
+
+/**
+ * Path relative to the Unity project directory (e.g. `Assets/Scenes/ItemSelectionSlice.unity`).
+ * Used exclusively by Unity Editor APIs and Unity job descriptors.
+ */
+export type UnityProjectRelativePath = string;
+
+/**
+ * Path relative to the Git repository / worktree root (e.g. `unity/Assets/Scenes/ItemSelectionSlice.unity`).
+ * Used exclusively by Git diff inspection, scope guardrails, and worktree enforcement.
+ */
+export type RepositoryRelativePath = string;
+
+/**
+ * Validates and normalizes the Control-Plane-approved repository-relative prefix of a
+ * Unity project (e.g. `""` for root-level Unity projects or `"unity"` for a nested project).
+ * Rejects traversal, absolute/drive paths, wildcards, control chars, colons, and forbidden segments.
+ */
+export function normalizeUnityProjectRootPrefix(rawPrefix: string | undefined): string {
+  if (rawPrefix === undefined) {
+    return "";
+  }
+  const trimmed = rawPrefix.trim();
+  if (trimmed.length === 0 || trimmed === ".") {
+    return "";
+  }
+  const lexical = validateLexicalRelativePath(trimmed, { allowWildcards: false });
+  if (lexical.normalized === null) {
+    throw new GuardrailError(
+      "GRD_INVALID_POLICY",
+      `Invalid unityProjectRelativePath "${rawPrefix}": ${lexical.violations.map((v) => v.message).join("; ")}`,
+      { rejectedPaths: [rawPrefix] }
+    );
+  }
+  for (const seg of lexical.normalized.split("/")) {
+    const lower = seg.toLowerCase();
+    if (
+      MANDATORY_EXCLUDED_DIRECTORY_SEGMENTS.has(lower) ||
+      MANDATORY_SECRET_DIRECTORY_SEGMENTS.has(lower) ||
+      lower.startsWith(".env.")
+    ) {
+      throw new GuardrailError(
+        "GRD_INVALID_POLICY",
+        `unityProjectRelativePath "${rawPrefix}" contains forbidden segment "${seg}".`,
+        { rejectedPaths: [rawPrefix] }
+      );
+    }
+  }
+  return lexical.normalized;
+}
+
+/**
+ * Authoritative conversion from `UnityProjectRelativePath` (`Assets/...`) to
+ * `RepositoryRelativePath` (`<prefix>/Assets/...` or `Assets/...` when root-level).
+ */
+export function unityRelativePathToRepositoryRelativePath(
+  unityProjectRelativePrefix: string | undefined,
+  unityRelativePath: UnityProjectRelativePath
+): RepositoryRelativePath {
+  const prefix = normalizeUnityProjectRootPrefix(unityProjectRelativePrefix);
+  const lexical = validateConcreteRelativePath(unityRelativePath);
+  if (lexical.normalized === null) {
+    throw new GuardrailError(
+      "GRD_INVALID_INPUT",
+      `Invalid UnityProjectRelativePath "${unityRelativePath}": ${lexical.violations.map((v) => v.message).join("; ")}`,
+      { rejectedPaths: [unityRelativePath] }
+    );
+  }
+  return prefix.length > 0 ? `${prefix}/${lexical.normalized}` : lexical.normalized;
+}
+
+/**
+ * Authoritative conversion from `RepositoryRelativePath` to `UnityProjectRelativePath`.
+ * Returns `null` if the repository path lies outside the approved Unity project directory.
+ */
+export function repositoryRelativePathToUnityRelativePath(
+  unityProjectRelativePrefix: string | undefined,
+  repoRelativePath: RepositoryRelativePath
+): UnityProjectRelativePath | null {
+  const prefix = normalizeUnityProjectRootPrefix(unityProjectRelativePrefix);
+  const lexical = validateConcreteRelativePath(repoRelativePath);
+  if (lexical.normalized === null) {
+    throw new GuardrailError(
+      "GRD_INVALID_INPUT",
+      `Invalid RepositoryRelativePath "${repoRelativePath}": ${lexical.violations.map((v) => v.message).join("; ")}`,
+      { rejectedPaths: [repoRelativePath] }
+    );
+  }
+  if (prefix.length === 0) {
+    return lexical.normalized;
+  }
+  const normalizedTarget = lexical.normalized;
+  const targetCmp = process.platform === "win32" ? normalizedTarget.toLowerCase() : normalizedTarget;
+  const prefixCmp = `${process.platform === "win32" ? prefix.toLowerCase() : prefix}/`;
+  if (!targetCmp.startsWith(prefixCmp)) {
+    return null;
+  }
+  return normalizedTarget.slice(prefix.length + 1);
+}
+
+/**
+ * Projects a single Unity-project-relative scope rule (starting with `Assets/`, `Packages/`,
+ * or `ProjectSettings/`) into repository-relative coordinates for an approved nested Unity
+ * project root (e.g. `unity/Assets/Scenes/**`).
+ *
+ * Security invariants:
+ * - Only the Control Plane's validated `unityProjectRelativePrefix` is applied.
+ * - Never widens scope to `<prefix>/**` or outside approved Unity roots.
+ * - Preserves traversal/wildcard/exact-file validation unchanged.
+ */
+export function projectUnityScopePatternToRepositoryScope(
+  rawPattern: string,
+  unityProjectRelativePrefix: string | undefined
+): string {
+  const prefix = normalizeUnityProjectRootPrefix(unityProjectRelativePrefix);
+  const trimmed = rawPattern.trim();
+  if (prefix.length === 0 || trimmed.length === 0) {
+    return trimmed;
+  }
+  const slashNormalized = trimmed.replaceAll("\\", "/");
+  const lower = slashNormalized.toLowerCase();
+  const prefixLower = `${prefix.toLowerCase()}/`;
+  if (lower.startsWith(prefixLower)) {
+    return slashNormalized;
+  }
+  const matchesUnityRoot = APPROVED_UNITY_ROOT_PREFIXES.some((root) =>
+    lower.startsWith(root.toLowerCase())
+  );
+  return matchesUnityRoot ? `${prefix}/${slashNormalized}` : trimmed;
+}
+
+/**
+ * Projects an allowlist or denylist into repository-relative coordinates when a project's
+ * Unity root resides in an approved repository subdirectory.
+ */
+export function resolveScopedAllowlistForUnityProject(
+  patterns: readonly string[],
+  unityProjectRelativePrefix: string | undefined
+): readonly string[] {
+  const prefix = normalizeUnityProjectRootPrefix(unityProjectRelativePrefix);
+  if (prefix.length === 0) {
+    return patterns;
+  }
+  const projected: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of patterns) {
+    const mapped = projectUnityScopePatternToRepositoryScope(raw, prefix);
+    const key = process.platform === "win32" ? mapped.toLowerCase() : mapped;
+    if (!seen.has(key)) {
+      seen.add(key);
+      projected.push(mapped);
+    }
+  }
+  return projected;
+}
+
+/**
+ * Returns a repository-relative view of a `GuardrailPolicyConfig` for an approved nested
+ * Unity project root while preserving all mandatory denylist and patch policy constraints.
+ */
+export function resolveGuardrailPolicyForUnityProject(
+  policy: GuardrailPolicyConfig,
+  unityProjectRelativePrefix: string | undefined
+): GuardrailPolicyConfig {
+  const prefix = normalizeUnityProjectRootPrefix(unityProjectRelativePrefix);
+  if (prefix.length === 0) {
+    return policy;
+  }
+  return {
+    ...policy,
+    globalAllowlist: resolveScopedAllowlistForUnityProject(policy.globalAllowlist, prefix),
+    additionalDenylist: resolveScopedAllowlistForUnityProject(policy.additionalDenylist, prefix)
+  };
+}
 
 export function normalizeForFsCompare(absPath: string): string {
   const resolved = resolve(absPath);

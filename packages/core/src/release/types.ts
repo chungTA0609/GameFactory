@@ -110,6 +110,8 @@ export interface EvaluatePublishingGateInput {
   readonly policy: ReleaseSigningPolicy;
   readonly releaseApproval: ReleaseApprovalRecord | undefined;
   readonly publishApproval: PublishApprovalRecord | undefined;
+  /** Authoritative PASS signing event linking releaseApproval -> source artifact -> signedArtifact -> releaseChannel. */
+  readonly signingEvent?: SigningEventRecord | undefined;
   readonly signedArtifactId: string;
   readonly actualSignedArtifactSha256: string;
   readonly storeTarget: StorePublishTarget;

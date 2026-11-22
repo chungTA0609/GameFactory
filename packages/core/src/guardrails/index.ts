@@ -61,11 +61,22 @@ export {
   isWithinDirectory,
   matchScopeRule,
   normalizeForFsCompare,
+  normalizeUnityProjectRootPrefix,
+  projectUnityScopePatternToRepositoryScope,
+  repositoryRelativePathToUnityRelativePath,
+  resolveGuardrailPolicyForUnityProject,
+  resolveScopedAllowlistForUnityProject,
+  unityRelativePathToRepositoryRelativePath,
   validateConcreteRelativePath,
-  verifyCandidatePathInWorktree
+  verifyCandidatePathInWorktree,
+  type RepositoryRelativePath,
+  type UnityProjectRelativePath
 } from "./path-guard.js";
 
-export { TrustedUnityProvenanceAuthority } from "./unity-provenance.js";
+export {
+  isTrustedUnityOperationReceipt,
+  TrustedUnityProvenanceAuthority
+} from "./unity-provenance.js";
 
 export { validateTextPatch } from "./patch-validator.js";
 

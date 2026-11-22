@@ -1,3 +1,7 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { parse as parseYaml } from "yaml";
+import type { FactoryConfig, MultiProjectEntryConfig } from "../config/types.js";
 import type {
   FactoryRepositories,
   TransactionalDatabase
@@ -268,4 +272,209 @@ export class MultiProjectCoordinator {
       projects
     };
   }
+}
+
+function toManagedProjectConfig(
+  entry: MultiProjectEntryConfig,
+  projectIdOverride?: string
+): ManagedProjectConfig {
+  return {
+    projectId: projectIdOverride ?? entry.projectId,
+    projectKey: entry.projectKey,
+    displayName: entry.displayName,
+    repoRoot: entry.repoRoot,
+    unityProjectRelativePath: entry.unityProjectRelativePath,
+    worktreesRoot: entry.worktreesRoot,
+    artifactsRoot: entry.artifactsRoot,
+    baseBranch: entry.baseBranch,
+    ...(entry.featureBranchPattern !== undefined
+      ? { featureBranchPattern: entry.featureBranchPattern }
+      : {}),
+    slotCount: entry.slotCount,
+    maxConcurrency: entry.maxConcurrency,
+    ...(entry.unityEditorVersion !== undefined
+      ? { unityEditorVersion: entry.unityEditorVersion }
+      : {}),
+    ...(entry.defaultReviewGateMode !== undefined
+      ? { defaultReviewGateMode: entry.defaultReviewGateMode }
+      : {}),
+    ...(entry.engine !== undefined ? { engine: entry.engine } : {})
+  };
+}
+
+function parseExternalMultiProjectFile(filePath: string): {
+  readonly globalMaxConcurrency?: number;
+  readonly projects: readonly ManagedProjectConfig[];
+} {
+  const absPath = resolve(filePath);
+  if (!existsSync(absPath)) {
+    throw new MultiProjectError(
+      "MP_INVALID_CONFIG",
+      `Configured multiProject.configPath "${absPath}" does not exist.`
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    const raw = readFileSync(absPath, "utf8");
+    parsed = absPath.toLowerCase().endsWith(".json") ? JSON.parse(raw) : parseYaml(raw);
+  } catch (error) {
+    throw new MultiProjectError(
+      "MP_INVALID_CONFIG",
+      `Failed to parse multiProject.configPath "${absPath}": ${error instanceof Error ? error.message : "invalid file"}`
+    );
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new MultiProjectError(
+      "MP_INVALID_CONFIG",
+      `multiProject.configPath "${absPath}" must contain a top-level object with a "projects" array.`
+    );
+  }
+
+  const root = parsed as Record<string, unknown>;
+  const rawGlobal = root["globalMaxConcurrency"];
+  let globalMaxConcurrency: number | undefined;
+  if (rawGlobal !== undefined && rawGlobal !== null) {
+    if (typeof rawGlobal !== "number" || !Number.isInteger(rawGlobal) || rawGlobal < 1) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `multiProject.configPath "${absPath}" has invalid globalMaxConcurrency (${String(rawGlobal)}).`
+      );
+    }
+    globalMaxConcurrency = rawGlobal;
+  }
+
+  const rawProjects = root["projects"];
+  if (!Array.isArray(rawProjects) || rawProjects.length === 0) {
+    throw new MultiProjectError(
+      "MP_INVALID_CONFIG",
+      `multiProject.configPath "${absPath}" must define a non-empty "projects" array.`
+    );
+  }
+
+  const projects: ManagedProjectConfig[] = [];
+  for (let i = 0; i < rawProjects.length; i += 1) {
+    const item = rawProjects[i];
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `multiProject.configPath "${absPath}" projects[${i}] must be an object.`
+      );
+    }
+    const obj = item as Record<string, unknown>;
+    const reqStr = (field: string): string => {
+      const v = obj[field];
+      if (typeof v !== "string" || v.trim().length === 0) {
+        throw new MultiProjectError(
+          "MP_INVALID_CONFIG",
+          `multiProject.configPath "${absPath}" projects[${i}].${field} must be a non-empty string.`
+        );
+      }
+      return v.trim();
+    };
+    const slotCountRaw = obj["slotCount"] ?? 1;
+    const maxConcRaw = obj["maxConcurrency"] ?? slotCountRaw;
+    if (slotCountRaw !== 1 && slotCountRaw !== 2) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `multiProject.configPath "${absPath}" projects[${i}].slotCount must be 1 or 2.`
+      );
+    }
+    if (maxConcRaw !== 1 && maxConcRaw !== 2) {
+      throw new MultiProjectError(
+        "MP_INVALID_CONFIG",
+        `multiProject.configPath "${absPath}" projects[${i}].maxConcurrency must be 1 or 2.`
+      );
+    }
+    const unityRelRaw = obj["unityProjectRelativePath"];
+    const unityRel = typeof unityRelRaw === "string" ? unityRelRaw.trim() : "";
+
+    projects.push({
+      projectId: reqStr("projectId"),
+      projectKey: reqStr("projectKey"),
+      displayName: reqStr("displayName"),
+      repoRoot: reqStr("repoRoot"),
+      unityProjectRelativePath: unityRel,
+      worktreesRoot: reqStr("worktreesRoot"),
+      artifactsRoot: reqStr("artifactsRoot"),
+      baseBranch: typeof obj["baseBranch"] === "string" && obj["baseBranch"].trim().length > 0
+        ? obj["baseBranch"].trim()
+        : "main",
+      ...(typeof obj["featureBranchPattern"] === "string" && obj["featureBranchPattern"].trim().length > 0
+        ? { featureBranchPattern: obj["featureBranchPattern"].trim() }
+        : {}),
+      slotCount: slotCountRaw,
+      maxConcurrency: maxConcRaw,
+      ...(typeof obj["unityEditorVersion"] === "string" && obj["unityEditorVersion"].trim().length > 0
+        ? { unityEditorVersion: obj["unityEditorVersion"].trim() }
+        : {}),
+      ...(obj["defaultReviewGateMode"] === "per_task" || obj["defaultReviewGateMode"] === "milestone_only"
+        ? { defaultReviewGateMode: obj["defaultReviewGateMode"] }
+        : {}),
+      ...(typeof obj["engine"] === "string" && obj["engine"].trim().length > 0
+        ? { engine: obj["engine"].trim() }
+        : {})
+    });
+  }
+
+  return {
+    ...(globalMaxConcurrency !== undefined ? { globalMaxConcurrency } : {}),
+    projects
+  };
+}
+
+/**
+ * Resolves `FactoryConfig.multiProject` (`configPath` + inline `projects` + `globalMaxConcurrency`)
+ * into a validated `MultiProjectCoordinator` (FRR-009).
+ *
+ * Returns `null` when neither `multiProject.configPath` nor `multiProject.projects` is configured
+ * (preserving single-project backward compatibility). Fails closed on missing/invalid registry files
+ * or isolation violations.
+ */
+export function createMultiProjectCoordinatorFromFactoryConfig(
+  config: FactoryConfig,
+  projectIdOverridesByKey?: ReadonlyMap<string, string>
+): MultiProjectCoordinator | null {
+  const hasConfigPath =
+    config.multiProject.configPath !== undefined &&
+    config.multiProject.configPath.trim().length > 0;
+  const hasInlineProjects = config.multiProject.projects.length > 0;
+
+  if (!hasConfigPath && !hasInlineProjects) {
+    return null;
+  }
+
+  const projectsByKey = new Map<string, ManagedProjectConfig>();
+  let fileGlobalMax: number | undefined;
+
+  if (hasConfigPath) {
+    const external = parseExternalMultiProjectFile(config.multiProject.configPath!);
+    fileGlobalMax = external.globalMaxConcurrency;
+    for (const p of external.projects) {
+      const overrideId = projectIdOverridesByKey?.get(p.projectKey.toLowerCase());
+      projectsByKey.set(p.projectKey.toLowerCase(), {
+        ...p,
+        ...(overrideId !== undefined ? { projectId: overrideId } : {})
+      });
+    }
+  }
+
+  for (const inlineEntry of config.multiProject.projects) {
+    const overrideId = projectIdOverridesByKey?.get(inlineEntry.projectKey.toLowerCase());
+    projectsByKey.set(
+      inlineEntry.projectKey.toLowerCase(),
+      toManagedProjectConfig(inlineEntry, overrideId)
+    );
+  }
+
+  const effectiveGlobalMax =
+    fileGlobalMax !== undefined
+      ? Math.min(config.multiProject.globalMaxConcurrency, fileGlobalMax)
+      : config.multiProject.globalMaxConcurrency;
+
+  return new MultiProjectCoordinator({
+    globalMaxConcurrency: effectiveGlobalMax,
+    projects: [...projectsByKey.values()]
+  });
 }

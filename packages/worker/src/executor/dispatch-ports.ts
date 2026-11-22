@@ -11,6 +11,7 @@ export interface WorkerDispatchPortOptions {
   readonly unityEditorVersion: string;
   readonly policyVersion?: string;
   readonly requireUnityCompile?: boolean;
+  readonly commitChanges?: boolean;
   readonly leaseHeartbeatTtlMs?: number;
   readonly taskLifetimeMaxTokens?: number;
   readonly taskLifetimeMaxTurns?: number;
@@ -67,6 +68,9 @@ export function createCodeSceneWorkerDispatchPorts(
       ...(options.policyVersion !== undefined ? { policyVersion: options.policyVersion } : {}),
       ...(options.requireUnityCompile !== undefined
         ? { requireUnityCompile: options.requireUnityCompile }
+        : {}),
+      ...(options.commitChanges !== undefined
+        ? { commitChanges: options.commitChanges }
         : {}),
       ...(options.leaseHeartbeatTtlMs !== undefined
         ? { leaseHeartbeatTtlMs: options.leaseHeartbeatTtlMs }

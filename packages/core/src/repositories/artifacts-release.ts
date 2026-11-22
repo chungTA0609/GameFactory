@@ -126,6 +126,12 @@ function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : value;
 }
 
+const RELEASE_ELIGIBLE_ARTIFACT_TYPES: ReadonlySet<ProductArtifactType> = new Set([
+  "apk",
+  "aab",
+  "ipa"
+]);
+
 function mapBuildRow(row: BuildRecordRow): BuildRecord {
   return {
     id: row.id,
@@ -334,6 +340,17 @@ export class ArtifactsReleaseRepository {
     return res.rows.map(mapBuildRow);
   }
 
+  public async listBuildsByProject(
+    projectId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly BuildRecord[]> {
+    const res = await executor.query<BuildRecordRow>(
+      "SELECT * FROM build_records WHERE project_id = $1 ORDER BY created_at DESC",
+      [projectId]
+    );
+    return res.rows.map(mapBuildRow);
+  }
+
   public async registerProductArtifact(
     input: Omit<ProductArtifactRecord, "id" | "createdAt"> & { readonly id?: string }
   ): Promise<ProductArtifactRecord> {
@@ -452,6 +469,12 @@ export class ArtifactsReleaseRepository {
         throw new RepositoryError(
           "DB_NOT_FOUND",
           `Cannot record release approval: product artifact "${input.artifactId}" was not found.`
+        );
+      }
+      if (!RELEASE_ELIGIBLE_ARTIFACT_TYPES.has(artifact.artifact_type)) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused release approval: artifact "${input.artifactId}" has non-release artifact_type="${artifact.artifact_type}" (expected apk, aab, or ipa).`
         );
       }
       if (
@@ -576,6 +599,12 @@ export class ArtifactsReleaseRepository {
           `Cannot record signing event: source artifact "${input.sourceArtifactId}" was not found.`
         );
       }
+      if (!RELEASE_ELIGIBLE_ARTIFACT_TYPES.has(sourceArtifact.artifact_type)) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused signing event: source artifact "${input.sourceArtifactId}" has non-release artifact_type="${sourceArtifact.artifact_type}" (expected apk, aab, or ipa).`
+        );
+      }
       if (
         sourceArtifact.project_id !== input.projectId ||
         sourceArtifact.feature_record_id !== input.featureRecordId ||
@@ -586,6 +615,28 @@ export class ArtifactsReleaseRepository {
           "DB_CONSTRAINT_VIOLATION",
           `Refused signing event: source artifact "${input.sourceArtifactId}" ownership or SHA-256 mismatch.`
         );
+      }
+
+      if (input.status !== "PASS") {
+        if (input.signedArtifactId !== null || input.signedArtifactSha256 !== null) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused non-PASS signing event (status="${input.status}"): signedArtifactId and signedArtifactSha256 must be null.`
+          );
+        }
+      } else {
+        if (input.signedArtifactId === null || input.signedArtifactSha256 === null) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            "Refused signing event PASS: signedArtifactId and signedArtifactSha256 are mandatory."
+          );
+        }
+        if (input.signedArtifactId === input.sourceArtifactId) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            "Refused signing event PASS: signedArtifactId must reference a distinct registered signed artifact, not sourceArtifactId in place."
+          );
+        }
       }
 
       if (input.signedArtifactId !== null) {
@@ -615,6 +666,18 @@ export class ArtifactsReleaseRepository {
           throw new RepositoryError(
             "DB_CONSTRAINT_VIOLATION",
             `Refused signing event: signed artifact "${input.signedArtifactId}" ownership or SHA-256 mismatch.`
+          );
+        }
+        if (signedArtifact.signing_status !== "production_signed") {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused signing event: signed artifact "${input.signedArtifactId}" has signing_status="${signedArtifact.signing_status}", expected "production_signed".`
+          );
+        }
+        if (signedArtifact.artifact_type !== sourceArtifact.artifact_type) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused signing event: signed artifact "${input.signedArtifactId}" artifact_type="${signedArtifact.artifact_type}" does not match source artifact_type="${sourceArtifact.artifact_type}".`
           );
         }
       }
@@ -788,6 +851,40 @@ export class ArtifactsReleaseRepository {
         throw new RepositoryError(
           "DB_CONSTRAINT_VIOLATION",
           `Refused publish approval: artifact "${input.signedArtifactId}" has signing_status="${signedArtifact.signing_status}", expected "production_signed".`
+        );
+      }
+
+      const signingChainRes = await tx.query<{ id: string }>(
+        `
+        SELECT id
+        FROM signing_events
+        WHERE status = 'PASS'
+          AND project_id = $1
+          AND feature_record_id = $2
+          AND spec_revision_id = $3
+          AND release_approval_id = $4
+          AND source_artifact_id = $5
+          AND signed_artifact_id = $6
+          AND signed_artifact_sha256 = $7
+          AND release_channel = $8
+        LIMIT 1
+        FOR SHARE
+        `,
+        [
+          input.projectId,
+          input.featureRecordId,
+          input.specRevisionId,
+          input.releaseApprovalId,
+          releaseApproval.artifact_id,
+          input.signedArtifactId,
+          input.signedArtifactSha256,
+          input.releaseChannel
+        ]
+      );
+      if (signingChainRes.rows.length === 0) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused publish approval: no authoritative PASS signing_events record links release_approval_id="${input.releaseApprovalId}", source_artifact_id="${releaseApproval.artifact_id}", signed_artifact_id="${input.signedArtifactId}", and release_channel="${input.releaseChannel}".`
         );
       }
 

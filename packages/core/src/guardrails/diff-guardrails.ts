@@ -12,6 +12,8 @@ import {
   compileScopeAllowlist,
   isUnityMetaPath,
   isUnitySerializedYamlPath,
+  normalizeUnityProjectRootPrefix,
+  resolveScopedAllowlistForUnityProject,
   verifyCandidatePathInWorktree
 } from "./path-guard.js";
 import { DEFAULT_GUARDRAIL_POLICY } from "./policy.js";
@@ -57,17 +59,27 @@ export class ScopeDiffGuardrails {
   readonly #git: GitCommandRunner;
   readonly #unityAuthority: TrustedUnityProvenanceAuthority;
   readonly #repos: FactoryRepositories | undefined;
+  readonly #unityProjectRelativePath: string;
 
   public constructor(options: {
     readonly policy?: GuardrailPolicyConfig;
     readonly git?: GitCommandRunner;
     readonly unityAuthority?: TrustedUnityProvenanceAuthority;
     readonly repos?: FactoryRepositories;
+    /**
+     * Control-Plane-verified repository-relative prefix of the Unity project (e.g. "" or "unity").
+     * When non-empty, Unity-relative scope/policy entries (`Assets/...`, `Packages/...`,
+     * `ProjectSettings/...`) are projected into repository-relative coordinates consistently.
+     */
+    readonly unityProjectRelativePath?: string;
   } = {}) {
     this.#policy = options.policy ?? DEFAULT_GUARDRAIL_POLICY;
     this.#git = options.git ?? new ChildProcessGitRunner();
     this.#unityAuthority = options.unityAuthority ?? new TrustedUnityProvenanceAuthority();
     this.#repos = options.repos;
+    this.#unityProjectRelativePath = normalizeUnityProjectRootPrefix(
+      options.unityProjectRelativePath
+    );
   }
 
   public get policy(): GuardrailPolicyConfig {
@@ -147,19 +159,34 @@ export class ScopeDiffGuardrails {
     }
 
     // 2. Compile allowlist/denylist rules strictly (rejecting overbroad wildcards).
+    //    When the Unity project lives in an approved repository subdirectory, project
+    //    Unity-relative rules (`Assets/...`, `Packages/...`, `ProjectSettings/...`) into
+    //    repository-relative coordinates through the single authoritative boundary (FRR-003).
     let taskScopeRules;
     let globalAllowlistRules;
     let denylistRules;
     try {
-      taskScopeRules = compileScopeAllowlist(input.taskScope, {
+      const effectiveTaskScope = resolveScopedAllowlistForUnityProject(
+        input.taskScope,
+        this.#unityProjectRelativePath
+      );
+      const effectiveGlobalAllowlist = resolveScopedAllowlistForUnityProject(
+        this.#policy.globalAllowlist,
+        this.#unityProjectRelativePath
+      );
+      const effectiveDenylist = resolveScopedAllowlistForUnityProject(
+        this.#policy.additionalDenylist,
+        this.#unityProjectRelativePath
+      );
+      taskScopeRules = compileScopeAllowlist(effectiveTaskScope, {
         minWildcardPrefixSegments: this.#policy.minWildcardPrefixSegments,
         label: "task.scope"
       });
-      globalAllowlistRules = compileScopeAllowlist(this.#policy.globalAllowlist, {
+      globalAllowlistRules = compileScopeAllowlist(effectiveGlobalAllowlist, {
         minWildcardPrefixSegments: this.#policy.minWildcardPrefixSegments,
         label: "globalAllowlist"
       });
-      denylistRules = compileDenylistPatterns(this.#policy.additionalDenylist);
+      denylistRules = compileDenylistPatterns(effectiveDenylist);
     } catch (error) {
       if (error instanceof GuardrailError) {
         recordViolation({

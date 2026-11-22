@@ -411,7 +411,7 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
           projectMetadata.projectRelativePath,
           item.target_path
         );
-        if (isPathWithinTaskScope(repoRel, input.taskScope)) {
+        if (isPathWithinTaskScope(repoRel, input.taskScope, projectMetadata.projectRelativePath)) {
           selectedIds.add(item.id);
         }
       }
@@ -637,20 +637,211 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
         }
 
         let scriptApiAttemptStartedAt: number | null = null;
-        if (acquired === undefined) {
-          scriptApiAttemptStartedAt = Date.now();
-          acquired = await this.#sourceResolver.acquireRawAsset({
-            projectId: input.projectId,
-            featureId: input.featureId,
-            specRevisionId: input.specRevisionId,
+        let scriptApiUsageRecorded = false;
+        const scriptApiIdempotencyKey = `asset_api:${input.attemptId}:${asset.id}`;
+        try {
+          if (acquired === undefined) {
+            scriptApiAttemptStartedAt = Date.now();
+            acquired = await this.#sourceResolver.acquireRawAsset({
+              projectId: input.projectId,
+              featureId: input.featureId,
+              specRevisionId: input.specRevisionId,
+              specRevision: input.specRevision,
+              snapshotHash: input.expectedSnapshotHash,
+              canonicalUnityProjectRoot: projectMetadata.canonicalProjectRoot,
+              asset,
+              ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
+            });
+
+            if (asset.source.kind === "script_api" && this.#deps.usageRecorder !== undefined) {
+              const measuredDurationMs = Math.max(0, Date.now() - scriptApiAttemptStartedAt);
+              const providerName =
+                acquired.providerCost?.billedProvider ??
+                acquired.provider ??
+                asset.source.provider ??
+                "script_api";
+              const providerOperationId =
+                typeof acquired.providerMetadata["operationId"] === "string"
+                  ? acquired.providerMetadata["operationId"]
+                  : typeof acquired.providerMetadata["requestId"] === "string"
+                    ? acquired.providerMetadata["requestId"]
+                    : null;
+              scriptApiUsageRecorded = true;
+              try {
+                await this.#deps.usageRecorder.recordAssetApiUsage({
+                  projectId: input.projectId,
+                  featureRecordId: input.featureRecordId,
+                  specRevisionId: input.specRevisionId,
+                  taskId: input.taskId,
+                  attemptId: input.attemptId,
+                  assetId: asset.id,
+                  provider: providerName,
+                  toolName: "asset_pipeline.script_api",
+                  executionStatus: "succeeded",
+                  estimatedCostUsd: acquired.providerCost?.reportedUsd ?? null,
+                  durationMs: measuredDurationMs,
+                  providerOperationId,
+                  idempotencyKey: scriptApiIdempotencyKey
+                });
+              } catch (usageErr) {
+                const usageErrMsg =
+                  usageErr instanceof Error ? usageErr.message : "unknown telemetry persistence error";
+                recoveryHints.push(
+                  `TELEMETRY_RECONCILIATION_REQUIRED: External script_api call succeeded for "${asset.id}" (provider=${providerName}, idempotencyKey=${scriptApiIdempotencyKey}, durationMs=${measuredDurationMs}, estimatedCostUsd=${String(acquired.providerCost?.reportedUsd ?? "unknown")}) but usage persistence failed: ${usageErrMsg}. Do NOT re-invoke the billable provider.`
+                );
+                if (this.#deps.auditRecorder !== undefined) {
+                  try {
+                    await this.#deps.auditRecorder({
+                      eventType: "asset.telemetry_persistence_failed",
+                      projectId: input.projectId,
+                      featureRecordId: input.featureRecordId,
+                      specRevisionId: input.specRevisionId,
+                      taskId: input.taskId,
+                      attemptId: input.attemptId,
+                      actor: input.actor,
+                      payload: {
+                        asset_id: asset.id,
+                        provider: providerName,
+                        idempotency_key: scriptApiIdempotencyKey,
+                        provider_operation_id: providerOperationId,
+                        execution_status: "succeeded",
+                        estimated_cost_usd: acquired.providerCost?.reportedUsd ?? null,
+                        duration_ms: measuredDurationMs,
+                        error: usageErrMsg
+                      }
+                    });
+                  } catch {
+                    // Best-effort reconciliation audit; recoveryHints already preserves reconciliation metadata.
+                  }
+                }
+              }
+            }
+
+            if (this.#cache !== undefined) {
+              await this.#cache.putVerifiedBlob({
+                bytes: acquired.bytes,
+                metadata: {
+                  detectedContentKind: acquired.detectedContentKind,
+                  sourceKind: acquired.sourceKind,
+                  sourceReference: acquired.sourceReference,
+                  provider: acquired.provider,
+                  provenance: asset.source.provenance,
+                  declaredLicense: asset.source.license
+                }
+              });
+            }
+          }
+
+          const dependencyHashes: Record<string, string> = {};
+          for (const depId of asset.depends_on) {
+            const depHash = resolvedHashesByAssetId.get(depId);
+            if (depHash !== undefined) {
+              dependencyHashes[depId] = depHash;
+            }
+          }
+
+          const importContextHash = computeAssetImportContextHash({
+            rawContentSha256: acquired.sha256,
             specRevision: input.specRevision,
-            snapshotHash: input.expectedSnapshotHash,
-            canonicalUnityProjectRoot: projectMetadata.canonicalProjectRoot,
-            asset,
-            ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {})
+            targetPath: asset.target_path,
+            importConfig: asset.import_config,
+            unityEditorVersion,
+            dependencyHashes,
+            ...(asset.generation_params !== undefined
+              ? { generationParams: asset.generation_params }
+              : {})
           });
 
-          if (asset.source.kind === "script_api" && this.#deps.usageRecorder !== undefined) {
+          const staged = stageRawAssetIntoUnityProject({
+            projectMetadata,
+            assetId: asset.id,
+            targetPath: asset.target_path,
+            bytes: acquired.bytes,
+            expectedSha256: acquired.sha256,
+            taskScope: input.taskScope,
+            allowOverwriteExistingContent: allowOverwrite
+          });
+
+          resolvedHashesByAssetId.set(asset.id, acquired.sha256);
+          stagedAssetPaths.push(staged.unityAssetPath);
+          stagedImportSettings.push(mapImportConfigToUnitySetting(asset));
+          contextHashByAssetPath.set(staged.unityAssetPath.toLowerCase(), {
+            asset,
+            rawContentSha256: acquired.sha256,
+            contextHash: importContextHash,
+            dependencyHashes
+          });
+
+          outcomes.push({
+            assetId: asset.id,
+            assetType: asset.type,
+            targetPath: asset.target_path,
+            repoRelativeTargetPath: staged.repoRelativePath,
+            sourceKind: acquired.sourceKind,
+            sourceReference: acquired.sourceReference,
+            provider: acquired.provider,
+            provenance: asset.source.provenance,
+            declaredLicense: asset.source.license,
+            licenseVerification,
+            rawContentSha256: acquired.sha256,
+            importContextHash,
+            byteLength: acquired.byteLength,
+            detectedContentKind: acquired.detectedContentKind,
+            cacheDecision,
+            providerCost: acquired.providerCost,
+            staged: true,
+            stagingAction:
+              asset.source.kind === "reuse_existing" && staged.action === "unchanged_identical"
+                ? "reused_in_place"
+                : staged.action,
+            imported: false,
+            unityGuid: null,
+            unityMetaPath: null,
+            status: "NOT_VERIFIED",
+            errorCode: null,
+            errorMessage: null,
+            acquiredAtUtc: acquired.acquiredAtUtc
+          });
+        } catch (innerError) {
+          if (
+            asset.source.kind === "script_api" &&
+            cacheDecision !== "hit" &&
+            !scriptApiUsageRecorded &&
+            this.#deps.usageRecorder !== undefined
+          ) {
+            const innerErr =
+              innerError instanceof AssetPipelineError
+                ? innerError
+                : new AssetPipelineError(
+                    "ASSET_STAGING_FAILED",
+                    "FAIL",
+                    innerError instanceof Error ? innerError.message : "Asset processing error.",
+                    { details: { assetId: asset.id, targetPath: asset.target_path } }
+                  );
+            const measuredDurationMs =
+              scriptApiAttemptStartedAt !== null
+                ? Math.max(0, Date.now() - scriptApiAttemptStartedAt)
+                : null;
+            const isCancelled = Boolean(input.abortSignal?.aborted);
+            const executionStatus = isCancelled
+              ? "cancelled"
+              : innerErr.code === "ASSET_PROVIDER_UNAVAILABLE" && innerErr.status === "BLOCKED"
+                ? "blocked"
+                : innerErr.code === "ASSET_SSRF_BLOCKED" ||
+                    innerErr.code === "ASSET_LICENSE_METADATA_MISSING" ||
+                    innerErr.code === "ASSET_PATH_OUT_OF_SCOPE" ||
+                    innerErr.code === "ASSET_SPEC_NOT_APPROVED" ||
+                    innerErr.code === "ASSET_LEASE_LOST" ||
+                    innerErr.code === "ASSET_MANIFEST_INVALID" ||
+                    innerErr.code === "ASSET_CONFIG_INVALID"
+                  ? "policy_rejected"
+                  : innerErr.status === "BLOCKED"
+                    ? "failed_non_billable"
+                    : innerErr.code === "ASSET_DOWNLOAD_FAILED" ||
+                        innerErr.code === "ASSET_RATE_LIMITED"
+                      ? "failed_billable"
+                      : "unknown_billing";
+            scriptApiUsageRecorded = true;
             try {
               await this.#deps.usageRecorder.recordAssetApiUsage({
                 projectId: input.projectId,
@@ -660,108 +851,24 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
                 attemptId: input.attemptId,
                 assetId: asset.id,
                 provider:
-                  acquired.providerCost?.billedProvider ??
-                  acquired.provider ??
+                  acquired?.providerCost?.billedProvider ??
+                  acquired?.provider ??
                   asset.source.provider ??
                   "script_api",
                 toolName: "asset_pipeline.script_api",
-                executionStatus: "succeeded",
-                estimatedCostUsd: acquired.providerCost?.reportedUsd ?? null,
-                durationMs: Math.max(0, Date.now() - scriptApiAttemptStartedAt),
-                idempotencyKey: `asset_api:${input.attemptId}:${asset.id}:${acquired.sha256.slice(0, 12)}`
+                executionStatus,
+                estimatedCostUsd: acquired?.providerCost?.reportedUsd ?? null,
+                durationMs: measuredDurationMs,
+                idempotencyKey: scriptApiIdempotencyKey
               });
             } catch (usageErr) {
               recoveryHints.push(
-                `Warning: failed to persist asset_api usage telemetry for "${asset.id}": ${usageErr instanceof Error ? usageErr.message : "unknown error"}`
+                `Warning: failed to persist failed asset_api usage telemetry for "${asset.id}": ${usageErr instanceof Error ? usageErr.message : "unknown error"}`
               );
             }
           }
-
-          if (this.#cache !== undefined) {
-            await this.#cache.putVerifiedBlob({
-              bytes: acquired.bytes,
-              metadata: {
-                detectedContentKind: acquired.detectedContentKind,
-                sourceKind: acquired.sourceKind,
-                sourceReference: acquired.sourceReference,
-                provider: acquired.provider,
-                provenance: asset.source.provenance,
-                declaredLicense: asset.source.license
-              }
-            });
-          }
+          throw innerError;
         }
-
-        const dependencyHashes: Record<string, string> = {};
-        for (const depId of asset.depends_on) {
-          const depHash = resolvedHashesByAssetId.get(depId);
-          if (depHash !== undefined) {
-            dependencyHashes[depId] = depHash;
-          }
-        }
-
-        const importContextHash = computeAssetImportContextHash({
-          rawContentSha256: acquired.sha256,
-          specRevision: input.specRevision,
-          targetPath: asset.target_path,
-          importConfig: asset.import_config,
-          unityEditorVersion,
-          dependencyHashes,
-          ...(asset.generation_params !== undefined
-            ? { generationParams: asset.generation_params }
-            : {})
-        });
-
-        const staged = stageRawAssetIntoUnityProject({
-          projectMetadata,
-          assetId: asset.id,
-          targetPath: asset.target_path,
-          bytes: acquired.bytes,
-          expectedSha256: acquired.sha256,
-          taskScope: input.taskScope,
-          allowOverwriteExistingContent: allowOverwrite
-        });
-
-        resolvedHashesByAssetId.set(asset.id, acquired.sha256);
-        stagedAssetPaths.push(staged.unityAssetPath);
-        stagedImportSettings.push(mapImportConfigToUnitySetting(asset));
-        contextHashByAssetPath.set(staged.unityAssetPath.toLowerCase(), {
-          asset,
-          rawContentSha256: acquired.sha256,
-          contextHash: importContextHash,
-          dependencyHashes
-        });
-
-        outcomes.push({
-          assetId: asset.id,
-          assetType: asset.type,
-          targetPath: asset.target_path,
-          repoRelativeTargetPath: staged.repoRelativePath,
-          sourceKind: acquired.sourceKind,
-          sourceReference: acquired.sourceReference,
-          provider: acquired.provider,
-          provenance: asset.source.provenance,
-          declaredLicense: asset.source.license,
-          licenseVerification,
-          rawContentSha256: acquired.sha256,
-          importContextHash,
-          byteLength: acquired.byteLength,
-          detectedContentKind: acquired.detectedContentKind,
-          cacheDecision,
-          providerCost: acquired.providerCost,
-          staged: true,
-          stagingAction:
-            asset.source.kind === "reuse_existing" && staged.action === "unchanged_identical"
-              ? "reused_in_place"
-              : staged.action,
-          imported: false,
-          unityGuid: null,
-          unityMetaPath: null,
-          status: "NOT_VERIFIED",
-          errorCode: null,
-          errorMessage: null,
-          acquiredAtUtc: acquired.acquiredAtUtc
-        });
       } catch (error) {
         const err =
           error instanceof AssetPipelineError
@@ -777,44 +884,6 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
           firstFailureErrorCode = err.code;
           firstFailureStatus = err.status === "BLOCKED" ? "BLOCKED" : "FAIL";
           firstFailureMessage = err.message;
-        }
-
-        if (
-          asset.source.kind === "script_api" &&
-          cacheDecision !== "hit" &&
-          this.#deps.usageRecorder !== undefined
-        ) {
-          const isUnconfiguredBlock =
-            err.code === "ASSET_PROVIDER_UNAVAILABLE" && err.status === "BLOCKED";
-          const executionStatus = isUnconfiguredBlock
-            ? "blocked"
-            : err.status === "BLOCKED"
-              ? "failed_non_billable"
-              : "failed_billable";
-          try {
-            await this.#deps.usageRecorder.recordAssetApiUsage({
-              projectId: input.projectId,
-              featureRecordId: input.featureRecordId,
-              specRevisionId: input.specRevisionId,
-              taskId: input.taskId,
-              attemptId: input.attemptId,
-              assetId: asset.id,
-              provider:
-                acquired?.providerCost?.billedProvider ??
-                acquired?.provider ??
-                asset.source.provider ??
-                "script_api",
-              toolName: "asset_pipeline.script_api",
-              executionStatus,
-              estimatedCostUsd: acquired?.providerCost?.reportedUsd ?? null,
-              durationMs: 0,
-              idempotencyKey: `asset_api:${input.attemptId}:${asset.id}:${executionStatus}:${err.code}`
-            });
-          } catch (usageErr) {
-            recoveryHints.push(
-              `Warning: failed to persist failed asset_api usage telemetry for "${asset.id}": ${usageErr instanceof Error ? usageErr.message : "unknown error"}`
-            );
-          }
         }
 
         outcomes.push({

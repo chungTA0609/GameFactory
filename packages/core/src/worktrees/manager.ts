@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -11,6 +12,7 @@ import { hostname } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import type {
   FactoryRepositories,
+  SqlExecutor,
   TransactionalDatabase
 } from "../repositories/index.js";
 import {
@@ -56,6 +58,14 @@ import type {
 
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
+const AUTHORIZED_WORKTREE_SLOT_IDS: ReadonlySet<string> = new Set(["slot-1", "slot-2"]);
+
+function slotInitAdvisoryLockKey(projectId: string, slotId: string): string {
+  const digest = createHash("sha256")
+    .update(`factory:worktree_slot_init:${projectId}:${slotId}`, "utf8")
+    .digest();
+  return digest.readBigInt64BE(0).toString();
+}
 
 function pathsEqual(a: string, b: string): boolean {
   const normA = resolve(a).replaceAll("/", "\\").replace(/\\+$/, "");
@@ -193,10 +203,10 @@ export class FixedWorktreeManager {
     }
   ) {
     const slotId = (config.slotId ?? MVP_DEFAULT_SLOT_ID).trim();
-    if (slotId !== MVP_DEFAULT_SLOT_ID) {
+    if (!AUTHORIZED_WORKTREE_SLOT_IDS.has(slotId)) {
       throw new WorktreeError(
         "WT_INVALID_SLOT",
-        `MVP FixedWorktreeManager manages only persistent slot "${MVP_DEFAULT_SLOT_ID}" (concurrency=1); received "${slotId}". Multi-slot parallelism is deferred to FCT-P3-01.`,
+        `FixedWorktreeManager supports only authorized persistent slots "slot-1" or "slot-2" (default "slot-1"); received "${slotId}".`,
         { slotId }
       );
     }
@@ -462,10 +472,15 @@ export class FixedWorktreeManager {
     }
   }
 
-  async #assertNoHoldingLeases(projectId: string, operation: string): Promise<void> {
+  async #assertNoHoldingLeases(
+    projectId: string,
+    operation: string,
+    executor?: SqlExecutor
+  ): Promise<void> {
     const holding = await this.#repos.telemetryLeases.listHoldingLeases(
       projectId,
-      DEFAULT_SLOT_RESOURCE_TYPE
+      DEFAULT_SLOT_RESOURCE_TYPE,
+      executor
     );
     const slotLeases = holding.filter(
       (lease) => lease.slotId === this.slotId || lease.resourceKey === this.slotId
@@ -546,44 +561,69 @@ export class FixedWorktreeManager {
   }
 
   /**
-   * Initializes the single persistent MVP worktree (`slot-1`) if not yet registered.
-   * Never destroys an existing Unity `Library/` directory.
+   * Initializes the persistent worktree slot if not yet registered.
+   * Uses a PostgreSQL transaction-scoped advisory lock per `(projectId, slotId)` so
+   * competing processes cannot initialize the same slot simultaneously, preserves
+   * dirty/existing worktrees and Unity `Library/`, and never bypasses `WT_ACTIVE_LEASE_BLOCKS_OP`.
    */
   public async ensureSlotInitialized(
     input: EnsureSlotInitializedInput
   ): Promise<WorktreeSlotInspection> {
-    await this.#assertNoActiveUnity("ensureSlotInitialized");
-    await this.#assertNoHoldingLeases(input.projectId, "ensureSlotInitialized");
+    await this.#db.withTransaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
+        slotInitAdvisoryLockKey(input.projectId, this.slotId)
+      ]);
 
-    const existing = await this.#findRegisteredSlotEntry();
-    if (existing !== undefined) {
-      return this.inspectSlot(input.projectId);
-    }
+      await this.#assertNoActiveUnity("ensureSlotInitialized");
+      await this.#assertNoHoldingLeases(input.projectId, "ensureSlotInitialized", tx);
 
-    if (existsSync(this.worktreePath)) {
-      throw new WorktreeError(
-        "WT_OWNERSHIP_UNCERTAIN",
-        `Path "${this.worktreePath}" exists on disk but is not registered as a Git worktree. Refusing to overwrite.`,
-        { slotId: this.slotId, worktreePath: this.worktreePath }
-      );
-    }
-
-    mkdirSync(this.#config.worktreesRoot, { recursive: true });
-    const startRef = input.initialBranch ?? this.#config.baseBranch;
-    await this.#gitOrThrow(
-      ["worktree", "add", "--detach", this.worktreePath, startRef],
-      this.#config.repoRoot
-    );
-
-    await this.#repos.telemetryLeases.appendAuditEvent({
-      projectId: input.projectId,
-      eventType: "worktree.slot_initialized",
-      actor: input.actor,
-      payload: {
-        slot_id: this.slotId,
-        worktree_path: this.worktreePath,
-        start_ref: startRef
+      const existing = await this.#findRegisteredSlotEntry();
+      if (existing !== undefined) {
+        if (pathsEqual(existing.worktreePath, this.#config.repoRoot)) {
+          throw new WorktreeError(
+            "WT_NOT_ISOLATED_WORKTREE",
+            `Registered slot "${this.slotId}" points to primary repository root "${this.#config.repoRoot}".`,
+            { slotId: this.slotId, worktreePath: this.worktreePath }
+          );
+        }
+        if (!existsSync(this.worktreePath)) {
+          throw new WorktreeError(
+            "WT_OWNERSHIP_UNCERTAIN",
+            `Slot "${this.slotId}" is registered in Git but missing on disk at "${this.worktreePath}".`,
+            { slotId: this.slotId, worktreePath: this.worktreePath }
+          );
+        }
+        return;
       }
+
+      if (existsSync(this.worktreePath)) {
+        throw new WorktreeError(
+          "WT_OWNERSHIP_UNCERTAIN",
+          `Path "${this.worktreePath}" exists on disk but is not registered as a Git worktree. Refusing to overwrite.`,
+          { slotId: this.slotId, worktreePath: this.worktreePath }
+        );
+      }
+
+      mkdirSync(this.#config.worktreesRoot, { recursive: true });
+      const startRef = input.initialBranch ?? this.#config.baseBranch;
+      await this.#gitOrThrow(
+        ["worktree", "add", "--detach", this.worktreePath, startRef],
+        this.#config.repoRoot
+      );
+
+      await this.#repos.telemetryLeases.appendAuditEvent(
+        {
+          projectId: input.projectId,
+          eventType: "worktree.slot_initialized",
+          actor: input.actor,
+          payload: {
+            slot_id: this.slotId,
+            worktree_path: this.worktreePath,
+            start_ref: startRef
+          }
+        },
+        tx
+      );
     });
 
     return this.inspectSlot(input.projectId);

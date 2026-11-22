@@ -335,7 +335,10 @@ export class AuditUsageLeaseRepository {
     const resourceKey = input.resourceKey.trim();
     const slotId = (input.slotId ?? resourceKey).trim();
     const holderId = input.holderId.trim();
-    const lockKey = leaseAdvisoryLockKey(input.projectId, input.resourceType, resourceKey);
+    // Lock by (projectId, resourceType, slotId) so legacy unscoped keys ("slot-1") and
+    // current scoped keys ("<projectId>:slot-1") share one serialization boundary and preserve
+    // strictly monotonic fencing tokens across key-format transitions (FRR-006).
+    const lockKey = leaseAdvisoryLockKey(input.projectId, input.resourceType, slotId);
 
     return this.#runInTx(executor, async (tx) => {
       await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [lockKey]);
@@ -344,9 +347,11 @@ export class AuditUsageLeaseRepository {
         `
         SELECT COALESCE(MAX(fencing_token), 0) + 1 AS next_token
         FROM resource_leases
-        WHERE project_id = $1 AND resource_type = $2 AND resource_key = $3
+        WHERE project_id = $1
+          AND resource_type = $2
+          AND (slot_id = $3 OR resource_key = $3 OR resource_key = $4)
         `,
-        [input.projectId, input.resourceType, resourceKey]
+        [input.projectId, input.resourceType, slotId, resourceKey]
       );
       const fencingToken = Number(nextTokenResult.rows[0]?.next_token ?? 1);
 

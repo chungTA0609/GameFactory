@@ -292,6 +292,15 @@ export interface AssetPipelineConfig {
   readonly deniedScopePrefixes?: readonly string[];
 }
 
+export type AssetApiUsageExecutionStatus =
+  | "succeeded"
+  | "failed_billable"
+  | "failed_non_billable"
+  | "policy_rejected"
+  | "cancelled"
+  | "unknown_billing"
+  | "blocked";
+
 export interface AssetApiUsageRecordInput {
   readonly projectId: string;
   readonly featureRecordId: string;
@@ -301,9 +310,11 @@ export interface AssetApiUsageRecordInput {
   readonly assetId: string;
   readonly provider: string;
   readonly toolName: string;
-  readonly executionStatus: "succeeded" | "failed_billable" | "failed_non_billable" | "blocked";
+  readonly executionStatus: AssetApiUsageExecutionStatus;
   readonly estimatedCostUsd: number | null;
-  readonly durationMs: number;
+  /** Measured elapsed time in ms around the API attempt, or null when unmeasured. */
+  readonly durationMs: number | null;
+  readonly providerOperationId?: string | null;
   readonly idempotencyKey: string;
 }
 

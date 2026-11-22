@@ -1,16 +1,20 @@
 # FCT-P1-10 — First Unity Vertical Slice: Manual Verification & Human Review Guide
 
-**Feature ID:** `item-selection-state`  
-**Spec Revision:** `rev-0001` (`approval_status: draft` — **NOT self-approved**)  
+**Feature ID:** `item-selection-state`
+**Recommended Draft Spec Revision:** `rev-0002` (`samples/item-selection-slice/spec-rev-0002/`, `approval_status: draft` — **NOT self-approved**)
+**Canonical `rev-0002` Snapshot Hash:** `53d3f569396271ad234a03a68ae2bcb319a1b8cb931eaf4bf986459bf1e75aa0`
+**Preserved Original Draft Revision:** `rev-0001` (`samples/item-selection-slice/spec/`, kept untouched to preserve immutable snapshot history; `rev-0002` adds `Assets/Scenes/**` to `TASK-SCENE-001` scope for `FactoryBuilder.BuildScene`)
 **Review Gate Mode:** `per_task`
 
 ## 1. Included Vertical Slice Artifacts
 
-- **Draft Specification Bundle (P0-03 schema-validated, awaiting explicit human approval):**
-  - `samples/item-selection-slice/spec/GDD.md`
-  - `samples/item-selection-slice/spec/TECH_SPEC.md`
-  - `samples/item-selection-slice/spec/ASSET_MANIFEST.json`
-  - `samples/item-selection-slice/spec/TASKS.json`
+- **Recommended Draft Specification Bundle (`rev-0002`, P0-03 schema-validated, awaiting explicit human approval):**
+  - `samples/item-selection-slice/spec-rev-0002/GDD.md` (SHA-256 `f4fda40cbb663d93081be85e646f73381121e388ccdaee10d2a8582204473f4a`)
+  - `samples/item-selection-slice/spec-rev-0002/TECH_SPEC.md` (SHA-256 `e02e515de23b91a896233f8aa8639a7ab52a19ee0ccc5ae29de3ac7d7c3877ca`)
+  - `samples/item-selection-slice/spec-rev-0002/ASSET_MANIFEST.json` (canonical SHA-256 `a242e6ee21f755f455de8f421c279d354908e0349258fe473f4666e72a6e91ae`)
+  - `samples/item-selection-slice/spec-rev-0002/TASKS.json` (canonical SHA-256 `551f9a2d9187bf22562578cd956060f56022a787d702e4a288937c9fdd1b755a`)
+- **Preserved Original Draft Bundle (`rev-0001`, untouched):**
+  - `samples/item-selection-slice/spec/{GDD.md,TECH_SPEC.md,ASSET_MANIFEST.json,TASKS.json}`
 - **Raw Local Asset (0-LLM Asset Pipeline input; NO manually written `.meta`):**
   - `unity/Assets/Art/ItemSelection/item_icon.png` (SHA-256 `c414cd0e204de974f73753c7e28d7638e7b3691bb8b1a2bab6b25bb7fed7ce77`)
 - **Minimal Unity C# Gameplay Scripts (`.cs` only; NO manually written `.unity` or `.prefab` YAML):**

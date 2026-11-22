@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   DETERMINISTIC_HANDLERS,
   LLM_HANDLERS,
@@ -16,7 +15,11 @@ import { WorkflowEngine } from "../workflow/engine.js";
 import { assertValidReviewGateMode } from "../workflow/state-machine.js";
 import { evaluateDagSchedule } from "./dag-evaluator.js";
 import { SchedulerError } from "./errors.js";
-import { ResourceLeaseManager, toLeaseClaimToken } from "./leases.js";
+import {
+  globalConcurrencyAdvisoryLockKey,
+  ResourceLeaseManager,
+  toLeaseClaimToken
+} from "./leases.js";
 import {
   DEFAULT_SLOT_RESOURCE_TYPE,
   MAX_ALLOWED_SLOTS,
@@ -36,13 +39,6 @@ const ALL_KNOWN_TASK_HANDLERS: ReadonlySet<string> = new Set([
   ...DETERMINISTIC_HANDLERS,
   ...LLM_HANDLERS
 ]);
-
-function globalConcurrencyAdvisoryLockKey(resourceType: LeaseResourceType): string {
-  const digest = createHash("sha256")
-    .update(`game-factory:global-concurrency:${resourceType}`)
-    .digest();
-  return digest.readBigInt64BE(0).toString();
-}
 
 interface NormalizedHandlerFilter {
   readonly list: readonly TaskHandler[];
@@ -128,7 +124,7 @@ export class DagScheduler {
   readonly #workflow: WorkflowEngine;
   readonly #leaseManager: ResourceLeaseManager;
   readonly #slotIds: readonly string[];
-  readonly #globalMaxConcurrency: number | undefined;
+  readonly #globalMaxConcurrency: number;
   readonly #slotResourceType: LeaseResourceType;
   readonly #defaultLeaseTtlMs: number;
 
@@ -141,19 +137,18 @@ export class DagScheduler {
     this.#db = db;
     this.#repos = repos;
     this.#workflow = workflow;
-    this.#leaseManager = new ResourceLeaseManager(db, repos);
     this.#slotIds = resolveSlotIds(options);
-    if (options.globalMaxConcurrency !== undefined) {
-      if (!Number.isInteger(options.globalMaxConcurrency) || options.globalMaxConcurrency < 1) {
-        throw new SchedulerError(
-          "SCH_INVALID_CONCURRENCY",
-          `Scheduler globalMaxConcurrency must be a positive integer (received ${String(options.globalMaxConcurrency)}).`
-        );
-      }
-      this.#globalMaxConcurrency = options.globalMaxConcurrency;
-    } else {
-      this.#globalMaxConcurrency = undefined;
+    const resolvedGlobalMax = options.globalMaxConcurrency ?? MVP_DEFAULT_CONCURRENCY;
+    if (!Number.isInteger(resolvedGlobalMax) || resolvedGlobalMax < 1) {
+      throw new SchedulerError(
+        "SCH_INVALID_CONCURRENCY",
+        `Scheduler globalMaxConcurrency must be a positive integer (received ${String(resolvedGlobalMax)}).`
+      );
     }
+    this.#globalMaxConcurrency = resolvedGlobalMax;
+    this.#leaseManager = new ResourceLeaseManager(db, repos, {
+      defaultGlobalMaxConcurrency: this.#globalMaxConcurrency
+    });
     this.#slotResourceType = options.slotResourceType ?? DEFAULT_SLOT_RESOURCE_TYPE;
 
     const ttl = options.defaultLeaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
@@ -438,25 +433,23 @@ export class DagScheduler {
     const activeLeases = holdingLeases.filter((lease) => lease.status === "active");
     const blockedLeases = holdingLeases.filter((lease) => lease.status === "recovery_blocked");
 
-    if (this.#globalMaxConcurrency !== undefined) {
-      const globalHolding = await this.#repos.telemetryLeases.listAllHoldingLeases(
-        this.#slotResourceType
-      );
-      if (globalHolding.length >= this.#globalMaxConcurrency) {
-        return {
-          status: "slots_busy",
-          reason: `Global concurrency ceiling reached across projects (${globalHolding.length}/${this.#globalMaxConcurrency} holding ${this.#slotResourceType} leases).`,
-          activeLeases: globalHolding.filter((lease) => lease.status === "active"),
-          promotedTaskIds: promotion.promotedTaskIds,
-          evaluation
-        };
-      }
+    const globalHolding = await this.#repos.telemetryLeases.listAllHoldingLeases(
+      this.#slotResourceType
+    );
+    if (globalHolding.length >= this.#globalMaxConcurrency) {
+      return {
+        status: "slots_busy",
+        reason: `Global concurrency ceiling reached across projects (${globalHolding.length}/${this.#globalMaxConcurrency} holding ${this.#slotResourceType} leases).`,
+        activeLeases: globalHolding.filter((lease) => lease.status === "active"),
+        promotedTaskIds: promotion.promotedTaskIds,
+        evaluation
+      };
     }
 
     const heldSlotIds = new Set(holdingLeases.map((lease) => lease.slotId));
-    const freeSlotId = this.#slotIds.find((slotId) => !heldSlotIds.has(slotId));
+    const hasInitialFreeSlot = this.#slotIds.some((slotId) => !heldSlotIds.has(slotId));
 
-    if (freeSlotId === undefined) {
+    if (!hasInitialFreeSlot) {
       if (blockedLeases.length > 0) {
         return {
           status: "blocked_for_recovery",
@@ -554,40 +547,46 @@ export class DagScheduler {
         readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
         readonly count: number;
       } | null = null;
+      let projectSlotsExhausted: {
+        readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+        readonly blockedLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+      } | null = null;
 
       for (const candidateTask of eligibleReadyTasks) {
         const claimed = await this.#db.withTransaction(async (tx) => {
-          // Enforce atomic cross-project global concurrency ceiling via pg_advisory_xact_lock (FCR-004).
-          if (this.#globalMaxConcurrency !== undefined) {
-            await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
-              globalConcurrencyAdvisoryLockKey(this.#slotResourceType)
-            ]);
-            const globalHoldingInTx = await this.#repos.telemetryLeases.listAllHoldingLeases(
-              this.#slotResourceType,
-              tx
-            );
-            if (globalHoldingInTx.length >= this.#globalMaxConcurrency) {
-              globalCeilingBlocked = {
-                activeLeases: globalHoldingInTx.filter((lease) => lease.status === "active"),
-                count: globalHoldingInTx.length
-              };
-              return undefined;
-            }
+          // Enforce mandatory atomic cross-project global concurrency admission via
+          // pg_advisory_xact_lock regardless of caller options (FRR-006).
+          await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
+            globalConcurrencyAdvisoryLockKey(this.#slotResourceType)
+          ]);
+          const globalHoldingInTx = await this.#repos.telemetryLeases.listAllHoldingLeases(
+            this.#slotResourceType,
+            tx
+          );
+          if (globalHoldingInTx.length >= this.#globalMaxConcurrency) {
+            globalCeilingBlocked = {
+              activeLeases: globalHoldingInTx.filter((lease) => lease.status === "active"),
+              count: globalHoldingInTx.length
+            };
+            return undefined;
           }
 
-          // Re-verify per-project slot availability inside the claim transaction to prevent
-          // legacy unscoped and new scoped keys from double-holding the same (projectId, slotId).
+          // Re-compute and deterministically select the first available slot INSIDE the
+          // protected transaction so two concurrent schedulers on a 2-slot project claim
+          // slot-1 and slot-2 cleanly without colliding on slot-1 (FRR-006).
           const projectHoldingInTx = await this.#repos.telemetryLeases.listHoldingLeases(
             input.projectId,
             this.#slotResourceType,
             tx
           );
-          if (projectHoldingInTx.some((lease) => lease.slotId === freeSlotId)) {
-            throw new SchedulerError(
-              "SCH_SLOT_CONFLICT",
-              `Slot "${freeSlotId}" (${this.#slotResourceType}) is already held for project "${input.projectId}".`,
-              { projectId: input.projectId, slotId: freeSlotId, taskId: candidateTask.id }
-            );
+          const heldInTx = new Set(projectHoldingInTx.map((lease) => lease.slotId));
+          const chosenSlotId = this.#slotIds.find((slotId) => !heldInTx.has(slotId));
+          if (chosenSlotId === undefined) {
+            projectSlotsExhausted = {
+              activeLeases: projectHoldingInTx.filter((lease) => lease.status === "active"),
+              blockedLeases: projectHoldingInTx.filter((lease) => lease.status === "recovery_blocked")
+            };
+            return undefined;
           }
 
           // Re-verify exact human approval, non-rejection, and active revision inside the
@@ -643,7 +642,7 @@ export class DagScheduler {
           const acquired = await this.#leaseManager.acquireSlotLease(
             {
               projectId: input.projectId,
-              slotId: freeSlotId,
+              slotId: chosenSlotId,
               resourceType: this.#slotResourceType,
               holderId: input.holderId,
               taskId: candidateTask.id,
@@ -651,7 +650,9 @@ export class DagScheduler {
               ttlMs: leaseTtlMs,
               ownerPid: input.ownerPid ?? null,
               ownerHostname: input.ownerHostname ?? null,
-              actor: input.actor
+              actor: input.actor,
+              globalMaxConcurrency: this.#globalMaxConcurrency,
+              globalCapacityVerifiedInTx: true
             },
             tx
           );
@@ -669,7 +670,7 @@ export class DagScheduler {
                 task_key: candidateTask.taskKey,
                 handler: lockedTask.handler,
                 allowed_handlers: handlerFilter?.list ?? null,
-                slot_id: freeSlotId,
+                slot_id: chosenSlotId,
                 lease_id: acquired.id,
                 fencing_token: acquired.fencingToken,
                 review_gate_mode: validated.reviewGateMode
@@ -698,6 +699,29 @@ export class DagScheduler {
               evaluation
             };
           }
+          if (projectSlotsExhausted !== null) {
+            const exhaustedInfo: {
+              readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+              readonly blockedLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+            } = projectSlotsExhausted;
+            if (exhaustedInfo.blockedLeases.length > 0) {
+              return {
+                status: "blocked_for_recovery",
+                reason:
+                  "All configured Unity Editor/worktree slots are blocked pending crash/expiry recovery or operator clearance.",
+                blockedLeases: exhaustedInfo.blockedLeases,
+                activeLeases: exhaustedInfo.activeLeases,
+                evaluation
+              };
+            }
+            return {
+              status: "slots_busy",
+              reason: `All configured Unity Editor/worktree slots (${this.#slotIds.join(", ")}) currently hold active leases.`,
+              activeLeases: exhaustedInfo.activeLeases,
+              promotedTaskIds: promotion.promotedTaskIds,
+              evaluation
+            };
+          }
           continue;
         }
 
@@ -711,7 +735,7 @@ export class DagScheduler {
             projectId: input.projectId,
             featureRecordId: input.featureRecordId,
             gitBranch: validated.featureGitBranch,
-            slotId: freeSlotId,
+            slotId: claimed.lease.slotId,
             lease: claimToken
           },
           specRevision: input.expectedSpecRevision,
@@ -737,7 +761,7 @@ export class DagScheduler {
         );
         return {
           status: "slots_busy",
-          reason: `Slot "${freeSlotId}" was claimed concurrently by another scheduler poll.`,
+          reason: "Slot was claimed concurrently by another scheduler poll.",
           activeLeases: refreshed.filter((lease) => lease.status === "active"),
           promotedTaskIds: promotion.promotedTaskIds,
           evaluation

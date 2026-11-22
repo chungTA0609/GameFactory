@@ -305,6 +305,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "commit",
     "dry-run",
     "format",
+    "build-mode",
     "scene-job",
     "guardrails-policy",
     "guardrail-policy"
@@ -321,6 +322,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "commit",
     "dry-run",
     "format",
+    "build-mode",
     "scene-job",
     "guardrails-policy",
     "guardrail-policy"
@@ -337,6 +339,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "commit",
     "dry-run",
     "format",
+    "build-mode",
     "guardrails-policy",
     "guardrail-policy"
   ]),

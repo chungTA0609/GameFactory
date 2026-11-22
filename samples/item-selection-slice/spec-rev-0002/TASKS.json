@@ -1,0 +1,118 @@
+{
+  "schema_version": "1.0",
+  "feature_id": "item-selection-state",
+  "spec_revision": "rev-0002",
+  "review_gate_mode": "per_task",
+  "tasks": [
+    {
+      "id": "TASK-ASSET-001",
+      "title": "Import item selection icon sprite via Zero-LLM Asset Pipeline",
+      "kind": "asset",
+      "complexity": "deterministic",
+      "handler": "asset_script",
+      "depends_on": [],
+      "scope": [
+        "Assets/Art/ItemSelection/**"
+      ],
+      "max_tokens": 0,
+      "max_turns": 0,
+      "compile_retries": 0,
+      "acceptance": [
+        "ASSET_ITEM_ICON_01 SHA-256 matches ASSET_MANIFEST.json.",
+        "FactoryBuilder.ImportAssets imports Assets/Art/ItemSelection/item_icon.png as sprite_2d and generates Unity .meta via AssetDatabase."
+      ],
+      "outputs": [
+        "Assets/Art/ItemSelection/item_icon.png"
+      ],
+      "priority": 10,
+      "milestone": false,
+      "end_of_feature": false,
+      "requires_human_review": true
+    },
+    {
+      "id": "TASK-CODE-001",
+      "title": "Implement core SelectableItem and ItemSelectionController scripts",
+      "kind": "code_scene",
+      "complexity": "core_complex",
+      "handler": "codex",
+      "depends_on": [
+        "TASK-ASSET-001"
+      ],
+      "scope": [
+        "Assets/Scripts/ItemSelection/SelectableItem.cs",
+        "Assets/Scripts/ItemSelection/ItemSelectionController.cs"
+      ],
+      "max_tokens": 12000,
+      "max_turns": 6,
+      "compile_retries": 2,
+      "acceptance": [
+        "SelectableItem toggles IsSelected state, emits SelectionChanged, and updates material tint color.",
+        "ItemSelectionController raycasts pointer clicks and toggles the hit SelectableItem.",
+        "Roslyn pre-check and Unity batchmode compilation pass with zero errors."
+      ],
+      "outputs": [
+        "Assets/Scripts/ItemSelection/SelectableItem.cs",
+        "Assets/Scripts/ItemSelection/ItemSelectionController.cs"
+      ],
+      "priority": 20,
+      "milestone": false,
+      "end_of_feature": false,
+      "requires_human_review": true
+    },
+    {
+      "id": "TASK-CODE-002",
+      "title": "Implement single-file ItemInteractionLabel display state formatter",
+      "kind": "code_scene",
+      "complexity": "small_local",
+      "handler": "antigravity",
+      "depends_on": [
+        "TASK-CODE-001"
+      ],
+      "scope": [
+        "Assets/Scripts/ItemSelection/ItemInteractionLabel.cs"
+      ],
+      "max_tokens": 4000,
+      "max_turns": 3,
+      "compile_retries": 1,
+      "acceptance": [
+        "ItemInteractionLabel displays 'Item State: Idle' when unselected and 'Item State: Selected' when selected.",
+        "Localized single-file edit stays strictly within Assets/Scripts/ItemSelection/ItemInteractionLabel.cs."
+      ],
+      "outputs": [
+        "Assets/Scripts/ItemSelection/ItemInteractionLabel.cs"
+      ],
+      "priority": 30,
+      "milestone": false,
+      "end_of_feature": false,
+      "requires_human_review": true
+    },
+    {
+      "id": "TASK-SCENE-001",
+      "title": "Assemble ItemSelectionSlice scene through Unity Editor Builder for human gameplay review",
+      "kind": "code_scene",
+      "complexity": "core_complex",
+      "handler": "codex",
+      "depends_on": [
+        "TASK-CODE-002"
+      ],
+      "scope": [
+        "Assets/Editor/ItemSelection/**",
+        "Assets/Scenes/**"
+      ],
+      "max_tokens": 12000,
+      "max_turns": 6,
+      "compile_retries": 2,
+      "acceptance": [
+        "Scene build helper/config under Assets/Editor/ItemSelection/ invokes FactoryBuilder.BuildSceneFromJson via Unity Editor APIs (no direct .unity YAML edits).",
+        "Human reviewer can open the generated Assets/Scenes/ItemSelectionSlice.unity (authorized via trusted Unity provenance receipt under Assets/Scenes/**) in Unity Play Mode, click the selectable cube, and observe the selection tint and interaction label update."
+      ],
+      "outputs": [
+        "Assets/Editor/ItemSelection/ItemSelectionSceneBuilderConfig.cs"
+      ],
+      "priority": 40,
+      "milestone": true,
+      "end_of_feature": true,
+      "requires_human_review": true
+    }
+  ]
+}

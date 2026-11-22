@@ -731,6 +731,18 @@ export class StatelessCodeSceneWorker {
         summary: staticCheckResult.summary
       });
 
+      const allowCommit = input.commitChanges !== false;
+      if (!allowCommit) {
+        return await failAndResolveInDb({
+          fromState: "Static Check",
+          failureCategory: "guardrail_violation",
+          failureReason: `Static Check PASSED for "${task.taskKey}", but guarded Git commit was not authorized (pass --commit to commit verified changes and enter Human Review).`,
+          errorCode: "WKR_COMMIT_FAILED",
+          staticCheckStatus: "blocked",
+          stateHealthy: false
+        });
+      }
+
       let guardedCommit;
       try {
         guardedCommit = await this.#deps.commitPolicy.commitAuthorizedTaskChanges({

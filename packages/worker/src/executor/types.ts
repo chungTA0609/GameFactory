@@ -102,6 +102,12 @@ export interface ExecuteClaimedCodeSceneTaskInput {
   readonly unityBuilderStep?: AuthorizedUnityBuilderStep;
   /** Whether authoritative Unity batchmode compilation is required (defaults to true). */
   readonly requireUnityCompile?: boolean;
+  /**
+   * Whether guarded Git commit after Static Check PASS is authorized (defaults to true for
+   * direct worker calls; CLI composition explicitly threads `--commit` so omission never
+   * performs an implicit commit or advances a task without a committed SHA).
+   */
+  readonly commitChanges?: boolean;
   /** Lease renewal TTL in ms for heartbeat (defaults to 300_000). */
   readonly leaseHeartbeatTtlMs?: number;
   readonly ownerPid?: number | null;

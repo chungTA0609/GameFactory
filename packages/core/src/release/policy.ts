@@ -289,13 +289,48 @@ export function evaluatePublishingGate(
     pub.signedArtifactId !== input.signedArtifactId ||
     pub.signedArtifactSha256.toLowerCase() !== input.actualSignedArtifactSha256.toLowerCase() ||
     pub.storeTarget !== input.storeTarget ||
-    pub.releaseChannel !== input.releaseChannel
+    pub.releaseChannel !== input.releaseChannel ||
+    pub.projectId !== input.releaseApproval.projectId ||
+    pub.featureRecordId !== input.releaseApproval.featureRecordId ||
+    pub.specRevisionId !== input.releaseApproval.specRevisionId ||
+    input.releaseApproval.releaseChannel !== input.releaseChannel
   ) {
     return {
       allowed: false,
       status: "BLOCKED",
       errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
-      reason: `Publish approval "${pub.id}" does not match signed artifact, SHA-256, store target, or release channel.`
+      reason: `Publish approval "${pub.id}" does not match release approval, signed artifact, SHA-256, store target, or release channel.`
+    };
+  }
+
+  // Enforce verifiable PASS signing-event chain linking release approval -> source artifact -> signed artifact -> channel (FRR-004).
+  const signingEvent = input.signingEvent;
+  if (signingEvent === undefined || signingEvent.status !== "PASS") {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+      reason:
+        "Publishing requires an authoritative PASS SigningEventRecord proving signedArtifactId was produced from the approved release artifact for the requested release channel."
+    };
+  }
+
+  if (
+    signingEvent.projectId !== input.releaseApproval.projectId ||
+    signingEvent.featureRecordId !== input.releaseApproval.featureRecordId ||
+    signingEvent.specRevisionId !== input.releaseApproval.specRevisionId ||
+    signingEvent.releaseApprovalId !== input.releaseApproval.id ||
+    signingEvent.sourceArtifactId !== input.releaseApproval.artifactId ||
+    signingEvent.signedArtifactId !== input.signedArtifactId ||
+    signingEvent.signedArtifactSha256?.toLowerCase() !==
+      input.actualSignedArtifactSha256.toLowerCase() ||
+    signingEvent.releaseChannel !== input.releaseChannel
+  ) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: "REL_APPROVAL_ARTIFACT_MISMATCH",
+      reason: `Signing event "${signingEvent.id}" does not bind release approval "${input.releaseApproval.id}" to signed artifact "${input.signedArtifactId}" on channel "${input.releaseChannel}".`
     };
   }
 

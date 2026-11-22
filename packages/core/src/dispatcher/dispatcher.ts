@@ -35,6 +35,29 @@ export class RuleBasedTaskDispatcher {
   public async dispatchNextTask(
     input: DispatchFeatureCycleInput
   ): Promise<DispatchCycleResult> {
+    // 1. Verify human spec revision approval before any pre-dispatch slot preparation
+    //    or scheduler claim side effects (ADR-11 / FRR-002).
+    await this.#deps.workflow.assertSpecRevisionApproved(
+      input.specRevisionId,
+      input.expectedSpecRevision,
+      input.expectedSnapshotHash,
+      undefined,
+      {
+        expectedProjectId: input.projectId,
+        expectedFeatureRecordId: input.featureRecordId
+      }
+    );
+
+    // 2. Safely prepare persistent worktree slots BEFORE acquiring an active task lease
+    //    so all 4 routes (asset_script, ci_build, antigravity, codex) share one lifecycle
+    //    and never deadlock on WT_ACTIVE_LEASE_BLOCKS_OP.
+    if (this.#deps.prepareExecutionSlots !== undefined) {
+      await this.#deps.prepareExecutionSlots({
+        projectId: input.projectId,
+        actor: input.actor
+      });
+    }
+
     const scheduleResult = await this.#deps.scheduler.scheduleNextTask(input);
 
     if (scheduleResult.status === "idle") {

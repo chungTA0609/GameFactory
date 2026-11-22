@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   FactoryRepositories,
   LeaseResourceType,
@@ -42,6 +43,18 @@ export function formatScopedSlotLeaseKey(projectId: string, slotId: string): str
     : `${cleanProjectId}:${cleanSlotId}`;
 }
 
+/**
+ * Authoritative PostgreSQL advisory lock key for global cross-project concurrency
+ * admission per resource type. Shared by both `DagScheduler` and `ResourceLeaseManager`
+ * so no execution-lease acquisition path can bypass the global ceiling (FRR-006).
+ */
+export function globalConcurrencyAdvisoryLockKey(resourceType: LeaseResourceType): string {
+  const digest = createHash("sha256")
+    .update(`factory:global_concurrency:${resourceType}`, "utf8")
+    .digest();
+  return digest.readBigInt64BE(0).toString();
+}
+
 export interface AcquireSlotLeaseInput {
   readonly projectId: string;
   readonly slotId: string;
@@ -55,6 +68,17 @@ export interface AcquireSlotLeaseInput {
   readonly ownerPid?: number | null;
   readonly ownerHostname?: string | null;
   readonly actor: string;
+  /**
+   * Optional explicit global concurrency ceiling override (defaults to `ResourceLeaseManager`'s
+   * configured `defaultGlobalMaxConcurrency`, which defaults safely to `1`).
+   */
+  readonly globalMaxConcurrency?: number;
+  /**
+   * Internal flag set ONLY when the calling transaction already acquired
+   * `pg_advisory_xact_lock(globalConcurrencyAdvisoryLockKey(resourceType))` and verified
+   * global capacity (e.g., `DagScheduler.scheduleNextTask`).
+   */
+  readonly globalCapacityVerifiedInTx?: boolean;
 }
 
 export function toLeaseClaimToken(lease: ResourceLeaseRecord): LeaseClaimToken {
@@ -94,10 +118,23 @@ export function toLeaseClaimToken(lease: ResourceLeaseRecord): LeaseClaimToken {
 export class ResourceLeaseManager implements LeaseFencingGuard {
   readonly #db: TransactionalDatabase;
   readonly #repos: FactoryRepositories;
+  readonly #defaultGlobalMaxConcurrency: number;
 
-  public constructor(db: TransactionalDatabase, repos: FactoryRepositories) {
+  public constructor(
+    db: TransactionalDatabase,
+    repos: FactoryRepositories,
+    options: { readonly defaultGlobalMaxConcurrency?: number } = {}
+  ) {
     this.#db = db;
     this.#repos = repos;
+    const rawGlobal = options.defaultGlobalMaxConcurrency ?? 1;
+    if (!Number.isInteger(rawGlobal) || rawGlobal < 1) {
+      throw new SchedulerError(
+        "SCH_INVALID_INPUT",
+        `ResourceLeaseManager defaultGlobalMaxConcurrency must be an integer >= 1 (received ${String(rawGlobal)}).`
+      );
+    }
+    this.#defaultGlobalMaxConcurrency = rawGlobal;
   }
 
   public async acquireSlotLease(
@@ -110,6 +147,14 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
         slotId: input.slotId
       });
     }
+    const effectiveGlobalMax = input.globalMaxConcurrency ?? this.#defaultGlobalMaxConcurrency;
+    if (!Number.isInteger(effectiveGlobalMax) || effectiveGlobalMax < 1) {
+      throw new SchedulerError(
+        "SCH_INVALID_INPUT",
+        `globalMaxConcurrency must be an integer >= 1 (received ${String(effectiveGlobalMax)}).`,
+        { projectId: input.projectId, slotId: input.slotId }
+      );
+    }
     const resourceType = input.resourceType ?? DEFAULT_SLOT_RESOURCE_TYPE;
     const scopedResourceKey =
       input.resourceKey !== undefined && input.resourceKey.trim().length > 0
@@ -118,6 +163,23 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
 
     const run = async (tx: SqlExecutor): Promise<ResourceLeaseRecord> => {
       try {
+        if (input.globalCapacityVerifiedInTx !== true) {
+          await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
+            globalConcurrencyAdvisoryLockKey(resourceType)
+          ]);
+          const globalHolding = await this.#repos.telemetryLeases.listAllHoldingLeases(
+            resourceType,
+            tx
+          );
+          if (globalHolding.length >= effectiveGlobalMax) {
+            throw new SchedulerError(
+              "SCH_SLOT_CONFLICT",
+              `Global concurrency ceiling reached (${globalHolding.length}/${effectiveGlobalMax} holding ${resourceType} leases).`,
+              { projectId: input.projectId, slotId: input.slotId, taskId: input.taskId }
+            );
+          }
+        }
+
         const lease = await this.#repos.telemetryLeases.acquireLease(
           {
             projectId: input.projectId,

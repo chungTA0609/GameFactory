@@ -12,6 +12,7 @@ import {
   aggregateCostTelemetry,
   applyMigrations,
   createFactoryRepositories,
+  createMultiProjectCoordinatorFromFactoryConfig,
   createPostgresDatabaseFromConfig,
   DagScheduler,
   DEFAULT_GUARDRAIL_POLICY,
@@ -69,7 +70,11 @@ async function withControlPlaneDb<T>(
   const workflow = new WorkflowEngine(db, repos);
   const governance = new SpecRevisionGovernanceService(db, repos);
   const scheduler = new DagScheduler(db, repos, workflow, {
-    maxConcurrency: loaded.config.paths.mvpConcurrency
+    maxConcurrency: Math.min(
+      loaded.config.paths.mvpConcurrency,
+      loaded.config.multiProject.globalMaxConcurrency
+    ),
+    globalMaxConcurrency: loaded.config.multiProject.globalMaxConcurrency
   });
 
   try {
@@ -1429,6 +1434,7 @@ export async function handleCostsCommand(args: ParsedCliArgs): Promise<number> {
     let scopeLabel = `project:${project.projectKey}`;
     let usageRecords;
     let builds: Awaited<ReturnType<typeof repos.artifactsRelease.listBuildsByFeature>> = [];
+    let attempts: Awaited<ReturnType<typeof repos.tasks.listAttemptsByProject>> = [];
 
     if (featureId !== undefined) {
       const feature = await repos.projects.getFeatureByKey(project.id, featureId);
@@ -1438,9 +1444,12 @@ export async function handleCostsCommand(args: ParsedCliArgs): Promise<number> {
       featureRecordId = feature.id;
       scopeLabel = `feature:${project.projectKey}/${feature.featureId}`;
       usageRecords = await repos.telemetryLeases.listToolUsageByFeature(feature.id);
-      builds = await repos.artifactsRelease.listBuildsByFeature(feature.id).catch(() => []);
+      builds = await repos.artifactsRelease.listBuildsByFeature(feature.id);
+      attempts = await repos.tasks.listAttemptsByFeature(project.id, feature.id);
     } else {
       usageRecords = await repos.telemetryLeases.listToolUsageByProject(project.id);
+      builds = await repos.artifactsRelease.listBuildsByProject(project.id);
+      attempts = await repos.tasks.listAttemptsByProject(project.id);
     }
 
     const report = aggregateCostTelemetry({
@@ -1449,6 +1458,7 @@ export async function handleCostsCommand(args: ParsedCliArgs): Promise<number> {
       ...(featureRecordId !== undefined ? { featureRecordId } : {}),
       usageRecords,
       builds,
+      attempts,
       ...(pricingTable !== undefined ? { pricingTable } : {})
     });
 
@@ -1457,15 +1467,23 @@ export async function handleCostsCommand(args: ParsedCliArgs): Promise<number> {
         val === null
           ? "unknown"
           : `$${val.toFixed(6)}${est ? " (estimate)" : ""}${complete ? "" : " (incomplete)"}`;
+      const buildSummaryText =
+        report.buildInfra.recordCount === 0
+          ? "no recorded builds"
+          : `${fmtUsd(report.buildInfra.knownUsd, report.buildInfra.complete, report.buildInfra.isEstimate)} | durationMs=${report.buildInfra.totalMeasuredDurationMs} (android=${report.buildInfra.androidBuildCount}, ios=${report.buildInfra.iosBuildCount})`;
+      const retryCostText =
+        report.retryCost.retryKnownUsd !== null
+          ? `$${report.retryCost.retryKnownUsd.toFixed(6)}${report.retryCost.retryHasUnknownMetrics ? " (incomplete)" : ""}`
+          : "unknown";
       const lines = [
         `Cost & Telemetry Report — ${report.scopeLabel} (0 LLM tokens used for report)`,
         `  Pricing Table: ${report.pricingVersion ?? "none (provider-reported only)"} | Currency: ${report.currency}`,
         `  LLM Cost:         ${fmtUsd(report.llm.knownUsd, report.llm.complete, report.llm.isEstimate)} | records=${report.llm.recordCount} | knownTokens=${report.llm.knownTotalTokens} (unknownTokenRecords=${report.llm.recordsWithUnknownTokens})`,
-        `  Asset API Cost:   ${fmtUsd(report.assetApi.knownUsd, report.assetApi.complete, report.assetApi.isEstimate)} | calls=${report.assetApi.recordCount}`,
-        `  Build Infra Cost: ${fmtUsd(report.buildInfra.knownUsd, report.buildInfra.complete, report.buildInfra.isEstimate)} | durationMs=${report.buildInfra.totalMeasuredDurationMs} (android=${report.buildInfra.androidBuildCount}, ios=${report.buildInfra.iosBuildCount})`,
+        `  Asset API Cost:   ${fmtUsd(report.assetApi.knownUsd, report.assetApi.complete, report.assetApi.isEstimate)} | calls=${report.assetApi.recordCount} (failedBillable=${report.assetApi.failedBillableCount})`,
+        `  Build Infra Cost: ${buildSummaryText}`,
         `  Known Subtotal:   ${report.knownSubtotalUsd !== null ? `$${report.knownSubtotalUsd.toFixed(6)}` : "unknown"} | overallComplete=${String(report.overallComplete)}${report.missingCategories.length > 0 ? ` | missing=[${report.missingCategories.join(", ")}]` : ""}`,
         `  Prompt Cache:     observedRatio=${String(report.promptCache.observedCacheHitRatio)} | observedCached=${report.promptCache.observedCachedInputTokens}/${report.promptCache.observedInputTokens} | estSavingsUsd=${String(report.promptCache.estimatedCacheSavingsUsd)}`,
-        `  Retry Cost:       compileRetries=${report.retryCost.compileRetryRecords} | reworkRecords=${report.retryCost.reworkAttemptRecords} | retryKnownTokens=${report.retryCost.retryKnownTokens}`
+        `  Retry Cost:       initial=${report.retryCost.initialAttemptRecords} | compileRetries=${report.retryCost.compileRetryRecords} | reworkRecords=${report.retryCost.reworkAttemptRecords} | retryKnownTokens=${report.retryCost.retryKnownTokens} | retryCost=${retryCostText}`
       ];
       if (breakdown && report.llm.byProviderModel.length > 0) {
         lines.push("", "  LLM Provider/Model Breakdown:");
@@ -1538,10 +1556,49 @@ export async function handleSchedulerStatusCommand(args: ParsedCliArgs): Promise
   const asJson = getBooleanFlag(args, "json");
 
   return withControlPlaneDb(args, async ({ config, repos }) => {
+    const allDbProjects = await repos.projects.listProjects();
+    const dbProjectIdsByKey = new Map(
+      allDbProjects.map((p) => [p.projectKey.toLowerCase(), p.id] as const)
+    );
+    const coordinator = createMultiProjectCoordinatorFromFactoryConfig(config, dbProjectIdsByKey);
+
+    if (coordinator !== null) {
+      const snapshot = await coordinator.inspectGlobalConcurrency(repos);
+      const filteredProjects =
+        projectKey !== undefined
+          ? snapshot.projects.filter(
+              (p) => p.projectKey.toLowerCase() === projectKey.trim().toLowerCase()
+            )
+          : snapshot.projects;
+      const payload = {
+        ...snapshot,
+        llmTokensUsed: 0,
+        configuredMvpConcurrency: config.paths.mvpConcurrency,
+        multiProjectRegistryActive: true,
+        projects: filteredProjects
+      };
+      writeJsonOrText(asJson, payload, () => {
+        const lines = [
+          `Scheduler & Multi-Project Slot Status (0 LLM tokens, MultiProjectCoordinator active)`,
+          `  Global Max Concurrency:  ${payload.globalMaxConcurrency} (available=${payload.globalAvailableSlots})`,
+          `  Isolated Cache Verified: ${String(payload.isolatedCacheVerified)}`,
+          `  Registered Projects:     ${payload.projects.length}`,
+          `  Holding Slot Leases:     ${payload.totalHoldingLeases} (recovery_blocked=${payload.totalRecoveryBlockedLeases})`
+        ];
+        for (const p of payload.projects) {
+          lines.push(
+            `  - ${p.projectKey} (${p.projectId}): slots=${p.configuredSlotCount}, effectiveMax=${p.effectiveMaxConcurrency}, active=${p.activeLeaseCount}, recoveryBlocked=${p.recoveryBlockedCount}, available=[${p.availableSlotIds.join(", ") || "none"}]`
+          );
+        }
+        return lines.join("\n");
+      });
+      return 0;
+    }
+
     const projects =
       projectKey !== undefined
         ? (() => [projectKey])()
-        : (await repos.projects.listProjects()).map((p) => p.projectKey);
+        : allDbProjects.map((p) => p.projectKey);
 
     const resolvedProjects = [];
     for (const key of projects) {
@@ -1557,6 +1614,8 @@ export async function handleSchedulerStatusCommand(args: ParsedCliArgs): Promise
     const payload = {
       checkedAtUtc: new Date().toISOString(),
       llmTokensUsed: 0,
+      multiProjectRegistryActive: false,
+      globalMaxConcurrency: config.multiProject.globalMaxConcurrency,
       configuredMvpConcurrency: config.paths.mvpConcurrency,
       registeredProjectsCount: resolvedProjects.length,
       totalHoldingLeases: holdingLeases.length,
@@ -1583,6 +1642,7 @@ export async function handleSchedulerStatusCommand(args: ParsedCliArgs): Promise
     writeJsonOrText(asJson, payload, () => {
       const lines = [
         `Scheduler & Multi-Project Slot Status (0 LLM tokens)`,
+        `  Global Max Concurrency:     ${payload.globalMaxConcurrency}`,
         `  Configured MVP Concurrency: ${payload.configuredMvpConcurrency}`,
         `  Registered Projects:        ${payload.registeredProjectsCount}`,
         `  Holding Slot Leases:        ${payload.totalHoldingLeases} (recovery_blocked=${payload.recoveryBlockedLeases})`
@@ -1645,6 +1705,7 @@ async function executeDispatchedRunCommand(
   const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
   const sceneBuildJobPath = getStringFlag(args, "scene-job");
   const rawFormat = getStringFlag(args, "format");
+  const rawBuildMode = getStringFlag(args, "build-mode");
   const asJson = getBooleanFlag(args, "json");
 
   if (
@@ -1655,7 +1716,7 @@ async function executeDispatchedRunCommand(
     actor === undefined
   ) {
     process.stderr.write(
-      `Usage: factory ${mode.commandName} --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--commit] [--dry-run] [--format apk|aab] [--scene-job <json>] [--guardrails-policy <yaml>] [--json]\n`
+      `Usage: factory ${mode.commandName} --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--commit] [--dry-run] [--format apk|aab] [--build-mode development|release-unsigned] [--scene-job <json>] [--guardrails-policy <yaml>] [--json]\n`
     );
     return 1;
   }
@@ -1667,6 +1728,20 @@ async function executeDispatchedRunCommand(
       return 1;
     }
     androidOutputFormat = rawFormat;
+  }
+
+  let androidBuildMode: "development" | "release_unsigned" | undefined;
+  if (rawBuildMode !== undefined) {
+    if (rawBuildMode === "development") {
+      androidBuildMode = "development";
+    } else if (rawBuildMode === "release-unsigned" || rawBuildMode === "release_unsigned") {
+      androidBuildMode = "release_unsigned";
+    } else {
+      process.stderr.write(
+        'ERROR: --build-mode must be "development" or "release-unsigned" (production signing requires separate approval via `factory release sign`).\n'
+      );
+      return 1;
+    }
   }
 
   return withControlPlaneDb(args, async ({ config, db, repos, workflow }) => {
@@ -1698,6 +1773,7 @@ async function executeDispatchedRunCommand(
       commitChanges,
       dryRun,
       ...(androidOutputFormat !== undefined ? { androidOutputFormat } : {}),
+      ...(androidBuildMode !== undefined ? { androidBuildMode } : {}),
       ...(sceneBuildJobPath !== undefined ? { sceneBuildJobPath } : {})
     });
 

@@ -9,6 +9,7 @@ import type {
 import {
   AndroidReleaseSigner,
   BudgetRetryCoordinator,
+  createMultiProjectCoordinatorFromFactoryConfig,
   DagScheduler,
   DEFAULT_SLOT_RESOURCE_TYPE,
   EnvSecretStore,
@@ -37,6 +38,7 @@ import {
   type GuardrailPolicyConfig,
   type LeaseClaimToken,
   type LeaseHeartbeatHandle,
+  type MultiProjectCoordinator,
   type PostgresDatabase,
   type ProjectRecord,
   type StaticCheckStatus,
@@ -83,6 +85,8 @@ export interface CreateProductionRuntimeOptions {
   readonly commitChanges?: boolean;
   readonly dryRun?: boolean;
   readonly androidOutputFormat?: UnityAndroidOutputFormat;
+  /** Explicit build configuration mode for ci_build (defaults to "development"; production signing stays strictly gated by `factory release sign`). */
+  readonly androidBuildMode?: "development" | "release_unsigned";
   readonly sceneBuildJobPath?: string;
   readonly specLlmClient?: FeatureSpecLlmClient;
 }
@@ -90,6 +94,7 @@ export interface CreateProductionRuntimeOptions {
 export interface ProductionFactoryRuntime {
   readonly config: FactoryConfig;
   readonly project: ProjectRecord;
+  readonly multiProjectCoordinator: MultiProjectCoordinator | null;
   readonly unityProjectRelativePath: string;
   readonly guardrailPolicy: GuardrailPolicyConfig;
   readonly guardrailPolicySource: "explicit" | "env" | "discovered" | "default";
@@ -100,6 +105,8 @@ export interface ProductionFactoryRuntime {
   readonly leaseManager: ResourceLeaseManager;
   readonly scheduler: DagScheduler;
   readonly worktreeManager: FixedWorktreeManager | null;
+  readonly worktreeManagersBySlot: ReadonlyMap<string, FixedWorktreeManager>;
+  readonly prepareWorktreeSlots: (actor: string) => Promise<void>;
   readonly provenanceAuthority: TrustedUnityProvenanceAuthority;
   readonly guardrails: ScopeDiffGuardrails;
   readonly commitPolicy: GuardedCommitPolicy | null;
@@ -178,11 +185,24 @@ function parseSceneBuildJobFile(filePath: string): BuildSceneJobInput {
       ? (raw["buildScene"] as Record<string, unknown>)
       : raw;
 
-  const scenePath = typeof buildScene["scenePath"] === "string" ? buildScene["scenePath"] : "";
+  const scenePath = typeof buildScene["scenePath"] === "string" ? buildScene["scenePath"].trim() : "";
+  if (scenePath.length === 0) {
+    throw new Error(
+      `Invalid scene build job file "${resolved}": "scenePath" must be a non-empty Unity project-relative .unity path.`
+    );
+  }
   const allowOverwrite = buildScene["allowOverwrite"] === true;
-  const setupRaw = typeof buildScene["setup"] === "string" ? buildScene["setup"] : "empty";
-  const setup =
-    setupRaw === "default_camera_and_light" ? "default_camera_and_light" : "empty";
+  const setupRaw = buildScene["setup"];
+  let setup: "empty" | "default_camera_and_light";
+  if (setupRaw === undefined) {
+    setup = "empty";
+  } else if (setupRaw === "empty" || setupRaw === "default_camera_and_light") {
+    setup = setupRaw;
+  } else {
+    throw new Error(
+      `Invalid scene build job file "${resolved}": unsupported "setup" value ${JSON.stringify(setupRaw)}; expected "empty" or "default_camera_and_light".`
+    );
+  }
 
   if (Array.isArray(buildScene["objects"])) {
     return {
@@ -264,15 +284,6 @@ function parseSceneBuildJobFile(filePath: string): BuildSceneJobInput {
   };
 }
 
-function isTrustedUnityReceipt(value: unknown): value is TrustedUnityOperationReceipt {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as Record<string, unknown>)["receiptId"] === "string" &&
-    typeof (value as Record<string, unknown>)["signatureHex"] === "string"
-  );
-}
-
 /**
  * Production Composition Root (FCR-001):
  * Connects Control Plane (@game-factory/core), Unity CLI Adapter & Android/iOS Builders
@@ -287,41 +298,65 @@ export function createProductionFactoryRuntime(
   const env = options.env ?? process.env;
   const secretStores = options.secretStores ?? new SecretStoreRegistry([new EnvSecretStore(env)]);
 
+  const multiProjectCoordinator = createMultiProjectCoordinatorFromFactoryConfig(
+    config,
+    new Map([[project.projectKey.toLowerCase(), project.id]])
+  );
+  const managedProject =
+    multiProjectCoordinator !== null
+      ? multiProjectCoordinator.getProjectByKey(project.projectKey)
+      : null;
+
   let unityProjectRelativePath = "";
-  try {
-    unityProjectRelativePath = resolveUnityProjectRelativePath(
-      project.repoRoot,
-      project.unityProjectPath
-    );
-  } catch {
-    unityProjectRelativePath = "";
+  if (managedProject !== null) {
+    unityProjectRelativePath = managedProject.unityProjectRelativePath;
+  } else {
+    try {
+      unityProjectRelativePath = resolveUnityProjectRelativePath(
+        project.repoRoot,
+        project.unityProjectPath
+      );
+    } catch {
+      unityProjectRelativePath = "";
+    }
   }
 
   const resolvedGuardrails = resolveAndLoadGuardrailPolicy({
     ...(options.guardrailPolicyPath !== undefined
       ? { explicitPath: options.guardrailPolicyPath }
       : {}),
-    searchRoots: [project.repoRoot, process.cwd()],
+    searchRoots: [managedProject?.repoRoot ?? project.repoRoot, process.cwd()],
     env
   });
 
   const workflow = new WorkflowEngine(db, repos);
   const governance = new SpecRevisionGovernanceService(db, repos);
-  const leaseManager = new ResourceLeaseManager(db, repos);
-
-  const globalMaxConcurrency = config.multiProject.globalMaxConcurrency;
-  const effectiveMaxConcurrency = Math.min(config.paths.mvpConcurrency, globalMaxConcurrency);
-  const scheduler = new DagScheduler(db, repos, workflow, {
-    maxConcurrency: effectiveMaxConcurrency,
-    globalMaxConcurrency,
-    slotResourceType: DEFAULT_SLOT_RESOURCE_TYPE
+  const effectiveGlobalMaxConcurrency =
+    multiProjectCoordinator?.globalMaxConcurrency ?? config.multiProject.globalMaxConcurrency;
+  const leaseManager = new ResourceLeaseManager(db, repos, {
+    defaultGlobalMaxConcurrency: effectiveGlobalMaxConcurrency
   });
+
+  const scheduler =
+    multiProjectCoordinator !== null && managedProject !== null
+      ? multiProjectCoordinator.createSchedulerForProject(managedProject.projectId, {
+          db,
+          repos,
+          workflow,
+          leaseManager
+        })
+      : new DagScheduler(db, repos, workflow, {
+          maxConcurrency: Math.min(config.paths.mvpConcurrency, effectiveGlobalMaxConcurrency),
+          globalMaxConcurrency: effectiveGlobalMaxConcurrency,
+          slotResourceType: DEFAULT_SLOT_RESOURCE_TYPE
+        });
 
   const provenanceAuthority = new TrustedUnityProvenanceAuthority();
   const guardrails = new ScopeDiffGuardrails({
     policy: resolvedGuardrails.policy,
     unityAuthority: provenanceAuthority,
-    repos
+    repos,
+    unityProjectRelativePath
   });
 
   // Shared Control-Plane authorization bridges for Unity, Assets, and Workers
@@ -423,9 +458,11 @@ export function createProductionFactoryRuntime(
     unityHook: unityAdapter.createStaticCheckCompileHook()
   });
 
+  const effectiveArtifactsRoot =
+    managedProject !== null ? managedProject.artifactsRoot : config.paths.artifactsRoot;
   const artifactStore =
-    config.paths.artifactsRoot !== undefined && config.paths.artifactsRoot.trim().length > 0
-      ? new LocalContentAddressedArtifactStore(resolve(config.paths.artifactsRoot))
+    effectiveArtifactsRoot !== undefined && effectiveArtifactsRoot.trim().length > 0
+      ? new LocalContentAddressedArtifactStore(resolve(effectiveArtifactsRoot))
       : null;
 
   const androidMetadataPort: AndroidBuildMetadataPort = {
@@ -614,12 +651,36 @@ export function createProductionFactoryRuntime(
 
   const assetUsageRecorder: AssetUsageRecorder = {
     async recordAssetApiUsage(record) {
-      const persistedStatus: "succeeded" | "failed" | "blocked" =
-        record.executionStatus === "succeeded"
-          ? "succeeded"
-          : record.executionStatus === "blocked"
-            ? "blocked"
-            : "failed";
+      let persistedStatus: "succeeded" | "failed" | "blocked";
+      let persistedToolName = record.toolName;
+      switch (record.executionStatus) {
+        case "succeeded":
+          persistedStatus = "succeeded";
+          break;
+        case "failed_billable":
+          persistedStatus = "failed";
+          break;
+        case "unknown_billing":
+          persistedStatus = "failed";
+          persistedToolName = `${record.toolName}.unknown_billing`;
+          break;
+        case "failed_non_billable":
+          persistedStatus = "blocked";
+          persistedToolName = `${record.toolName}.non_billable`;
+          break;
+        case "policy_rejected":
+          persistedStatus = "blocked";
+          persistedToolName = `${record.toolName}.policy_rejected`;
+          break;
+        case "cancelled":
+          persistedStatus = "blocked";
+          persistedToolName = `${record.toolName}.cancelled`;
+          break;
+        case "blocked":
+          persistedStatus = "blocked";
+          persistedToolName = `${record.toolName}.blocked`;
+          break;
+      }
       await repos.telemetryLeases.recordToolUsage({
         projectId: record.projectId,
         featureRecordId: record.featureRecordId,
@@ -630,7 +691,7 @@ export function createProductionFactoryRuntime(
         handler: "asset_script",
         provider: record.provider,
         model: null,
-        toolName: record.toolName,
+        toolName: persistedToolName,
         inputTokens: 0,
         cachedInputTokens: 0,
         outputTokens: 0,
@@ -718,27 +779,51 @@ export function createProductionFactoryRuntime(
     }
   });
 
-  // Worktree & Commit infrastructure (optional when worktreesRoot/gitBaseBranch are not configured yet, e.g. `spec generate`)
-  const worktreesRoot = config.paths.worktreesRoot;
-  const gitBaseBranch = config.paths.gitBaseBranch;
-  const worktreeManager =
-    worktreesRoot !== undefined && gitBaseBranch !== undefined
-      ? new FixedWorktreeManager(
+  // Worktree & Commit infrastructure per configured slot (supports 1 or 2 isolated slots via MultiProjectCoordinator or paths config)
+  const worktreeManagersBySlot = new Map<string, FixedWorktreeManager>();
+  const commitPoliciesBySlot = new Map<string, GuardedCommitPolicy>();
+
+  if (multiProjectCoordinator !== null && managedProject !== null) {
+    const slotDescriptors = multiProjectCoordinator.getSlotsForProject(managedProject.projectId);
+    for (const slotDesc of slotDescriptors) {
+      const mgr = multiProjectCoordinator.createWorktreeManagerForSlot(
+        managedProject.projectId,
+        slotDesc.slotId,
+        { db, repos, workflow, leaseGuard: leaseManager }
+      );
+      worktreeManagersBySlot.set(slotDesc.slotId, mgr);
+      commitPoliciesBySlot.set(
+        slotDesc.slotId,
+        new GuardedCommitPolicy({ repos, worktreeManager: mgr, guardrails })
+      );
+    }
+  } else {
+    const worktreesRoot = config.paths.worktreesRoot;
+    const gitBaseBranch = config.paths.gitBaseBranch;
+    if (worktreesRoot !== undefined && gitBaseBranch !== undefined) {
+      for (const slotId of scheduler.slotIds) {
+        const mgr = new FixedWorktreeManager(
           {
             repoRoot: project.repoRoot,
             worktreesRoot,
             baseBranch: gitBaseBranch,
             featureBranchPattern: config.paths.gitFeatureBranchPattern,
+            slotId,
             unityProjectRelativePath
           },
           { db, repos, workflow, leaseGuard: leaseManager }
-        )
-      : null;
+        );
+        worktreeManagersBySlot.set(slotId, mgr);
+        commitPoliciesBySlot.set(
+          slotId,
+          new GuardedCommitPolicy({ repos, worktreeManager: mgr, guardrails })
+        );
+      }
+    }
+  }
 
-  const commitPolicy =
-    worktreeManager !== null
-      ? new GuardedCommitPolicy({ repos, worktreeManager, guardrails })
-      : null;
+  const worktreeManager = worktreeManagersBySlot.get("slot-1") ?? [...worktreeManagersBySlot.values()][0] ?? null;
+  const commitPolicy = commitPoliciesBySlot.get("slot-1") ?? [...commitPoliciesBySlot.values()][0] ?? null;
 
   const contextIndexer = new ScopedContextIndexer(resolvedGuardrails.policy);
   const packetBuilder = new StatelessTaskPacketBuilder({
@@ -781,46 +866,60 @@ export function createProductionFactoryRuntime(
     }
   );
 
+  const statelessWorkersBySlot = new Map<string, StatelessCodeSceneWorker>();
+  for (const [slotId, mgr] of worktreeManagersBySlot.entries()) {
+    const slotCommitPolicy = commitPoliciesBySlot.get(slotId);
+    if (slotCommitPolicy === undefined) {
+      continue;
+    }
+    statelessWorkersBySlot.set(
+      slotId,
+      new StatelessCodeSceneWorker({
+        factoryConfig: config,
+        repos,
+        workflow,
+        scheduler,
+        leaseManager,
+        worktreeManager: mgr,
+        packetBuilder,
+        budgetCoordinator,
+        diffGuardrails: guardrails,
+        staticCheckRunner,
+        commitPolicy: slotCommitPolicy,
+        codexExecutor,
+        antigravityExecutor
+      })
+    );
+  }
   const statelessWorker =
-    worktreeManager !== null && commitPolicy !== null
-      ? new StatelessCodeSceneWorker({
-          factoryConfig: config,
-          repos,
-          workflow,
-          scheduler,
-          leaseManager,
-          worktreeManager,
-          packetBuilder,
-          budgetCoordinator,
-          diffGuardrails: guardrails,
-          staticCheckRunner,
-          commitPolicy,
-          codexExecutor,
-          antigravityExecutor
-        })
-      : null;
+    statelessWorkersBySlot.get("slot-1") ?? [...statelessWorkersBySlot.values()][0] ?? null;
 
-  // Deterministic Asset Pipeline Dispatch Port (`ROUTE_ASSET_SCRIPT`, 0 LLM)
+  // Consistent runtime commit authorization across all four handlers (FRR-009)
   const shouldCommit = options.commitChanges === true && options.dryRun !== true;
 
-  const ensureSlotInitialized = async (): Promise<void> => {
-    if (worktreeManager === null) {
-      throw new Error(
-        "paths.worktreesRoot and paths.gitBaseBranch must be configured before running tasks."
-      );
-    }
-    const inspection = await worktreeManager.inspectSlot(project.id);
-    if (!inspection.registeredInGit) {
-      await worktreeManager.ensureSlotInitialized({
-        projectId: project.id,
-        actor: "factory-cli"
-      });
+  const prepareWorktreeSlots = async (actor: string): Promise<void> => {
+    for (const mgr of worktreeManagersBySlot.values()) {
+      const inspection = await mgr.inspectSlot(project.id);
+      if (!inspection.registeredInGit) {
+        await mgr.ensureSlotInitialized({
+          projectId: project.id,
+          actor
+        });
+        continue;
+      }
+      if (!inspection.isIsolatedSecondaryWorktree || !inspection.existsOnDisk) {
+        throw new Error(
+          `Persistent worktree slot "${mgr.slotId}" at "${mgr.worktreePath}" is registered in Git but is not a valid existing isolated secondary worktree.`
+        );
+      }
     }
   };
 
   const assetPipelineDispatchPort: AssetPipelineDispatchPort = {
     async executeAssetTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome> {
-      if (worktreeManager === null || commitPolicy === null) {
+      const slotWorktreeManager = worktreeManagersBySlot.get(context.claim.slot.slotId) ?? worktreeManager;
+      const slotCommitPolicy = commitPoliciesBySlot.get(context.claim.slot.slotId) ?? commitPolicy;
+      if (slotWorktreeManager === null || slotCommitPolicy === null) {
         return {
           status: "BLOCKED",
           finalTaskState: context.claim.task.currentState,
@@ -832,7 +931,6 @@ export function createProductionFactoryRuntime(
         };
       }
 
-      await ensureSlotInitialized();
       const { claim, featureId, actor } = context;
       let heartbeat: LeaseHeartbeatHandle | undefined;
       let leaseReleased = false;
@@ -844,7 +942,7 @@ export function createProductionFactoryRuntime(
           ttlMs: scheduler.defaultLeaseTtlMs
         });
 
-        const branchPrep = await worktreeManager.prepareTaskOnFeatureBranch({
+        const branchPrep = await slotWorktreeManager.prepareTaskOnFeatureBranch({
           slot: { ...claim.slot, lease: heartbeat.currentClaim },
           featureId,
           taskRunId: claim.attempt.taskRunId,
@@ -865,7 +963,7 @@ export function createProductionFactoryRuntime(
         activeAttempt = started.attempt;
         heartbeat.assertHealthy();
 
-        const unityProjectInWorktree = worktreeManager.resolveVerifiedUnityProjectPath();
+        const unityProjectInWorktree = slotWorktreeManager.resolveVerifiedUnityProjectPath();
 
         const assetResult = await assetPipeline.executeAssetTask({
           projectId: claim.slot.projectId,
@@ -923,7 +1021,47 @@ export function createProductionFactoryRuntime(
           };
         }
 
-        const trustedReceipts = assetResult.provenanceReceipts.filter(isTrustedUnityReceipt);
+        const receiptValidation = provenanceAuthority.validateAndVerifyReceipts(
+          assetResult.provenanceReceipts,
+          {
+            taskId: claim.task.id,
+            attemptId: activeAttempt.id,
+            specRevisionId: claim.task.specRevisionId,
+            worktreePath: branchPrep.worktreePath
+          }
+        );
+        if (!receiptValidation.ok) {
+          const invalidMsg = `Untrusted or malformed Unity provenance receipt(s) rejected: ${receiptValidation.rejectedReasons.join("; ")}`;
+          await workflow.recordFailure({
+            taskId: activeTask.id,
+            attemptId: activeAttempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: invalidMsg,
+            errorSlice: invalidMsg
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: activeTask.id,
+            failedAttemptId: activeAttempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: invalidMsg
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: invalidMsg,
+            errorCode: "GRD_INVALID_UNITY_PROVENANCE",
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: { assetCounts: assetResult.counts, llmTokensUsed: 0 }
+          };
+        }
+        const trustedReceipts = receiptValidation.receipts;
 
         await workflow.enterStaticCheck({
           taskId: activeTask.id,
@@ -1027,7 +1165,8 @@ export function createProductionFactoryRuntime(
         }
 
         if (hasChangedFiles && shouldCommit) {
-          const committed = await commitPolicy.commitAuthorizedTaskChanges({
+          heartbeat.assertHealthy();
+          const committed = await slotCommitPolicy.commitAuthorizedTaskChanges({
             slot: { ...claim.slot, lease: heartbeat.currentClaim },
             taskId: activeTask.id,
             taskKey: activeTask.taskKey,
@@ -1043,6 +1182,7 @@ export function createProductionFactoryRuntime(
           commitSha = committed.commit.commitSha;
         }
 
+        heartbeat.assertHealthy();
         const reviewReady = await workflow.completeStaticCheckPass({
           taskId: activeTask.id,
           attemptId: activeAttempt.id,
@@ -1085,7 +1225,8 @@ export function createProductionFactoryRuntime(
   // Deterministic CI Build Dispatch Port (`ROUTE_CI_BUILD`, 0 LLM)
   const ciBuildDispatchPort: CiBuildDispatchPort = {
     async executeCiBuildTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome> {
-      if (worktreeManager === null) {
+      const slotWorktreeManager = worktreeManagersBySlot.get(context.claim.slot.slotId) ?? worktreeManager;
+      if (slotWorktreeManager === null) {
         return {
           status: "BLOCKED",
           finalTaskState: context.claim.task.currentState,
@@ -1097,7 +1238,6 @@ export function createProductionFactoryRuntime(
         };
       }
 
-      await ensureSlotInitialized();
       const { claim, featureId, actor } = context;
       let heartbeat: LeaseHeartbeatHandle | undefined;
       let leaseReleased = false;
@@ -1107,7 +1247,7 @@ export function createProductionFactoryRuntime(
           ttlMs: scheduler.defaultLeaseTtlMs
         });
 
-        const branchPrep = await worktreeManager.prepareTaskOnFeatureBranch({
+        const branchPrep = await slotWorktreeManager.prepareTaskOnFeatureBranch({
           slot: { ...claim.slot, lease: heartbeat.currentClaim },
           featureId,
           taskRunId: claim.attempt.taskRunId,
@@ -1126,15 +1266,72 @@ export function createProductionFactoryRuntime(
         });
         heartbeat.assertHealthy();
 
-        const unityProjectInWorktree = worktreeManager.resolveVerifiedUnityProjectPath();
+        const unityProjectInWorktree = slotWorktreeManager.resolveVerifiedUnityProjectPath();
+
+        // Pre-build non-mutating Static Check & worktree cleanliness check (FRR-009)
+        const preBuildStaticCheck = await staticCheckRunner.run({
+          worktreePath: branchPrep.worktreePath,
+          unityProjectPath: unityProjectInWorktree,
+          taskScope: claim.task.scope,
+          projectId: claim.slot.projectId,
+          featureRecordId: claim.slot.featureRecordId,
+          specRevisionId: claim.task.specRevisionId,
+          taskId: claim.task.id,
+          taskKey: claim.task.taskKey,
+          attemptId: started.attempt.id,
+          actor,
+          requireUnityCompile: false,
+          errorSliceMaxBytes: config.budgets.errorSliceMaxBytes ?? 4096,
+          abortSignal: heartbeat.signal
+        });
+        heartbeat.assertHealthy();
+
+        const preBuildDirty =
+          preBuildStaticCheck.guardrailEvaluation.diff.allChangedPaths.length > 0;
+        if (preBuildStaticCheck.overallOutcome !== "PASS" || preBuildDirty) {
+          const reason = preBuildDirty
+            ? `Refusing ci_build: worktree has unexpected dirty/untracked file(s) before build (${preBuildStaticCheck.guardrailEvaluation.diff.allChangedPaths.slice(0, 5).join(", ")}).`
+            : `Pre-build Static Check failed (${preBuildStaticCheck.overallOutcome}): ${preBuildStaticCheck.summary}`;
+          await workflow.recordFailure({
+            taskId: started.task.id,
+            attemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: reason,
+            errorSlice: preBuildStaticCheck.diagnostics?.formattedPayload ?? reason
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: started.task.id,
+            failedAttemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: reason
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: reason,
+            errorCode: preBuildDirty ? "CI_BUILD_DIRTY_WORKTREE" : "GRD_DIFF_VIOLATION",
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: { llmTokensUsed: 0 }
+          };
+        }
+
         const outputDir = resolve(
-          config.paths.artifactsRoot ?? resolve(project.repoRoot, ".factory-artifacts"),
+          effectiveArtifactsRoot ?? resolve(project.repoRoot, ".factory-artifacts"),
           "staging-builds",
           project.projectKey,
           featureId,
           started.attempt.id
         );
         const outputFormat: UnityAndroidOutputFormat = options.androidOutputFormat ?? "apk";
+        const androidBuildMode = options.androidBuildMode ?? "development";
+        const developmentBuild = androidBuildMode !== "release_unsigned";
 
         const buildRes = await androidBuildPipeline.buildInternalAndroid({
           worktreePath: branchPrep.worktreePath,
@@ -1166,11 +1363,53 @@ export function createProductionFactoryRuntime(
           },
           outputDirectory: outputDir,
           outputFormat,
-          development: true,
+          development: developmentBuild,
           allowOverwrite: true,
           env,
           metadataPort: androidMetadataPort
         });
+
+        // Post-build heartbeat and active lease fencing verification BEFORE any workflow transition (FRR-009)
+        let leaseStillHealthy = !heartbeat.failed;
+        if (leaseStillHealthy) {
+          try {
+            heartbeat.assertHealthy();
+            await leaseManager.assertLeaseFencingValid(heartbeat.currentClaim);
+          } catch {
+            leaseStillHealthy = false;
+          }
+        }
+        if (!leaseStillHealthy) {
+          const leaseLostMsg = `Lease heartbeat or fencing token lost during ci_build task "${claim.task.taskKey}"; blocking Human Review and preserving state.`;
+          await workflow.recordFailure({
+            taskId: started.task.id,
+            attemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: leaseLostMsg,
+            errorSlice: leaseLostMsg
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: started.task.id,
+            failedAttemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: leaseLostMsg
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: leaseLostMsg,
+            errorCode: "WKR_LEASE_LOST",
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: { buildStatus: buildRes.status, outputFormat, androidBuildMode, llmTokensUsed: 0 }
+          };
+        }
 
         if (buildRes.status !== "PASS") {
           await workflow.recordFailure({
@@ -1199,7 +1438,41 @@ export function createProductionFactoryRuntime(
             errorCode: buildRes.errorCode,
             leaseAlreadyReleased: false,
             humanReviewCompleted: false,
-            metadata: { buildStatus: buildRes.status, outputFormat, llmTokensUsed: 0 }
+            metadata: { buildStatus: buildRes.status, outputFormat, androidBuildMode, llmTokensUsed: 0 }
+          };
+        }
+
+        // Verify build output stayed outside the Git worktree (no unexpected tracked/untracked mutations).
+        const postBuildDiff = await guardrails.inspectWorktreeDiff(branchPrep.worktreePath);
+        if (postBuildDiff.allChangedPaths.length > 0) {
+          const dirtyAfterMsg = `ci_build mutated Git worktree unexpectedly (${postBuildDiff.allChangedPaths.slice(0, 5).join(", ")}); refusing non-mutating build Static Check PASS.`;
+          await workflow.recordFailure({
+            taskId: started.task.id,
+            attemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: dirtyAfterMsg,
+            errorSlice: dirtyAfterMsg
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: started.task.id,
+            failedAttemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: dirtyAfterMsg
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: dirtyAfterMsg,
+            errorCode: "CI_BUILD_DIRTY_WORKTREE",
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: { buildStatus: buildRes.status, outputFormat, androidBuildMode, llmTokensUsed: 0 }
           };
         }
 
@@ -1237,7 +1510,7 @@ export function createProductionFactoryRuntime(
         return {
           status: "HUMAN_REVIEW_PENDING",
           finalTaskState: reviewReady.task.currentState,
-          summary: `Internal Android ${outputFormat.toUpperCase()} build PASSED (${buildRes.artifact?.fileName ?? "artifact"}, sha256=${buildRes.artifact?.sha256.slice(0, 12) ?? "n/a"}...) and entered Human Review.`,
+          summary: `Internal Android ${outputFormat.toUpperCase()} (${androidBuildMode}) build PASSED (${buildRes.artifact?.fileName ?? "artifact"}, sha256=${buildRes.artifact?.sha256.slice(0, 12) ?? "n/a"}...) and entered Human Review.`,
           commitSha: branchPrep.beforeTaskRef,
           leaseAlreadyReleased: true,
           humanReviewCompleted: false,
@@ -1293,10 +1566,28 @@ export function createProductionFactoryRuntime(
         },
         payload
       });
-      const receipts =
-        opResult.provenanceReceipt !== null && isTrustedUnityReceipt(opResult.provenanceReceipt)
-          ? [opResult.provenanceReceipt]
-          : [];
+      let receipts: readonly TrustedUnityOperationReceipt[] = [];
+      if (opResult.provenanceReceipt !== null) {
+        const receiptValidation = provenanceAuthority.validateAndVerifyReceipts(
+          [opResult.provenanceReceipt],
+          {
+            taskId: stepInput.claim.task.id,
+            attemptId: stepInput.claim.attempt.id,
+            specRevisionId: stepInput.claim.task.specRevisionId,
+            worktreePath: stepInput.worktreePath
+          }
+        );
+        if (!receiptValidation.ok) {
+          const invalidMsg = `Untrusted or malformed Unity scene provenance receipt rejected: ${receiptValidation.rejectedReasons.join("; ")}`;
+          return {
+            status: "FAIL",
+            summary: invalidMsg,
+            receipts: [],
+            errorSlice: invalidMsg
+          };
+        }
+        receipts = receiptValidation.receipts;
+      }
       return {
         status:
           opResult.status === "PASS"
@@ -1311,26 +1602,54 @@ export function createProductionFactoryRuntime(
     };
   };
 
+  const workerPortOptions = {
+    unityEditorVersion:
+      config.unity.editorVersion ?? project.unityEditorVersion ?? "unspecified",
+    commitChanges: shouldCommit,
+    ownerPid: process.pid,
+    ownerHostname: hostname(),
+    resolveAntigravityRequest: (context: DispatchPortContext) => {
+      const concreteFiles = context.claim.task.scope.filter(
+        (p) => !p.includes("*") && !p.endsWith("/")
+      );
+      return {
+        targetFiles: concreteFiles.length > 0 ? concreteFiles : context.claim.task.scope.slice(0, 1),
+        operation: "edit" as const,
+        editKind: "logic" as const,
+        apply: options.dryRun !== true
+      };
+    },
+    resolveUnityBuilderStep
+  };
+
+  const workerPortsBySlot = new Map<string, ReturnType<typeof createCodeSceneWorkerDispatchPorts>>();
+  for (const [slotId, workerInstance] of statelessWorkersBySlot.entries()) {
+    workerPortsBySlot.set(
+      slotId,
+      createCodeSceneWorkerDispatchPorts(workerInstance, workerPortOptions)
+    );
+  }
+
   const workerPorts =
-    statelessWorker !== null
-      ? createCodeSceneWorkerDispatchPorts(statelessWorker, {
-          unityEditorVersion:
-            config.unity.editorVersion ?? project.unityEditorVersion ?? "unspecified",
-          ownerPid: process.pid,
-          ownerHostname: hostname(),
-          resolveAntigravityRequest: (context) => {
-            const concreteFiles = context.claim.task.scope.filter(
-              (p) => !p.includes("*") && !p.endsWith("/")
-            );
-            return {
-              targetFiles: concreteFiles.length > 0 ? concreteFiles : context.claim.task.scope.slice(0, 1),
-              operation: "edit",
-              editKind: "logic",
-              apply: options.dryRun !== true
-            };
+    workerPortsBySlot.size > 0
+      ? {
+          codexWorker: {
+            async executeCoreComplexTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome> {
+              const slotPorts =
+                workerPortsBySlot.get(context.claim.slot.slotId) ??
+                [...workerPortsBySlot.values()][0]!;
+              return slotPorts.codexWorker.executeCoreComplexTask(context);
+            }
           },
-          resolveUnityBuilderStep
-        })
+          antigravityWorker: {
+            async executeSmallLocalTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome> {
+              const slotPorts =
+                workerPortsBySlot.get(context.claim.slot.slotId) ??
+                [...workerPortsBySlot.values()][0]!;
+              return slotPorts.antigravityWorker.executeSmallLocalTask(context);
+            }
+          }
+        }
       : undefined;
 
   const dispatcher = new RuleBasedTaskDispatcher({
@@ -1338,6 +1657,13 @@ export function createProductionFactoryRuntime(
     workflow,
     scheduler,
     leaseManager,
+    ...(worktreeManagersBySlot.size > 0
+      ? {
+          prepareExecutionSlots: async ({ actor }) => {
+            await prepareWorktreeSlots(actor);
+          }
+        }
+      : {}),
     ports: {
       assetPipeline: assetPipelineDispatchPort,
       ciBuild: ciBuildDispatchPort,
@@ -1358,6 +1684,7 @@ export function createProductionFactoryRuntime(
   return {
     config,
     project,
+    multiProjectCoordinator,
     unityProjectRelativePath,
     guardrailPolicy: resolvedGuardrails.policy,
     guardrailPolicySource: resolvedGuardrails.source,
@@ -1368,6 +1695,8 @@ export function createProductionFactoryRuntime(
     leaseManager,
     scheduler,
     worktreeManager,
+    worktreeManagersBySlot,
+    prepareWorktreeSlots,
     provenanceAuthority,
     guardrails,
     commitPolicy,

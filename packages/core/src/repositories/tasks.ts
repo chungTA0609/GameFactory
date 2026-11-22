@@ -444,6 +444,41 @@ export class TaskPersistenceRepository {
     return result.rows.map(mapTaskAttemptRow);
   }
 
+  public async listAttemptsByFeature(
+    projectId: string,
+    featureRecordId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly TaskAttemptRecord[]> {
+    const result = await executor.query<TaskAttemptRow>(
+      `
+      SELECT ta.*
+      FROM task_attempts ta
+      JOIN tasks t ON t.id = ta.task_id
+      WHERE t.project_id = $1 AND t.feature_record_id = $2
+      ORDER BY ta.created_at ASC, ta.attempt_number ASC
+      `,
+      [projectId, featureRecordId]
+    );
+    return result.rows.map(mapTaskAttemptRow);
+  }
+
+  public async listAttemptsByProject(
+    projectId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<readonly TaskAttemptRecord[]> {
+    const result = await executor.query<TaskAttemptRow>(
+      `
+      SELECT ta.*
+      FROM task_attempts ta
+      JOIN tasks t ON t.id = ta.task_id
+      WHERE t.project_id = $1
+      ORDER BY ta.created_at ASC, ta.attempt_number ASC
+      `,
+      [projectId]
+    );
+    return result.rows.map(mapTaskAttemptRow);
+  }
+
   public async getLatestAttemptForTask(
     taskId: string,
     executor: SqlExecutor = this.#db

@@ -28,9 +28,32 @@ function normalizeScopeKey(p: string): string {
   return process.platform === "win32" ? p.toLowerCase() : p;
 }
 
+const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
+
+function projectUnityScopePattern(projectRelativePath: string | undefined, cleanRule: string): string {
+  const cleanPrefix = (projectRelativePath ?? "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (cleanPrefix.length === 0) {
+    return cleanRule;
+  }
+  const lowerRule = cleanRule.toLowerCase();
+  const lowerPrefix = `${cleanPrefix.toLowerCase()}/`;
+  if (lowerRule.startsWith(lowerPrefix)) {
+    return cleanRule;
+  }
+  if (
+    lowerRule.startsWith("assets/") ||
+    lowerRule.startsWith("packages/") ||
+    lowerRule.startsWith("projectsettings/")
+  ) {
+    return `${cleanPrefix}/${cleanRule}`;
+  }
+  return cleanRule;
+}
+
 export function isPathWithinTaskScope(
   repoRelativePath: string,
-  taskScope: readonly string[]
+  taskScope: readonly string[],
+  projectRelativePath?: string
 ): boolean {
   if (taskScope.length === 0) {
     return false;
@@ -45,21 +68,29 @@ export function isPathWithinTaskScope(
     if (clean.length === 0) {
       continue;
     }
-    if (clean.endsWith("/**")) {
-      const prefix = normalizeScopeKey(clean.slice(0, -3));
+    if (
+      clean.startsWith("/") ||
+      WINDOWS_DRIVE_PATTERN.test(clean) ||
+      clean.split("/").some((seg) => seg === "." || seg === "..")
+    ) {
+      continue;
+    }
+    const repoRule = projectUnityScopePattern(projectRelativePath, clean);
+    if (repoRule.endsWith("/**")) {
+      const prefix = normalizeScopeKey(repoRule.slice(0, -3));
       if (target === prefix || target.startsWith(`${prefix}/`)) {
         return true;
       }
       continue;
     }
-    if (clean.endsWith("/*")) {
-      const prefix = normalizeScopeKey(clean.slice(0, -2));
+    if (repoRule.endsWith("/*")) {
+      const prefix = normalizeScopeKey(repoRule.slice(0, -2));
       if (target.startsWith(`${prefix}/`) && !target.slice(prefix.length + 1).includes("/")) {
         return true;
       }
       continue;
     }
-    const exact = normalizeScopeKey(clean);
+    const exact = normalizeScopeKey(repoRule);
     if (target === exact || target.startsWith(`${exact}/`)) {
       return true;
     }
@@ -193,7 +224,13 @@ export function stageRawAssetIntoUnityProject(input: StageRawAssetInput): StageR
     input.projectMetadata.projectRelativePath,
     unityAssetPath
   );
-  if (!isPathWithinTaskScope(repoRelativePath, input.taskScope)) {
+  if (
+    !isPathWithinTaskScope(
+      repoRelativePath,
+      input.taskScope,
+      input.projectMetadata.projectRelativePath
+    )
+  ) {
     throw new AssetPipelineError(
       "ASSET_PATH_OUT_OF_SCOPE",
       "FAIL",

@@ -73,6 +73,7 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "type",
   "channel",
   "format",
+  "build-mode",
   "pricing",
   "request",
   "output-dir",

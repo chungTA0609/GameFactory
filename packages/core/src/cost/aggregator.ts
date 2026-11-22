@@ -244,6 +244,7 @@ export function aggregateCostTelemetry(
   >();
 
   for (const rec of assetRecords) {
+    const isNonBillableBlock = rec.executionStatus === "blocked";
     if (rec.executionStatus === "failed") {
       assetFailedBillable += 1;
     }
@@ -251,7 +252,7 @@ export function aggregateCostTelemetry(
     if (rec.estimatedCostUsd !== null && Number.isFinite(Number(rec.estimatedCostUsd))) {
       recUsd = Number(rec.estimatedCostUsd);
       assetSources.add("provider_reported");
-    } else {
+    } else if (!isNonBillableBlock) {
       const rate = findAssetApiPricingRate(input.pricingTable, rec.provider);
       if (rate !== undefined) {
         recUsd = rate.usdPerCall;
@@ -264,7 +265,7 @@ export function aggregateCostTelemetry(
     if (recUsd !== null) {
       assetKnownUsdSum += recUsd;
       assetHasKnownUsd = true;
-    } else {
+    } else if (!isNonBillableBlock) {
       assetUnknownCostCount += 1;
     }
 
@@ -278,7 +279,7 @@ export function aggregateCostTelemetry(
     if (recUsd !== null) {
       b.knownUsdSum += recUsd;
       b.hasKnownUsd = true;
-    } else {
+    } else if (!isNonBillableBlock) {
       b.unknownCount += 1;
     }
   }
@@ -300,17 +301,26 @@ export function aggregateCostTelemetry(
   };
 
   // 3. Build Infrastructure Cost (never fabricates cloud fees for local builds;
-  //    deduplicates build_records vs tool_usage_records[build_infra] by attemptId to prevent double-counting).
+  //    deduplicates build_records vs tool_usage_records[build_infra] by stable build execution ID
+  //    or 1-to-1 (attemptId, buildTarget/outputFormat) signature so multiple distinct builds under
+  //    one attempt (e.g. APK + AAB) are never dropped — FRR-008).
   let infraKnownUsdSum = 0;
   let infraHasKnownUsd = false;
   let infraUnknownCount = 0;
   let totalDurationMs = 0;
   const infraSources = new Set<CostMeasurementSource>();
-  const infraCoveredAttemptIds = new Set<string>();
+  const infraCoveredBuildIds = new Set<string>();
+  const infraRemainingBySignature = new Map<string, number>();
 
   for (const rec of infraRecords) {
-    if (rec.attemptId !== null) {
-      infraCoveredAttemptIds.add(rec.attemptId);
+    const idemp = rec.idempotencyKey.trim();
+    const buildIdMatch = /build(?:_infra|_record)?:([0-9a-f-]{36})/i.exec(idemp);
+    if (buildIdMatch?.[1] !== undefined) {
+      infraCoveredBuildIds.add(buildIdMatch[1].toLowerCase());
+    } else if (rec.attemptId !== null) {
+      const toolKey = (rec.toolName ?? "").trim().toLowerCase();
+      const sig = `${rec.attemptId}:${toolKey}`;
+      infraRemainingBySignature.set(sig, (infraRemainingBySignature.get(sig) ?? 0) + 1);
     }
     totalDurationMs += rec.durationMs ?? 0;
     if (rec.estimatedCostUsd !== null && Number.isFinite(Number(rec.estimatedCostUsd))) {
@@ -328,9 +338,29 @@ export function aggregateCostTelemetry(
   const iosBuildCount = builds.filter((b) => b.buildTarget === "ios").length;
   let unbilledLocalBuildCount = 0;
   for (const b of builds) {
-    if (b.attemptId !== null && infraCoveredAttemptIds.has(b.attemptId)) {
-      // Duration & billing state for this attempt are already counted via its build_infra usage record.
+    if (infraCoveredBuildIds.has(b.id.toLowerCase())) {
+      // Exact build execution already represented in build_infra tool_usage_records.
       continue;
+    }
+    if (b.attemptId !== null) {
+      const exactSig = `${b.attemptId}:${b.buildTarget}:${b.outputFormat}`;
+      const targetSig = `${b.attemptId}:${b.buildTarget}`;
+      const genericSig = `${b.attemptId}:`;
+      const matchedSig =
+        (infraRemainingBySignature.get(exactSig) ?? 0) > 0
+          ? exactSig
+          : (infraRemainingBySignature.get(targetSig) ?? 0) > 0
+            ? targetSig
+            : (infraRemainingBySignature.get(genericSig) ?? 0) > 0
+              ? genericSig
+              : null;
+      if (matchedSig !== null) {
+        infraRemainingBySignature.set(
+          matchedSig,
+          (infraRemainingBySignature.get(matchedSig) ?? 1) - 1
+        );
+        continue;
+      }
     }
     unbilledLocalBuildCount += 1;
     totalDurationMs += b.durationMs ?? 0;
@@ -347,7 +377,7 @@ export function aggregateCostTelemetry(
     androidBuildCount,
     iosBuildCount,
     localBuildNote:
-      "build_records is authoritative for local Unity build counts/durations and is deduplicated against matching build_infra tool_usage_records by attemptId; monetary infra cost remains unknown unless CI runner billing is reported."
+      "build_records is authoritative for local Unity build counts/durations and is deduplicated 1-to-1 against matching build_infra tool_usage_records by build execution ID or (attemptId, target, format); monetary infra cost remains unknown unless CI runner billing is reported."
   };
 
   // 4. Overall subtotal & missing-category disclosure
