@@ -1,4 +1,4 @@
-import { Pool, type PoolClient, type PoolConfig } from "pg";
+import { Pool, type PoolClient, type PoolConfig, type QueryResult } from "pg";
 import { resolveConfiguredSecret } from "../config/loader.js";
 import { RedactedSecret, SecretStoreRegistry } from "../config/secrets.js";
 import type { FactoryConfig } from "../config/types.js";
@@ -8,6 +8,46 @@ import type { SqlExecutor, SqlQueryResult, TransactionalDatabase } from "./types
 export interface CreatePostgresDatabaseOptions {
   readonly secretStores?: SecretStoreRegistry;
   readonly connectionTimeoutMs?: number;
+}
+
+/**
+ * Normalizes a `pg` driver query response into the single-result `SqlQueryResult<TRow>` contract (P1I-001).
+ *
+ * `node-postgres` returns a single `QueryResult` for single-statement SQL and a `QueryResult[]` array
+ * for unparameterized multi-statement SQL strings (such as SQL migration files).
+ * - Single-statement queries preserve exact `rows` and `rowCount` semantics.
+ * - Multi-statement queries return the final statement's result set (or `{ rows: [], rowCount: 0 }`
+ *   for an empty result array).
+ * - Malformed driver payloads fail closed with `RepositoryError("DB_TRANSACTION_FAILED")`.
+ */
+function normalizePgQueryResult<TRow>(
+  raw: QueryResult | readonly QueryResult[]
+): SqlQueryResult<TRow> {
+  const target: QueryResult | undefined = Array.isArray(raw)
+    ? raw.length === 0
+      ? undefined
+      : raw[raw.length - 1]
+    : raw;
+
+  if (Array.isArray(raw) && raw.length === 0) {
+    return { rows: [], rowCount: 0 };
+  }
+
+  if (typeof target !== "object" || target === null || !Array.isArray(target.rows)) {
+    throw new RepositoryError(
+      "DB_TRANSACTION_FAILED",
+      Array.isArray(raw)
+        ? "Unexpected PostgreSQL multi-statement query result shape."
+        : "Unexpected PostgreSQL query result shape."
+    );
+  }
+
+  const rows = target.rows as readonly TRow[];
+  const rowCount =
+    typeof target.rowCount === "number" && !Number.isNaN(target.rowCount)
+      ? target.rowCount
+      : rows.length;
+  return { rows, rowCount };
 }
 
 class PgClientExecutor implements SqlExecutor {
@@ -24,11 +64,11 @@ class PgClientExecutor implements SqlExecutor {
     params?: readonly unknown[]
   ): Promise<SqlQueryResult<TRow>> {
     try {
-      const result = await this.#client.query(sql, params ? [...params] : undefined);
-      return {
-        rows: result.rows as readonly TRow[],
-        rowCount: result.rowCount ?? result.rows.length
-      };
+      const result = (await this.#client.query(
+        sql,
+        params ? [...params] : undefined
+      )) as QueryResult | readonly QueryResult[];
+      return normalizePgQueryResult<TRow>(result);
     } catch (error) {
       throw mapPostgresError(error, "PostgreSQL query failed", this.#knownSecrets);
     }
@@ -49,11 +89,11 @@ export class PostgresDatabase implements TransactionalDatabase {
     params?: readonly unknown[]
   ): Promise<SqlQueryResult<TRow>> {
     try {
-      const result = await this.#pool.query(sql, params ? [...params] : undefined);
-      return {
-        rows: result.rows as readonly TRow[],
-        rowCount: result.rowCount ?? result.rows.length
-      };
+      const result = (await this.#pool.query(
+        sql,
+        params ? [...params] : undefined
+      )) as QueryResult | readonly QueryResult[];
+      return normalizePgQueryResult<TRow>(result);
     } catch (error) {
       throw mapPostgresError(error, "PostgreSQL query failed", this.#knownSecrets);
     }
