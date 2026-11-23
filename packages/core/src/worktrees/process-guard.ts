@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
+import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import type { ResourceLeaseRecord } from "../repositories/types.js";
 import type { SlotLivenessVerifier } from "../scheduler/types.js";
 import type {
@@ -51,10 +52,15 @@ export class WindowsUnityProcessDetector implements UnityProcessDetector {
     ].join("; ");
 
     try {
+      const probeEnv = buildSanitizedSubprocessEnv({
+        profile: "static_check",
+        parentEnv: process.env,
+        platform: process.platform
+      });
       const { stdout } = await execFileAsync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", psScript],
-        { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024 }
+        { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, env: probeEnv }
       );
 
       const trimmed = stdout.trim();

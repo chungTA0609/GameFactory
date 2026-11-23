@@ -27,6 +27,7 @@ pnpm-debug.log*
 [Uu]ser[Ss]ettings/
 [Mm]emoryCaptures/
 [Rr]ecordings/
+/unity/.utmp/
 *.csproj
 *.unityproj
 *.sln

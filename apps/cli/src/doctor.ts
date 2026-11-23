@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import {
   ChildProcessCommandRunner,
   createPostgresDatabaseFromConfig,
@@ -1712,9 +1713,15 @@ function terminateChildProcessSafely(child: ReturnType<typeof spawn>): void {
   }
   if (process.platform === "win32" && child.pid !== undefined) {
     try {
+      const killerEnv = buildSanitizedSubprocessEnv({
+        profile: "static_check",
+        parentEnv: process.env,
+        platform: process.platform
+      });
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
         shell: false,
         windowsHide: true,
+        env: killerEnv,
         stdio: "ignore"
       });
       killer.on("error", () => undefined);
@@ -1760,12 +1767,37 @@ async function probeAntigravityMcpStdio(input: {
     let stderrTruncated = false;
     let stdinErrorDetail: string | null = null;
 
+    const mcpBridgeAdditionalEnv: Record<string, string> = {
+      PYTHONUTF8: "1",
+      PYTHONIOENCODING: "utf-8"
+    };
+    for (const allowedBridgeKey of [
+      "AGY_BRIDGE_ROOT",
+      "AGY_BINARY",
+      "AGY_MODEL_PRIORITY",
+      "AGY_MODEL_COOLDOWN_SECONDS",
+      "AGY_MODEL_MAX_RETRIES",
+      "SSL_CERT_FILE",
+      "SSL_CERT_DIR"
+    ]) {
+      const v = input.env[allowedBridgeKey];
+      if (typeof v === "string" && v.trim().length > 0) {
+        mcpBridgeAdditionalEnv[allowedBridgeKey] = v;
+      }
+    }
+    const sanitizedMcpEnv = buildSanitizedSubprocessEnv({
+      profile: "static_check",
+      parentEnv: input.env,
+      additionalEnv: mcpBridgeAdditionalEnv,
+      platform: process.platform
+    });
+
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(executable, [...args], {
         shell: false,
         windowsHide: true,
-        env: input.env as NodeJS.ProcessEnv,
+        env: sanitizedMcpEnv,
         stdio: ["pipe", "pipe", "pipe"]
       });
     } catch (error) {

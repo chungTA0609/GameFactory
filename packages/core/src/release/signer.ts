@@ -5,12 +5,15 @@ import {
   copyFileSync,
   createReadStream,
   existsSync,
+  fstatSync,
   fsyncSync,
+  lstatSync,
   mkdtempSync,
   openSync,
   readdirSync,
   readSync,
   rmSync,
+  unlinkSync,
   writeSync
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -347,11 +350,109 @@ function readFsErrnoCode(error: unknown): string | undefined {
  * - Tracks `createdDestination` so failure/cancellation cleanup ONLY unlinks a partial file
  *   definitively created by this exact invocation — NEVER deleting a pre-existing file.
  */
+/**
+ * Snapshot of OS-level regular-file identity used to prevent deleting a concurrently
+ * swapped/replaced file during signing-output error cleanup (V5R-001).
+ */
+export interface FileIdentitySnapshot {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly birthtimeNs: bigint;
+}
+
+export function captureRegularFileIdentity(filePath: string): FileIdentitySnapshot | null {
+  try {
+    const stats = lstatSync(filePath, { bigint: true });
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      return null;
+    }
+    return {
+      dev: stats.dev,
+      ino: stats.ino,
+      birthtimeNs: stats.birthtimeNs
+    };
+  } catch {
+    return null;
+  }
+}
+
+function fileIdentityMatches(
+  current: FileIdentitySnapshot | null,
+  expected: FileIdentitySnapshot | null
+): boolean {
+  if (current === null || expected === null) {
+    return false;
+  }
+  return (
+    current.dev === expected.dev &&
+    current.ino === expected.ino &&
+    current.birthtimeNs === expected.birthtimeNs
+  );
+}
+
+/**
+ * Unlinks a single regular non-symlink file ONLY if its live OS file identity
+ * `(dev, ino, birthtimeNs)` still matches the exact file created by this invocation (V5R-001).
+ * Refuses to delete symlinks, directories, or files replaced by another process.
+ */
+export function unlinkRegularFileIfIdentityMatchesSync(
+  filePath: string,
+  expectedIdentity: FileIdentitySnapshot | null
+): boolean {
+  if (expectedIdentity === null) {
+    return false;
+  }
+  try {
+    const current = captureRegularFileIdentity(filePath);
+    if (!fileIdentityMatches(current, expectedIdentity)) {
+      return false;
+    }
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Async variant of V5R-001 identity-guarded cleanup that also verifies an expected SHA-256
+ * digest (when provided) before unlinking a single regular non-symlink file.
+ */
+export async function unlinkRegularFileIfIdentityMatches(
+  filePath: string,
+  expectedIdentity: FileIdentitySnapshot | null,
+  expectedSha256?: string | null
+): Promise<boolean> {
+  if (expectedIdentity === null) {
+    return false;
+  }
+  try {
+    const beforeHash = captureRegularFileIdentity(filePath);
+    if (!fileIdentityMatches(beforeHash, expectedIdentity)) {
+      return false;
+    }
+    if (expectedSha256 !== undefined && expectedSha256 !== null) {
+      const actualSha256 = await sha256File(filePath);
+      if (actualSha256.toLowerCase() !== expectedSha256.toLowerCase()) {
+        return false;
+      }
+      const afterHash = captureRegularFileIdentity(filePath);
+      if (!fileIdentityMatches(afterHash, expectedIdentity)) {
+        return false;
+      }
+    }
+    unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function commitWorkingArtifactToDestination(
   workingFile: string,
   destinationPath: string,
   abortSignal?: AbortSignal
-): void {
+): FileIdentitySnapshot | null {
   const isAborted = (): boolean => abortSignal?.aborted === true;
   if (isAborted()) {
     throw new ExclusiveCommitError("cancelled", "Signed artifact commit cancelled before file creation.");
@@ -403,10 +504,21 @@ function commitWorkingArtifactToDestination(
   let srcFd: number | null = null;
   let dstFd: number | null = null;
   let createdDestination = false;
+  let createdIdentity: FileIdentitySnapshot | null = null;
 
   try {
     dstFd = openSync(resolvedDestination, openFlags, 0o600);
     createdDestination = true;
+    try {
+      const fdStats = fstatSync(dstFd, { bigint: true });
+      createdIdentity = {
+        dev: fdStats.dev,
+        ino: fdStats.ino,
+        birthtimeNs: fdStats.birthtimeNs
+      };
+    } catch {
+      createdIdentity = null;
+    }
     srcFd = openSync(resolvedWorking, fsConstants.O_RDONLY);
 
     const buffer = Buffer.allocUnsafe(EXCLUSIVE_COPY_CHUNK_BYTES);
@@ -433,6 +545,7 @@ function commitWorkingArtifactToDestination(
     } catch {
       // Some virtual/network filesystems do not support fsync on regular files; post-write SHA-256 still verifies bytes.
     }
+    return createdIdentity;
   } catch (error) {
     if (srcFd !== null) {
       try {
@@ -446,15 +559,8 @@ function commitWorkingArtifactToDestination(
       } catch {}
       dstFd = null;
     }
-    if (createdDestination) {
-      try {
-        const checkCreated = inspectPathLstat(resolvedDestination);
-        if (checkCreated.status === "present" && !checkCreated.stats.isSymbolicLink()) {
-          rmSync(resolvedDestination, { force: true });
-        }
-      } catch {
-        // Best-effort cleanup of partial file created exclusively by this invocation.
-      }
+    if (createdDestination && createdIdentity !== null) {
+      unlinkRegularFileIfIdentityMatchesSync(resolvedDestination, createdIdentity);
     }
     if (error instanceof ExclusiveCommitError) {
       throw error;
@@ -1649,14 +1755,13 @@ export class AndroidReleaseSigner {
 
       // Compute verified SHA-256 before exclusive commit, then verify final non-symlink destination SHA-256.
       const workingSha256 = await sha256File(verifiedWorkingOutputPath);
-      let destinationCreatedByCurrentRun = false;
+      let committedDestinationIdentity: FileIdentitySnapshot | null = null;
       try {
-        commitWorkingArtifactToDestination(
+        committedDestinationIdentity = commitWorkingArtifactToDestination(
           verifiedWorkingOutputPath,
           signedPath,
           request.abortSignal
         );
-        destinationCreatedByCurrentRun = true;
       } catch (error) {
         const isCancelled =
           error instanceof ExclusiveCommitError && error.kind === "cancelled";
@@ -1694,13 +1799,8 @@ export class AndroidReleaseSigner {
         }
         finalSha256 = await sha256File(signedPath);
       } catch (error) {
-        if (destinationCreatedByCurrentRun) {
-          try {
-            const check = inspectPathLstat(signedPath);
-            if (check.status === "present" && !check.stats.isSymbolicLink()) {
-              rmSync(signedPath, { force: true });
-            }
-          } catch {}
+        if (committedDestinationIdentity !== null) {
+          unlinkRegularFileIfIdentityMatchesSync(signedPath, committedDestinationIdentity);
         }
         return finish({
           status: "FAIL",
@@ -1718,19 +1818,14 @@ export class AndroidReleaseSigner {
       }
 
       if (finalSha256 !== workingSha256) {
-        if (destinationCreatedByCurrentRun) {
-          try {
-            const check = inspectPathLstat(signedPath);
-            if (check.status === "present" && !check.stats.isSymbolicLink()) {
-              rmSync(signedPath, { force: true });
-            }
-          } catch {}
+        if (committedDestinationIdentity !== null) {
+          unlinkRegularFileIfIdentityMatchesSync(signedPath, committedDestinationIdentity);
         }
         return finish({
           status: "FAIL",
           executed: true,
           errorCode: "REL_SIGNATURE_VERIFICATION_FAILED",
-          summary: "Post-write output SHA-256 verification failed; removed corrupted output artifact.",
+          summary: "Post-write output SHA-256 verification failed; identity-verified corrupted output artifact removed.",
           signingKeyRole: expectedCert.keyRole,
           sourceArtifactSha256: sourceSha256,
           signedArtifactPath: null,

@@ -74,7 +74,7 @@ function buildFilteredBridgeEnv(request: AntigravityMcpConnectRequest): Record<s
   if (request.stdio.modelMaxRetries !== undefined) {
     filtered["AGY_MODEL_MAX_RETRIES"] = String(request.stdio.modelMaxRetries);
   }
-  if (request.stdio.agyBinary !== undefined && request.stdio.agyBinary.trim().length > 0) {
+  if (typeof request.stdio.agyBinary === "string" && request.stdio.agyBinary.trim().length > 0) {
     filtered["AGY_BINARY"] = request.stdio.agyBinary.trim();
   }
   if (request.authToken !== undefined && request.authToken.length > 0) {

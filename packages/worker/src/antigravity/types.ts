@@ -58,8 +58,8 @@ export interface AntigravityBridgeStdioConfig {
   readonly modelCooldownSeconds?: number;
   /** Bridge-internal retries per model (`AGY_MODEL_MAX_RETRIES`, bounded; defaults to 0). */
   readonly modelMaxRetries?: number;
-  /** Optional `AGY_BINARY` executable override. */
-  readonly agyBinary?: string;
+  /** Optional `AGY_BINARY` executable override (absent/null/blank uses bridge default). */
+  readonly agyBinary?: string | null;
   /** Optional base environment map (allowlisted before spawning the bridge). */
   readonly baseEnv?: Readonly<Record<string, string | undefined>>;
 }

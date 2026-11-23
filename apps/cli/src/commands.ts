@@ -5,7 +5,6 @@ import {
   lstatSync,
   readFileSync,
   realpathSync,
-  rmSync,
   statSync
 } from "node:fs";
 import { hostname } from "node:os";
@@ -24,6 +23,7 @@ import {
   assertPathAbsentAndNotSymlink,
   assertRegularNonSymlinkFile,
   canonicalizePathSafely,
+  captureRegularFileIdentity,
   createFactoryRepositories,
   createMultiProjectCoordinatorFromFactoryConfig,
   createPostgresDatabaseFromConfig,
@@ -32,6 +32,7 @@ import {
   DEFAULT_RELEASE_SIGNING_POLICY,
   DEFAULT_SLOT_RESOURCE_TYPE,
   evaluateReleaseSigningGate,
+  type FileIdentitySnapshot,
   type VersionedPricingTable,
   FactoryConfigError,
   inspectPathLstat,
@@ -50,6 +51,7 @@ import {
   SchedulerError,
   SecretStoreRegistry,
   SpecRevisionGovernanceService,
+  unlinkRegularFileIfIdentityMatches,
   validateRelativeStorageRef,
   WorkflowEngine,
   WorkflowError,
@@ -2729,7 +2731,11 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
       signResult.signedArtifactSha256 !== null &&
       signResult.signatureVerified
     ) {
+      const signedOutputIdentity: FileIdentitySnapshot | null = captureRegularFileIdentity(
+        signResult.signedArtifactPath
+      );
       let storedNonDeduplicatedPath: string | null = null;
+      let storedOutputIdentity: FileIdentitySnapshot | null = null;
       try {
         let storageRef = signResult.signedArtifactPath;
         let fileName = `${artifact.id}-signed.${artifact.artifactType}`;
@@ -2748,6 +2754,7 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
           byteLength = stored.byteLength;
           if (!stored.deduplicated) {
             storedNonDeduplicatedPath = stored.absolutePath;
+            storedOutputIdentity = captureRegularFileIdentity(stored.absolutePath);
           }
         }
 
@@ -2807,22 +2814,27 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
         });
         signedArtifactId = persisted.signedArtifact.id;
       } catch (registrationError) {
-        // V3R-001 Failure Scenario 15: Clean up unregistered signed output & newly copied store file
-        // (NEVER touching sourceArtifactPath!), record a FAIL signing event with null signedArtifactId,
-        // and refuse PASS output.
-        for (const candidateCleanup of [signResult.signedArtifactPath, storedNonDeduplicatedPath]) {
+        // V3R-001 Failure Scenario 15 + V5R-001: Clean up unregistered signed output & newly copied
+        // store file ONLY when OS file identity (dev, ino, birthtimeNs) and SHA-256 still match the
+        // exact file created by this invocation (NEVER touching sourceArtifactPath or replaced files!).
+        const cleanupTargets: readonly {
+          readonly path: string | null;
+          readonly identity: FileIdentitySnapshot | null;
+        }[] = [
+          { path: signResult.signedArtifactPath, identity: signedOutputIdentity },
+          { path: storedNonDeduplicatedPath, identity: storedOutputIdentity }
+        ];
+        for (const candidateCleanup of cleanupTargets) {
           if (
-            candidateCleanup !== null &&
-            normalizeForFsCompare(candidateCleanup) !== normalizeForFsCompare(sourceArtifactPath)
+            candidateCleanup.path !== null &&
+            candidateCleanup.identity !== null &&
+            normalizeForFsCompare(candidateCleanup.path) !== normalizeForFsCompare(sourceArtifactPath)
           ) {
-            try {
-              const cleanupCheck = inspectPathLstat(candidateCleanup);
-              if (cleanupCheck.status === "present" && !cleanupCheck.stats.isSymbolicLink()) {
-                rmSync(candidateCleanup, { force: true });
-              }
-            } catch {
-              // Best-effort cleanup of unregistered output file created by this invocation.
-            }
+            await unlinkRegularFileIfIdentityMatches(
+              candidateCleanup.path,
+              candidateCleanup.identity,
+              signResult.signedArtifactSha256
+            );
           }
         }
         const regReason = `Signed artifact registration failed after cryptographic signing: ${registrationError instanceof Error ? registrationError.message : String(registrationError)}`;

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import { redactSecretsFromText } from "../config/secrets.js";
 import { WorktreeError } from "./errors.js";
 import type {
@@ -26,6 +27,7 @@ const EXCLUDED_CACHE_DIRECTORY_SEGMENTS = new Set([
   "recordings",
   "build",
   "builds",
+  ".utmp",
   "node_modules",
   ".git"
 ]);
@@ -37,17 +39,28 @@ const EXCLUDED_FILE_PATTERNS: readonly RegExp[] = [
 
 export class ChildProcessGitRunner implements GitCommandRunner {
   readonly #gitExecutable: string;
+  readonly #sourceEnv: Readonly<Record<string, string | undefined>> | undefined;
 
-  public constructor(gitExecutable = "git") {
+  public constructor(
+    gitExecutable = "git",
+    sourceEnv?: Readonly<Record<string, string | undefined>>
+  ) {
     this.#gitExecutable = gitExecutable;
+    this.#sourceEnv = sourceEnv;
   }
 
   public async exec(args: readonly string[], cwd: string): Promise<GitExecResult> {
     try {
+      const sanitizedEnv = buildSanitizedSubprocessEnv({
+        profile: "static_check",
+        parentEnv: this.#sourceEnv ?? process.env,
+        platform: process.platform
+      });
       const { stdout, stderr } = await execFileAsync(this.#gitExecutable, [...args], {
         cwd,
         windowsHide: true,
-        maxBuffer: GIT_MAX_BUFFER_BYTES
+        maxBuffer: GIT_MAX_BUFFER_BYTES,
+        env: sanitizedEnv
       });
       return {
         exitCode: 0,

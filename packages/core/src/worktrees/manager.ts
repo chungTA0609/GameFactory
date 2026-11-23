@@ -76,8 +76,33 @@ function pathsEqual(a: string, b: string): boolean {
 }
 
 function isSubpath(parent: string, child: string): boolean {
-  const rel = relative(resolve(parent), resolve(child));
+  const normParent =
+    process.platform === "win32" ? resolve(parent).toLowerCase() : resolve(parent);
+  const normChild =
+    process.platform === "win32" ? resolve(child).toLowerCase() : resolve(child);
+  const rel = relative(normParent, normChild);
   return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function canonicalizeExistingAncestorPath(targetPath: string): string {
+  const resolvedTarget = resolve(targetPath);
+  const suffixSegments: string[] = [];
+  let cursor = resolvedTarget;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      return resolvedTarget;
+    }
+    const seg = relative(parent, cursor);
+    suffixSegments.unshift(seg);
+    cursor = parent;
+  }
+  try {
+    const realBase = realpathSync.native(cursor);
+    return suffixSegments.length > 0 ? resolve(realBase, ...suffixSegments) : realBase;
+  } catch {
+    return resolvedTarget;
+  }
 }
 
 function normalizeUnityProjectRelativePathInput(rawRel: string): string {
@@ -215,10 +240,26 @@ export class FixedWorktreeManager {
     const worktreesRoot = resolve(config.worktreesRoot);
     const slotPath = resolve(worktreesRoot, slotId);
 
-    if (pathsEqual(repoRoot, slotPath) || isSubpath(slotPath, repoRoot)) {
+    const canonicalRepoRoot = canonicalizeExistingAncestorPath(repoRoot);
+    const canonicalWorktreesRoot = canonicalizeExistingAncestorPath(worktreesRoot);
+    const canonicalSlotPath = canonicalizeExistingAncestorPath(slotPath);
+
+    const overlapsRepo = (candidateRepo: string, candidateTarget: string): boolean =>
+      pathsEqual(candidateRepo, candidateTarget) ||
+      isSubpath(candidateRepo, candidateTarget) ||
+      isSubpath(candidateTarget, candidateRepo);
+
+    if (
+      overlapsRepo(repoRoot, slotPath) ||
+      overlapsRepo(canonicalRepoRoot, canonicalSlotPath) ||
+      pathsEqual(repoRoot, worktreesRoot) ||
+      isSubpath(repoRoot, worktreesRoot) ||
+      pathsEqual(canonicalRepoRoot, canonicalWorktreesRoot) ||
+      isSubpath(canonicalRepoRoot, canonicalWorktreesRoot)
+    ) {
       throw new WorktreeError(
         "WT_NOT_ISOLATED_WORKTREE",
-        `Persistent slot path "${slotPath}" must be isolated from primary repository root "${repoRoot}".`,
+        `Persistent slot path "${slotPath}" (under worktreesRoot "${worktreesRoot}") must be isolated from primary repository root "${repoRoot}".`,
         { slotId, worktreePath: slotPath }
       );
     }
