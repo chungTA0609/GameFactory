@@ -26,9 +26,9 @@ corepack pnpm run factory -- review history --task <task-id>
 
 Reading status views consumes **0 LLM tokens**, preserves `null`/`unknown` for unreported billable metrics (never inventing `$0`), and NEVER creates or implies approval.
 
-## Computed Feature Completion Semantics (Model A — Proposed `P3H-001`)
+## Computed Feature Completion Semantics (Model A — Approved `P3H-001`)
 
-Feature completion is computed read-only by `WorkflowEngine.checkFeatureCompletionEligibility()` rather than persisted via a separate `features.status = 'completed'` transition (see [ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT.md](architecture/ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT.md), currently `PROPOSED — Pending Human Review`):
+Feature completion is computed read-only by `WorkflowEngine.checkFeatureCompletionEligibility()` rather than persisted via a separate `features.status = 'completed'` transition (see [ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT_v1.1_APPROVED.md](architecture/ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT_v1.1_APPROVED.md), `APPROVED — Human System Owner`):
 
 | Field | Meaning |
 |---|---|

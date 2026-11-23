@@ -129,7 +129,7 @@ Notes:
 corepack pnpm run factory -- tasks list --config .\factory.config.yaml --project my-mobile-game --feature market-stall-interaction
 corepack pnpm run factory -- status --config .\factory.config.yaml --project my-mobile-game --feature market-stall-interaction --json
 ```
-Status semantics (Model A — Computed Feature Completion; see `docs/architecture/ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT.md`, `PROPOSED — Pending Human Review`):
+Status semantics (Model A — Computed Feature Completion; see [ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT_v1.1_APPROVED.md](architecture/ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT_v1.1_APPROVED.md), `APPROVED — Human System Owner`):
 - `featureStatus` is the persisted `features.status` governance field (typically `spec_approved` once a spec revision is approved); `eligibleForCompletion` is the authoritative computed completion predicate derived read-only from the active immutable revision and Human Review gates (`per_task` / `milestone_only`).
 - `productionEligible` reflects spec-governance readiness for task execution, **not** production release signing authorization; `releaseApprovals` (`factory release status`) remains a strictly separate human gate.
 - Reading `factory status` is strictly read-only (0 PostgreSQL writes, 0 LLM calls).
