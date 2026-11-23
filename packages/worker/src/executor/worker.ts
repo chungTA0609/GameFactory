@@ -5,6 +5,7 @@ import {
   type CommitTaskChangesResult,
   type DependencyReleaseEligibility,
   type FailureClassCategory,
+  type HandleFailedAttemptInput,
   type HandleFailedAttemptResult,
   type LeaseHeartbeatHandle,
   type StaticCheckRunResult,
@@ -155,6 +156,7 @@ export class StatelessCodeSceneWorker {
     let activeTaskState: TaskState = task.currentState;
     let enteredRunning = false;
     let enteredStaticCheck = false;
+    let worktreePreparedAtMs: number | null = null;
 
     const buildMetadata = (): StatelessWorkerRunMetadata => {
       const finishedMs = Date.now();
@@ -218,7 +220,17 @@ export class StatelessCodeSceneWorker {
       }
     };
 
-    const blockLeasesForRecovery = async (reason: string): Promise<void> => {
+    const blockLeasesForRecovery = async (
+      reason: string
+    ): Promise<{
+      readonly allConfirmed: boolean;
+      readonly dispositions: readonly {
+        readonly leaseId: string;
+        readonly observedStatus: string;
+        readonly confirmedQuarantined: boolean;
+        readonly detail: string;
+      }[];
+    }> => {
       leaseRetainedForRecovery = true;
       leaseReleased = false;
       await stopHeartbeatSafely();
@@ -227,24 +239,63 @@ export class StatelessCodeSceneWorker {
           claim: typeof slot.lease | NonNullable<typeof slot.branchLease>,
           blockReason: string,
           actor: string
-        ) => Promise<unknown>;
+        ) => Promise<{ readonly status?: string; readonly fencingToken?: number } | undefined>;
       };
-      if (typeof mgr.markResourceLeaseRecoveryBlocked !== "function") {
-        return;
-      }
       const claimToken = heartbeat?.currentClaim ?? slot.lease;
-      try {
-        await mgr.markResourceLeaseRecoveryBlocked(claimToken, reason, input.actor);
-      } catch {
-        // Lease may already be expired or recovery_blocked; never release it.
-      }
-      if (slot.branchLease !== undefined) {
+      const protectedLeases = [
+        claimToken,
+        ...(slot.branchLease !== undefined ? [slot.branchLease] : [])
+      ].sort((a, b) => (a.leaseId < b.leaseId ? -1 : a.leaseId > b.leaseId ? 1 : 0));
+
+      const dispositions: Array<{
+        readonly leaseId: string;
+        readonly observedStatus: string;
+        readonly confirmedQuarantined: boolean;
+        readonly detail: string;
+      }> = [];
+
+      for (const token of protectedLeases) {
+        if (typeof mgr.markResourceLeaseRecoveryBlocked !== "function") {
+          dispositions.push({
+            leaseId: token.leaseId,
+            observedStatus: "unknown",
+            confirmedQuarantined: false,
+            detail: "leaseManager does not support markResourceLeaseRecoveryBlocked; lease retained unreleased."
+          });
+          continue;
+        }
         try {
-          await mgr.markResourceLeaseRecoveryBlocked(slot.branchLease, reason, input.actor);
-        } catch {
-          // Preserve fail-closed disposition.
+          const updated = await mgr.markResourceLeaseRecoveryBlocked(token, reason, input.actor);
+          if (updated !== undefined && updated.status === "recovery_blocked") {
+            dispositions.push({
+              leaseId: token.leaseId,
+              observedStatus: "recovery_blocked",
+              confirmedQuarantined: true,
+              detail: "Confirmed recovery_blocked."
+            });
+          } else {
+            dispositions.push({
+              leaseId: token.leaseId,
+              observedStatus: updated?.status ?? "not_found",
+              confirmedQuarantined: false,
+              detail: `Expected recovery_blocked but observed ${updated?.status ?? "undefined"}.`
+            });
+          }
+        } catch (err) {
+          dispositions.push({
+            leaseId: token.leaseId,
+            observedStatus: "unknown",
+            confirmedQuarantined: false,
+            detail: sanitizeErrorText(err, input.knownSecrets)
+          });
         }
       }
+
+      return {
+        allConfirmed:
+          dispositions.length > 0 && dispositions.every((d) => d.confirmedQuarantined),
+        dispositions
+      };
     };
 
     const releaseLeaseSafely = async (): Promise<void> => {
@@ -255,15 +306,35 @@ export class StatelessCodeSceneWorker {
         return;
       }
       if (!leaseReleased) {
+        const claimToken = heartbeat?.currentClaim ?? slot.lease;
+        const protectedLeases = [
+          claimToken,
+          ...(slot.branchLease !== undefined ? [slot.branchLease] : [])
+        ];
         try {
-          const claimToken = heartbeat?.currentClaim ?? slot.lease;
-          await this.#deps.leaseManager.releaseClaimedLease(claimToken, input.actor);
-          if (slot.branchLease !== undefined) {
-            await this.#deps.leaseManager.releaseResourceLease(slot.branchLease, input.actor);
+          const mgr = this.#deps.leaseManager as unknown as {
+            releaseMultipleResourceLeasesAtomically?: (
+              tokens: readonly (typeof slot.lease | NonNullable<typeof slot.branchLease>)[],
+              releaseActor: string
+            ) => Promise<unknown>;
+          };
+          if (
+            protectedLeases.length > 1 &&
+            typeof mgr.releaseMultipleResourceLeasesAtomically === "function"
+          ) {
+            await mgr.releaseMultipleResourceLeasesAtomically(protectedLeases, input.actor);
+          } else {
+            await this.#deps.leaseManager.releaseClaimedLease(claimToken, input.actor);
+            if (slot.branchLease !== undefined) {
+              await this.#deps.leaseManager.releaseResourceLease(slot.branchLease, input.actor);
+            }
           }
           leaseReleased = true;
-        } catch {
+        } catch (releaseErr) {
           leaseReleased = false;
+          await blockLeasesForRecovery(
+            `Atomic multi-lease release failed: ${sanitizeErrorText(releaseErr, input.knownSecrets)}`
+          );
         }
       }
     };
@@ -353,9 +424,96 @@ export class StatelessCodeSceneWorker {
             beforeTaskRef,
             actor: input.actor,
             confirmNoUserChanges: true,
+            taskProvenance: {
+              authorizedScope: task.scope,
+              cleanBeforeTaskStart: true,
+              preExistingUntrackedPaths: [],
+              ...(worktreePreparedAtMs !== null ? { taskStartedAtMs: worktreePreparedAtMs } : {})
+            },
             ...(heartbeat !== null ? { abortSignal: heartbeat.signal } : {}),
             failureReason: sanitizedReason,
-            resolveTask: async ({ rollbackClean, rollbackReason }) => {
+            resolveTask: async ({ rollbackClean, rollbackReason, tx, deferAuditEvent }) => {
+              const coordinatorWithTx = this.#deps.budgetCoordinator as unknown as {
+                resolveFailedAttemptWithBudgetInTransaction?: (
+                  arg: HandleFailedAttemptInput,
+                  txExecutor: NonNullable<typeof tx>
+                ) => Promise<{
+                  readonly classification: HandleFailedAttemptResult["classification"];
+                  readonly usage: HandleFailedAttemptResult["usage"];
+                  readonly cycle: HandleFailedAttemptResult["cycle"];
+                  readonly taskLifetimeUsage: HandleFailedAttemptResult["taskLifetimeUsage"];
+                  readonly workflowResult: {
+                    readonly decision: HandleFailedAttemptResult["workflowResult"]["decision"];
+                    readonly task: HandleFailedAttemptResult["workflowResult"]["task"];
+                    readonly newAttempt?: HandleFailedAttemptResult["workflowResult"]["newAttempt"];
+                    readonly deferredAuditEvent: import("@game-factory/core").AppendAuditEventInput;
+                  };
+                }>;
+              };
+              if (
+                tx !== undefined &&
+                deferAuditEvent === true &&
+                typeof coordinatorWithTx.resolveFailedAttemptWithBudgetInTransaction === "function"
+              ) {
+                const effectiveHealthy =
+                  params.stateHealthy && rollbackClean && !(heartbeat?.failed ?? false);
+                const fullReason =
+                  rollbackClean || rollbackReason === undefined
+                    ? sanitizedReason
+                    : `${sanitizedReason} | Rollback blocked: ${rollbackReason}`;
+                const inTxResolved = await coordinatorWithTx.resolveFailedAttemptWithBudgetInTransaction(
+                  {
+                    taskId: task.id,
+                    failedAttemptId: attempt.id,
+                    expectedSpecRevisionId: task.specRevisionId,
+                    expectedSpecRevision: claim.specRevision,
+                    expectedSnapshotHash: claim.snapshotHash,
+                    actor: input.actor,
+                    failureCategory: rollbackClean ? params.failureCategory : "lease_or_recovery_error",
+                    failureReason: fullReason,
+                    retryAttemptIdempotencyKey: `retry:${attempt.id}:${attempt.attemptNumber + 1}`,
+                    beforeTaskRef,
+                    ...(input.taskLifetimeMaxTokens !== undefined
+                      ? { taskLifetimeMaxTokens: input.taskLifetimeMaxTokens }
+                      : {}),
+                    ...(input.taskLifetimeMaxTurns !== undefined
+                      ? { taskLifetimeMaxTurns: input.taskLifetimeMaxTurns }
+                      : {}),
+                    stateHealthy: effectiveHealthy
+                  },
+                  tx
+                );
+                retryResolution = {
+                  ...inTxResolved,
+                  workflowResult: {
+                    decision: inTxResolved.workflowResult.decision,
+                    task: inTxResolved.workflowResult.task,
+                    ...(inTxResolved.workflowResult.newAttempt !== undefined
+                      ? { newAttempt: inTxResolved.workflowResult.newAttempt }
+                      : {}),
+                    auditEvent: {
+                      id: "deferred-phase-c-audit",
+                      projectId: task.projectId,
+                      featureRecordId: task.featureRecordId,
+                      specRevisionId: task.specRevisionId,
+                      taskId: task.id,
+                      attemptId: attempt.id,
+                      reviewActionId: null,
+                      eventType: inTxResolved.workflowResult.deferredAuditEvent.eventType,
+                      actor: input.actor,
+                      payload: inTxResolved.workflowResult.deferredAuditEvent.payload ?? {},
+                      createdAt: new Date().toISOString()
+                    }
+                  }
+                };
+                activeTaskState = inTxResolved.workflowResult.task.currentState;
+                return {
+                  finalTaskState: inTxResolved.workflowResult.task.currentState,
+                  canRetry: inTxResolved.workflowResult.decision.canRetry,
+                  deferredAuditEvents: [inTxResolved.workflowResult.deferredAuditEvent]
+                };
+              }
+
               const resolved = await runResolution(rollbackClean, rollbackReason);
               return {
                 finalTaskState: resolved.workflowResult.task.currentState,
@@ -367,7 +525,11 @@ export class StatelessCodeSceneWorker {
           const rollbackMsg = sanitizeErrorText(rollbackError, input.knownSecrets);
           await blockLeasesForRecovery(`Fenced rollback threw error: ${rollbackMsg}`);
           if (retryResolution === null) {
-            await runResolution(false, rollbackMsg);
+            try {
+              await runResolution(false, rollbackMsg);
+            } catch {
+              // Preserve fail-closed blocked outcome even if secondary DB resolution fails.
+            }
           }
           return makeResult({
             status: "BLOCKED",
@@ -382,7 +544,9 @@ export class StatelessCodeSceneWorker {
           leaseReleased = rollbackOutcome.leasesReleased;
           leaseRetainedForRecovery = false;
           const resolvedTaskState: TaskState =
-            retryResolution?.workflowResult.task.currentState ?? activeTaskState;
+            retryResolution?.workflowResult.task.currentState ??
+            rollbackOutcome.finalTaskState ??
+            activeTaskState;
           activeTaskState = resolvedTaskState;
           const canRetry =
             retryResolution !== null &&
@@ -396,13 +560,14 @@ export class StatelessCodeSceneWorker {
           });
         }
 
-        // Uncertain rollback: keep protected leases recovery_blocked and NEVER schedule retry!
+        // Uncertain or unconfirmed rollback (`recovery_blocked` or `recovery_unconfirmed`):
+        // NEVER release leases and NEVER schedule retry!
         leaseReleased = false;
         leaseRetainedForRecovery = true;
         return makeResult({
           status: "BLOCKED",
-          finalTaskState: activeTaskState,
-          summary: `${sanitizedReason} -> Rollback uncertain (${rollbackOutcome.reason}); protected lease(s) retained as recovery_blocked.`,
+          finalTaskState: rollbackOutcome.finalTaskState ?? activeTaskState,
+          summary: `${sanitizedReason} -> Rollback ${rollbackOutcome.status} (${rollbackOutcome.reason}); protected lease(s) not released.`,
           errorCode: rollbackOutcome.errorCode ?? params.errorCode
         });
       }
@@ -508,6 +673,7 @@ export class StatelessCodeSceneWorker {
       unityProjectPath = prepared.unityProjectPath;
       gitBranch = prepared.branchName;
       beforeTaskRef = prepared.beforeTaskRef;
+      worktreePreparedAtMs = Date.now();
 
       // 4. Start active lease heartbeat so long provider runs and Unity compilation stay fenced & alive.
       heartbeat = this.#deps.leaseManager.startLeaseHeartbeat(slot.lease, {
@@ -953,11 +1119,13 @@ export class StatelessCodeSceneWorker {
         }
       }
 
-      if (enteredRunning && worktreePath !== null) {
-        // Unhandled exception after entering Running with a prepared worktree where
-        // rollback/resolution could not complete -> NEVER release lease blindly!
+      if (heartbeat?.failed === true || (enteredRunning && worktreePath !== null)) {
+        // Heartbeat failure OR unhandled exception after entering Running with a prepared worktree
+        // where rollback/resolution could not complete -> NEVER release lease blindly!
         await blockLeasesForRecovery(
-          `Unhandled worker exception with uncertain worktree state: ${message}`
+          heartbeat?.failed === true
+            ? `Lease heartbeat failed before worker exception exit: ${message}`
+            : `Unhandled worker exception with uncertain worktree state: ${message}`
         );
       } else {
         await releaseLeaseSafely();
@@ -971,10 +1139,15 @@ export class StatelessCodeSceneWorker {
         errorCode
       });
     } finally {
-      // Conditional finalizer (P4-T04): ALWAYS stop heartbeat; NEVER release leases on uncertainty!
+      // Conditional finalizer (P4-T04 + F03): ALWAYS stop heartbeat; NEVER release leases on
+      // uncertainty or heartbeat failure — explicitly quarantine BOTH slot and branch leases!
       await stopHeartbeatSafely();
-      if (!leaseReleased && !leaseRetainedForRecovery && !(heartbeat?.failed ?? false)) {
-        if (!enteredRunning || worktreePath === null) {
+      if (!leaseReleased && !leaseRetainedForRecovery) {
+        if (heartbeat?.failed === true) {
+          await blockLeasesForRecovery(
+            `Lease heartbeat failed before worker exit (${heartbeat.failureError?.message ?? "heartbeat lost"}); quarantining slot and companion branch lease(s).`
+          );
+        } else if (!enteredRunning || worktreePath === null) {
           await releaseLeaseSafely();
         } else {
           await blockLeasesForRecovery(

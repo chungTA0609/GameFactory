@@ -694,4 +694,86 @@ export class BudgetRetryCoordinator {
       workflowResult
     };
   }
+
+  /**
+   * Executes failed-attempt budget evaluation & workflow resolution strictly INSIDE an
+   * existing caller-owned Phase C transaction (deferring Tier 9 `audit_events` until after
+   * Tier 7 lease verification & atomic multi-lease release).
+   */
+  public async resolveFailedAttemptWithBudgetInTransaction(
+    input: HandleFailedAttemptInput,
+    tx: SqlExecutor
+  ): Promise<{
+    readonly classification: FailureClassification;
+    readonly usage: AccumulatedBudgetUsage;
+    readonly cycle: BudgetCycleBoundary;
+    readonly taskLifetimeUsage: AccumulatedBudgetUsage;
+    readonly workflowResult: import("../workflow/types.js").ResolveFailedTaskInTxResult;
+  }> {
+    const classification = classifyFailureForRetry(input.failureCategory, input.failureReason);
+    const summary = await this.loadTaskBudgetUsageSummary(
+      {
+        taskId: input.taskId,
+        attemptId: input.failedAttemptId,
+        expectedSpecRevisionId: input.expectedSpecRevisionId
+      },
+      tx
+    );
+
+    const hasUnattributedLlmUsage = summary.unattributedLlmUsageCount > 0;
+    const effectiveStateHealthy = input.stateHealthy !== false && !hasUnattributedLlmUsage;
+
+    const forceBlockReason =
+      input.stateHealthy === false
+        ? `Unhealthy lease/budget/recovery state blocks retry fail-closed (${input.failureReason}).`
+        : hasUnattributedLlmUsage
+          ? `Found ${summary.unattributedLlmUsageCount} unattributed LLM tool_usage_records (attempt_id IS NULL) on task "${input.taskId}"; blocking retry fail-closed.`
+          : !classification.retryable
+            ? classification.reason
+            : undefined;
+
+    const includeCycleTokensUsed =
+      !summary.currentCycleUsage.hasUnknownTokenMetrics ||
+      summary.currentCycleUsage.knownTotalTokens > 0;
+
+    const workflowResult = await this.#workflow.resolveFailedTaskInTransaction(
+      {
+        taskId: input.taskId,
+        failedAttemptId: input.failedAttemptId,
+        expectedSpecRevisionId: input.expectedSpecRevisionId,
+        expectedSpecRevision: input.expectedSpecRevision,
+        expectedSnapshotHash: input.expectedSnapshotHash,
+        actor: input.actor,
+        ...(includeCycleTokensUsed ? { tokensUsed: summary.currentCycleUsage.knownTotalTokens } : {}),
+        turnsUsed: summary.currentCycleUsage.turnsUsed,
+        ...(input.taskLifetimeMaxTokens !== undefined
+          ? {
+              taskLifetimeMaxTokens: input.taskLifetimeMaxTokens,
+              taskLifetimeTokensUsed: summary.taskLifetimeUsage.knownTotalTokens
+            }
+          : {}),
+        ...(input.taskLifetimeMaxTurns !== undefined
+          ? {
+              taskLifetimeMaxTurns: input.taskLifetimeMaxTurns,
+              taskLifetimeTurnsUsed: summary.taskLifetimeUsage.turnsUsed
+            }
+          : {}),
+        recoverable: classification.retryable && effectiveStateHealthy,
+        ...(forceBlockReason !== undefined ? { forceBlockReason } : {}),
+        ...(input.retryAttemptIdempotencyKey !== undefined
+          ? { retryAttemptIdempotencyKey: input.retryAttemptIdempotencyKey }
+          : {}),
+        ...(input.beforeTaskRef !== undefined ? { beforeTaskRef: input.beforeTaskRef } : {})
+      },
+      tx
+    );
+
+    return {
+      classification,
+      usage: summary.currentCycleUsage,
+      cycle: summary.cycle,
+      taskLifetimeUsage: summary.taskLifetimeUsage,
+      workflowResult
+    };
+  }
 }

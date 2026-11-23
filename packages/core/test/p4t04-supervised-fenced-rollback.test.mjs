@@ -575,6 +575,10 @@ test("P4-T04 (B1): Clean fenced rollback blocks competing scheduler during clean
       beforeTaskRef: sandbox.beforeRef,
       actor: "worker",
       confirmNoUserChanges: true,
+      taskProvenance: {
+        authorizedScope: ["Assets/Scripts/**"],
+        cleanBeforeTaskStart: true
+      },
       hooks: {
         async beforeReset() {
           // Scenario 11: Competing scheduler attempting to claim slot-1 during cleanup gets SCH_SLOT_CONFLICT (slots_busy)!
@@ -786,6 +790,10 @@ test("P4-T04 (B2): Lease expiry BEFORE cleanup, DURING git reset --hard, and BET
         specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
         taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
         actor: "w3", confirmNoUserChanges: true,
+        taskProvenance: {
+          authorizedScope: ["Assets/Scripts/**"],
+          cleanBeforeTaskStart: true
+        },
         hooks: {
           async betweenResetAndClean() {
             rt.expireLease(slotLease.id);

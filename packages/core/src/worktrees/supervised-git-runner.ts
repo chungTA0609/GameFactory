@@ -7,6 +7,8 @@ import type {
   GitCommandRunner,
   GitExecResult,
   PidLivenessState,
+  ProcessIdentity,
+  ProcessTreeInspectionResult,
   SupervisedGitExecInput,
   SupervisedGitExecResult,
   SupervisedGitOutcome,
@@ -20,11 +22,53 @@ const DEFAULT_KILL_VERIFY_TIMEOUT_MS = 5_000;
 const DEFAULT_KILL_POLL_INTERVAL_MS = 50;
 const DEFAULT_LEASE_CHECK_INTERVAL_MS = 250;
 const MAX_OUTPUT_CAPTURE_BYTES = 16 * 1024 * 1024;
+const PROCESS_CREATION_TIME_TOLERANCE_MS = 2_000;
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => {
     setTimeout(resolvePromise, ms);
   });
+}
+
+function isGitBinaryExecutable(executable: string): boolean {
+  return /^(?:.*[/\\])?git(?:\.exe)?$/i.test(executable.trim());
+}
+
+function normalizeImageName(name: string | null | undefined): string | null {
+  if (typeof name !== "string") {
+    return null;
+  }
+  const trimmed = name.trim();
+  return trimmed.length > 0 ? trimmed.toLowerCase() : null;
+}
+
+/**
+ * Compares two OS process identities to detect PID reuse before termination.
+ * Returns `false` if creation timestamps diverge beyond tolerance or image names disagree.
+ */
+export function processIdentitiesMatch(
+  expected: ProcessIdentity | null | undefined,
+  actual: ProcessIdentity | null | undefined
+): boolean {
+  if (expected === null || expected === undefined || actual === null || actual === undefined) {
+    return true;
+  }
+  if (expected.pid !== actual.pid) {
+    return false;
+  }
+  if (
+    expected.creationTimeMs !== null &&
+    actual.creationTimeMs !== null &&
+    Math.abs(expected.creationTimeMs - actual.creationTimeMs) > PROCESS_CREATION_TIME_TOLERANCE_MS
+  ) {
+    return false;
+  }
+  const expName = normalizeImageName(expected.imageName);
+  const actName = normalizeImageName(actual.imageName);
+  if (expName !== null && actName !== null && expName !== actName) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -51,16 +95,391 @@ export async function probeLocalPidLiveness(pid: number): Promise<PidLivenessSta
   }
 }
 
+interface RawWin32ProcessRow {
+  readonly ProcessId?: unknown;
+  readonly ParentProcessId?: unknown;
+  readonly Name?: unknown;
+  readonly CreationUtc?: unknown;
+  readonly CommandLine?: unknown;
+}
+
+function parseWin32ProcessRow(row: RawWin32ProcessRow): ProcessIdentity | null {
+  if (typeof row.ProcessId !== "number" || !Number.isInteger(row.ProcessId) || row.ProcessId <= 0) {
+    return null;
+  }
+  const parentPid =
+    typeof row.ParentProcessId === "number" && Number.isInteger(row.ParentProcessId)
+      ? row.ParentProcessId
+      : null;
+  const imageName = typeof row.Name === "string" && row.Name.trim().length > 0 ? row.Name.trim() : null;
+  let creationTimeMs: number | null = null;
+  if (typeof row.CreationUtc === "string" && row.CreationUtc.trim().length > 0) {
+    const parsed = Date.parse(row.CreationUtc.trim());
+    if (Number.isFinite(parsed)) {
+      creationTimeMs = parsed;
+    }
+  }
+  const commandLine = typeof row.CommandLine === "string" ? row.CommandLine : null;
+  return {
+    pid: row.ProcessId,
+    parentPid,
+    imageName,
+    creationTimeMs,
+    commandLine
+  };
+}
+
+async function queryWindowsProcessesViaCim(
+  filterPid?: number,
+  sourceEnv?: Readonly<Record<string, string | undefined>>
+): Promise<readonly ProcessIdentity[]> {
+  const filterClause =
+    filterPid !== undefined && Number.isInteger(filterPid) && filterPid > 0
+      ? ` -Filter 'ProcessId = ${filterPid}'`
+      : "";
+  const psScript = [
+    "$ErrorActionPreference = 'Stop'",
+    `$procs = Get-CimInstance Win32_Process${filterClause} | Select-Object ProcessId, ParentProcessId, Name, @{N='CreationUtc';E={if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{''}}}, CommandLine`,
+    "if ($null -eq $procs) { '[]' } else { @($procs) | ConvertTo-Json -Compress }"
+  ].join("; ");
+
+  const probeEnv = buildSanitizedSubprocessEnv({
+    profile: "static_check",
+    parentEnv: sourceEnv ?? process.env,
+    platform: "win32"
+  });
+  const { stdout } = await execFileAsync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", psScript],
+    {
+      windowsHide: true,
+      timeout: 10_000,
+      maxBuffer: 8 * 1024 * 1024,
+      env: probeEnv
+    }
+  );
+  const trimmed = stdout.trim();
+  const parsed: unknown = trimmed.length === 0 ? [] : JSON.parse(trimmed);
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  const identities: ProcessIdentity[] = [];
+  for (const item of list) {
+    if (typeof item === "object" && item !== null) {
+      const id = parseWin32ProcessRow(item as RawWin32ProcessRow);
+      if (id !== null) {
+        identities.push(id);
+      }
+    }
+  }
+  return identities;
+}
+
 /**
- * Terminates strictly the owned child process tree:
- * - On Windows (`win32`): executes `taskkill /PID <pid> /T /F` (never kills unrelated PIDs).
- * - On POSIX: sends `SIGKILL` to the exact child PID.
+ * Reads OS process identity (`pid`, `parentPid`, `imageName`, `creationTimeMs`) for PID-reuse
+ * verification. Returns `null` if the process has already exited or cannot be queried.
+ */
+export async function readLocalProcessIdentity(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+  sourceEnv?: Readonly<Record<string, string | undefined>>
+): Promise<ProcessIdentity | null> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return null;
+  }
+  if (platform === "win32") {
+    try {
+      const rows = await queryWindowsProcessesViaCim(pid, sourceEnv);
+      return rows.find((r) => r.pid === pid) ?? null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const { stdout } = await execFileAsync("ps", ["-o", "pid=,ppid=,comm=", "-p", String(pid)], {
+      timeout: 5_000,
+      maxBuffer: 256 * 1024
+    });
+    const line = stdout.trim();
+    if (line.length === 0) {
+      return null;
+    }
+    const parts = line.split(/\s+/);
+    const parsedPid = Number.parseInt(parts[0] ?? "", 10);
+    const parsedPpid = Number.parseInt(parts[1] ?? "", 10);
+    const imageName = parts.slice(2).join(" ") || null;
+    if (parsedPid !== pid) {
+      return null;
+    }
+    return {
+      pid,
+      parentPid: Number.isInteger(parsedPpid) ? parsedPpid : null,
+      imageName,
+      creationTimeMs: Date.now()
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspects the full owned process tree (root + all transitive descendants, including orphaned
+ * descendants whose parent already exited!).
+ *
+ * - On Windows (`win32`): enumerates `Win32_Process`, checks root `(CreationDate, Name)` identity
+ *   to detect PID reuse, and walks BFS over `ParentProcessId` from `[rootPid, ...observedOwnedPids]`
+ *   filtering out recycled-PID coincidences via `CreationDate`. Fails CLOSED (`reliable: false`)
+ *   if CIM inspection fails.
+ * - On POSIX: probes dedicated process group `-rootPid` (`process.kill(-rootPid, 0)`), which
+ *   affirmatively confirms `ESRCH` only when ZERO processes remain in the process group.
+ */
+export async function inspectLocalProcessTree(
+  rootPid: number,
+  expectedRootIdentity: ProcessIdentity | null,
+  observedOwnedPids: ReadonlyMap<number, ProcessIdentity> = new Map(),
+  platform: NodeJS.Platform = process.platform,
+  sourceEnv?: Readonly<Record<string, string | undefined>>
+): Promise<ProcessTreeInspectionResult> {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) {
+    return {
+      reliable: false,
+      rootAlive: false,
+      rootIdentityMatched: false,
+      survivingDescendants: [],
+      reason: `Invalid root PID (${String(rootPid)}).`
+    };
+  }
+
+  if (platform === "win32") {
+    try {
+      const allProcesses = await queryWindowsProcessesViaCim(undefined, sourceEnv);
+      const byPid = new Map<number, ProcessIdentity>();
+      const childrenByParent = new Map<number, ProcessIdentity[]>();
+      for (const proc of allProcesses) {
+        byPid.set(proc.pid, proc);
+        if (proc.parentPid !== null && proc.parentPid > 0) {
+          const bucket = childrenByParent.get(proc.parentPid) ?? [];
+          bucket.push(proc);
+          childrenByParent.set(proc.parentPid, bucket);
+        }
+      }
+
+      const currentRoot = byPid.get(rootPid) ?? null;
+      let rootAlive = false;
+      let rootIdentityMatched = true;
+      if (currentRoot !== null) {
+        if (processIdentitiesMatch(expectedRootIdentity, currentRoot)) {
+          rootAlive = true;
+          rootIdentityMatched = true;
+        } else {
+          // Root PID is currently occupied by a different process (OS PID reuse)!
+          rootAlive = false;
+          rootIdentityMatched = false;
+        }
+      }
+
+      // BFS from rootPid and every previously observed owned PID to catch orphaned descendants
+      // even after the parent process has already exited (Windows preserves ParentProcessId).
+      const rootCreationFloor = expectedRootIdentity?.creationTimeMs ?? null;
+      const visited = new Set<number>([rootPid]);
+      const queue: Array<{ readonly pid: number; readonly minChildCreationMs: number | null }> = [
+        { pid: rootPid, minChildCreationMs: rootCreationFloor }
+      ];
+
+      for (const [knownPid, knownIdentity] of observedOwnedPids.entries()) {
+        if (!visited.has(knownPid)) {
+          visited.add(knownPid);
+          queue.push({
+            pid: knownPid,
+            minChildCreationMs: knownIdentity.creationTimeMs ?? rootCreationFloor
+          });
+        }
+      }
+
+      const survivingDescendants: ProcessIdentity[] = [];
+      const survivingDescendantPids = new Set<number>();
+
+      // First check if any previously observed descendant PID is STILL alive with matching identity!
+      for (const [knownPid, knownIdentity] of observedOwnedPids.entries()) {
+        if (knownPid === rootPid) {
+          continue;
+        }
+        const liveKnown = byPid.get(knownPid);
+        if (liveKnown !== undefined && processIdentitiesMatch(knownIdentity, liveKnown)) {
+          if (!survivingDescendantPids.has(liveKnown.pid)) {
+            survivingDescendantPids.add(liveKnown.pid);
+            survivingDescendants.push(liveKnown);
+          }
+        }
+      }
+
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        const directChildren = childrenByParent.get(current.pid) ?? [];
+        for (const child of directChildren) {
+          if (child.pid === rootPid) {
+            continue;
+          }
+          // Guard against recycled ParentProcessId: child must not predate its owned parent.
+          if (
+            current.minChildCreationMs !== null &&
+            child.creationTimeMs !== null &&
+            child.creationTimeMs < current.minChildCreationMs - PROCESS_CREATION_TIME_TOLERANCE_MS
+          ) {
+            continue;
+          }
+          if (!survivingDescendantPids.has(child.pid)) {
+            survivingDescendantPids.add(child.pid);
+            survivingDescendants.push(child);
+          }
+          if (!visited.has(child.pid)) {
+            visited.add(child.pid);
+            queue.push({
+              pid: child.pid,
+              minChildCreationMs: child.creationTimeMs ?? current.minChildCreationMs
+            });
+          }
+        }
+      }
+
+      return {
+        reliable: true,
+        rootAlive,
+        rootIdentityMatched,
+        survivingDescendants
+      };
+    } catch (error) {
+      return {
+        reliable: false,
+        rootAlive: true,
+        rootIdentityMatched: false,
+        survivingDescendants: [],
+        reason: `Windows CIM process-tree inspection failed: ${redactSecretsFromText(error instanceof Error ? error.message : String(error))}`
+      };
+    }
+  }
+
+  // POSIX dedicated process-group inspection (`-rootPid`).
+  const rootState = await probeLocalPidLiveness(rootPid);
+  if (rootState === "unknown") {
+    return {
+      reliable: false,
+      rootAlive: true,
+      rootIdentityMatched: false,
+      survivingDescendants: [],
+      reason: `POSIX liveness probe returned unknown for PID ${rootPid}.`
+    };
+  }
+  try {
+    process.kill(-rootPid, 0);
+    // Process group still has at least one live member.
+    return {
+      reliable: true,
+      rootAlive: rootState === "alive",
+      rootIdentityMatched: true,
+      survivingDescendants:
+        rootState === "alive"
+          ? []
+          : [
+              {
+                pid: -rootPid,
+                parentPid: rootPid,
+                imageName: "posix-process-group-member",
+                creationTimeMs: null
+              }
+            ]
+    };
+  } catch (error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (code === "ESRCH") {
+      return {
+        reliable: true,
+        rootAlive: false,
+        rootIdentityMatched: true,
+        survivingDescendants: []
+      };
+    }
+    if (code === "EPERM") {
+      return {
+        reliable: true,
+        rootAlive: rootState === "alive",
+        rootIdentityMatched: true,
+        survivingDescendants:
+          rootState === "alive"
+            ? []
+            : [
+                {
+                  pid: -rootPid,
+                  parentPid: rootPid,
+                  imageName: "posix-process-group-member",
+                  creationTimeMs: null
+                }
+              ]
+      };
+    }
+    return {
+      reliable: false,
+      rootAlive: rootState === "alive",
+      rootIdentityMatched: false,
+      survivingDescendants: [],
+      reason: `POSIX process-group probe failed: ${error instanceof Error ? error.message : String(error)}`
+    };
+  }
+}
+
+async function taskkillPidTreeWindows(
+  pid: number,
+  sourceEnv?: Readonly<Record<string, string | undefined>>
+): Promise<{ readonly ok: boolean; readonly notFound: boolean; readonly detail: string }> {
+  try {
+    const sanitizedEnv = buildSanitizedSubprocessEnv({
+      profile: "static_check",
+      parentEnv: sourceEnv ?? process.env,
+      platform: "win32"
+    });
+    await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      windowsHide: true,
+      timeout: 10_000,
+      maxBuffer: 1024 * 1024,
+      env: sanitizedEnv
+    });
+    return { ok: true, notFound: false, detail: `taskkill /PID ${pid} /T /F succeeded.` };
+  } catch (error) {
+    const errObj = error as { readonly code?: unknown; readonly stderr?: unknown; readonly message?: unknown };
+    const stderr = typeof errObj.stderr === "string" ? errObj.stderr.trim() : "";
+    const detail = stderr.length > 0 ? stderr : (error instanceof Error ? error.message : String(error));
+    if (errObj.code === 128 || /not found/i.test(detail)) {
+      return {
+        ok: true,
+        notFound: true,
+        detail: `PID ${pid} already exited before taskkill (${detail}).`
+      };
+    }
+    return {
+      ok: false,
+      notFound: false,
+      detail: `taskkill /PID ${pid} /T /F failed: ${redactSecretsFromText(detail)}`
+    };
+  }
+}
+
+/**
+ * Identity-validated termination of strictly the owned child process tree:
+ * - On Windows (`win32`): verifies OS process identity (`CreationDate` + `Name`) before killing
+ *   `pid` (preventing PID-reuse termination of unrelated processes!), AND enumerates/terminates
+ *   any surviving owned descendants even if the parent PID already exited.
+ * - On POSIX: terminates the entire dedicated process group (`SIGKILL` to `-pid`).
  */
 export async function terminateOwnedProcessTree(
   pid: number,
   platform: NodeJS.Platform = process.platform,
-  sourceEnv?: Readonly<Record<string, string | undefined>>
-): Promise<{ readonly requested: boolean; readonly ok: boolean; readonly detail: string }> {
+  sourceEnv?: Readonly<Record<string, string | undefined>>,
+  expectedIdentity?: ProcessIdentity | null,
+  observedOwnedPids?: ReadonlyMap<number, ProcessIdentity>
+): Promise<{
+  readonly requested: boolean;
+  readonly ok: boolean;
+  readonly detail: string;
+  readonly identityMismatch?: boolean;
+}> {
   if (!Number.isInteger(pid) || pid <= 0) {
     return {
       requested: false,
@@ -70,84 +489,122 @@ export async function terminateOwnedProcessTree(
   }
 
   if (platform === "win32") {
-    try {
-      const sanitizedEnv = buildSanitizedSubprocessEnv({
-        profile: "static_check",
-        parentEnv: sourceEnv ?? process.env,
-        platform
-      });
-      await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        windowsHide: true,
-        timeout: 10_000,
-        maxBuffer: 1024 * 1024,
-        env: sanitizedEnv
-      });
+    // 1. Inspect current process tree & validate root PID identity BEFORE issuing any kill!
+    const snapshot = await inspectLocalProcessTree(
+      pid,
+      expectedIdentity ?? null,
+      observedOwnedPids ?? new Map(),
+      "win32",
+      sourceEnv
+    );
+    if (!snapshot.reliable) {
+      return {
+        requested: false,
+        ok: false,
+        detail: `Refusing blind termination: ${snapshot.reason ?? "unable to inspect Windows process tree safely."}`
+      };
+    }
+
+    const details: string[] = [];
+    let allOk = true;
+    let requestedAny = false;
+    let identityMismatch = false;
+
+    if (!snapshot.rootIdentityMatched) {
+      identityMismatch = true;
+      details.push(
+        `PID ${pid} identity mismatch (OS PID reuse detected); refused to terminate unrelated process.`
+      );
+    } else if (snapshot.rootAlive) {
+      requestedAny = true;
+      const rootRes = await taskkillPidTreeWindows(pid, sourceEnv);
+      details.push(rootRes.detail);
+      if (!rootRes.ok) {
+        allOk = false;
+      }
+    } else {
+      details.push(`Root PID ${pid} already exited; checking surviving descendants.`);
+    }
+
+    // Terminate any verified surviving descendants (critical when parent exited before taskkill!).
+    for (const descendant of [...snapshot.survivingDescendants].reverse()) {
+      requestedAny = true;
+      const descRes = await taskkillPidTreeWindows(descendant.pid, sourceEnv);
+      details.push(`descendant ${descendant.imageName ?? "proc"}(${descendant.pid}): ${descRes.detail}`);
+      if (!descRes.ok) {
+        allOk = false;
+      }
+    }
+
+    return {
+      requested: requestedAny || snapshot.survivingDescendants.length === 0,
+      ok: allOk && !identityMismatch,
+      detail: details.join(" | "),
+      ...(identityMismatch ? { identityMismatch: true } : {})
+    };
+  }
+
+  // POSIX dedicated process group termination (`-pid` kills parent + all descendants).
+  try {
+    process.kill(-pid, "SIGKILL");
+    return {
+      requested: true,
+      ok: true,
+      detail: `SIGKILL sent to POSIX process group -${pid}.`
+    };
+  } catch (groupError) {
+    const groupCode = (groupError as { readonly code?: unknown }).code;
+    if (groupCode === "ESRCH") {
       return {
         requested: true,
         ok: true,
-        detail: `taskkill /PID ${pid} /T /F succeeded.`
+        detail: `POSIX process group -${pid} already exited before SIGKILL.`
+      };
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+      return {
+        requested: true,
+        ok: true,
+        detail: `SIGKILL sent to PID ${pid} (group kill returned ${String(groupCode)}).`
       };
     } catch (error) {
-      // taskkill exits 128 if the process already exited before taskkill ran;
-      // caller STILL verifies actual PID exit via `probeLocalPidLiveness`!
-      const errObj = error as { readonly code?: unknown; readonly stderr?: unknown; readonly message?: unknown };
-      const stderr = typeof errObj.stderr === "string" ? errObj.stderr.trim() : "";
-      const detail = stderr.length > 0 ? stderr : (error instanceof Error ? error.message : String(error));
-      if (errObj.code === 128 || /not found/i.test(detail)) {
+      const code = (error as { readonly code?: unknown }).code;
+      if (code === "ESRCH") {
         return {
           requested: true,
           ok: true,
-          detail: `Process ${pid} not found during taskkill (${detail}); verifying liveness.`
+          detail: `PID ${pid} already exited before SIGKILL.`
         };
       }
       return {
         requested: true,
         ok: false,
-        detail: `taskkill /PID ${pid} /T /F failed: ${redactSecretsFromText(detail)}`
+        detail: `SIGKILL failed for PID ${pid}: ${error instanceof Error ? error.message : String(error)}`
       };
     }
-  }
-
-  try {
-    process.kill(pid, "SIGKILL");
-    return {
-      requested: true,
-      ok: true,
-      detail: `SIGKILL sent to PID ${pid}.`
-    };
-  } catch (error) {
-    const code = (error as { readonly code?: unknown }).code;
-    if (code === "ESRCH") {
-      return {
-        requested: true,
-        ok: true,
-        detail: `PID ${pid} already exited before SIGKILL.`
-      };
-    }
-    return {
-      requested: true,
-      ok: false,
-      detail: `SIGKILL failed for PID ${pid}: ${error instanceof Error ? error.message : String(error)}`
-    };
   }
 }
 
 /**
- * Supervised Git subprocess runner (`P4-T04`, Architecture v1.0 Section 11).
+ * Supervised Git subprocess runner (`P4-T04`, Architecture v1.0 Section 11 + F02 Repair).
  *
  * Key invariants:
- * 1. Uses `spawn()` with explicit child PID ownership tracking (`childPid`).
- * 2. Enforces wall-clock timeout, external `AbortSignal`, and optional periodic lease fencing checks.
- * 3. NEVER infers termination merely because an `AbortSignal` was emitted: requests Windows
- *    process-tree termination (`taskkill /PID <pid> /T /F`) and affirmatively verifies PID exit
- *    via `isPidAlive(pid)` before concluding termination succeeded.
- * 4. Fails CLOSED (`uncertain: true`) on timeout, abort, lease expiry, termination failure,
- *    lingering child PID (`pid_still_alive`), or unknown PID state (`pid_state_unknown`).
+ * 1. Uses `spawn()` with explicit child PID + OS process identity tracking (`creationTimeMs`, `imageName`).
+ * 2. Attributes real `git` invocations explicitly with `-C <cwd>` so OS process probes can identify
+ *    the target worktree reliably.
+ * 3. Supervises the FULL owned process tree (parent + descendants), NOT just parent `childPid`.
+ *    Parent PID exit alone NEVER proves that potentially mutating descendants have exited!
+ * 4. Validates OS process identity before termination so recycled PIDs NEVER kill unrelated processes.
+ * 5. Fails CLOSED (`uncertain: true`) on timeout, abort, lease expiry, spawn error, termination
+ *    failure, identity mismatch, surviving descendant (`pid_still_alive`), or unknown state (`pid_state_unknown`).
  */
 export class SupervisedGitProcessRunner implements GitCommandRunner {
   readonly #gitExecutable: string;
   readonly #platform: NodeJS.Platform;
   readonly #sourceEnv: Readonly<Record<string, string | undefined>> | undefined;
+  readonly #usesCustomSpawn: boolean;
+  readonly #usesCustomSinglePidProbeOnly: boolean;
   readonly #spawnProcess: (
     command: string,
     args: readonly string[],
@@ -155,31 +612,102 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
       readonly cwd: string;
       readonly env: Record<string, string>;
       readonly windowsHide: boolean;
+      readonly detached?: boolean;
     }
   ) => ChildProcess;
   readonly #terminateProcessTree: (
-    pid: number
-  ) => Promise<{ readonly requested: boolean; readonly ok: boolean; readonly detail: string }>;
+    pid: number,
+    identity?: ProcessIdentity | null,
+    observedOwnedPids?: ReadonlyMap<number, ProcessIdentity>
+  ) => Promise<{
+    readonly requested: boolean;
+    readonly ok: boolean;
+    readonly detail: string;
+    readonly identityMismatch?: boolean;
+  }>;
   readonly #isPidAlive: (pid: number) => Promise<PidLivenessState>;
+  readonly #inspectProcessTree: (
+    rootPid: number,
+    expectedRootIdentity: ProcessIdentity | null,
+    observedOwnedPids?: ReadonlyMap<number, ProcessIdentity>
+  ) => Promise<ProcessTreeInspectionResult>;
+  readonly #readProcessIdentity: (pid: number) => Promise<ProcessIdentity | null>;
   readonly #sleep: (ms: number) => Promise<void>;
 
   public constructor(deps: SupervisedGitProcessRunnerDeps = {}) {
     this.#gitExecutable = deps.gitExecutable ?? "git";
     this.#platform = deps.platform ?? process.platform;
     this.#sourceEnv = deps.sourceEnv;
+    this.#usesCustomSpawn = deps.spawnProcess !== undefined;
+    this.#usesCustomSinglePidProbeOnly =
+      deps.isPidAlive !== undefined && deps.inspectProcessTree === undefined;
+
     this.#spawnProcess =
       deps.spawnProcess ??
-      ((command, args, options) =>
-        spawn(command, [...args], {
+      ((command, args, options) => {
+        const effectiveArgs =
+          isGitBinaryExecutable(command) && args[0] !== "-C"
+            ? ["-C", options.cwd, ...args]
+            : [...args];
+        return spawn(command, effectiveArgs, {
           cwd: options.cwd,
           env: options.env,
           windowsHide: options.windowsHide,
+          // On POSIX, spawn in its own process group so `-pid` contains/kills all descendants.
+          ...(this.#platform !== "win32" ? { detached: true } : {}),
           stdio: ["ignore", "pipe", "pipe"]
-        }));
+        });
+      });
+
     this.#terminateProcessTree =
-      deps.terminateProcessTree ??
-      ((pid) => terminateOwnedProcessTree(pid, this.#platform, this.#sourceEnv));
+      deps.terminateProcessTree !== undefined
+        ? (pid, identity) => deps.terminateProcessTree!(pid, identity)
+        : (pid, identity, observed) =>
+            terminateOwnedProcessTree(pid, this.#platform, this.#sourceEnv, identity, observed);
+
     this.#isPidAlive = deps.isPidAlive ?? probeLocalPidLiveness;
+
+    this.#inspectProcessTree =
+      deps.inspectProcessTree ??
+      (this.#usesCustomSinglePidProbeOnly
+        ? async (rootPid) => {
+            const state = await this.#isPidAlive(rootPid);
+            if (state === "unknown") {
+              return {
+                reliable: false,
+                rootAlive: true,
+                rootIdentityMatched: false,
+                survivingDescendants: [],
+                reason: `Injected isPidAlive returned unknown for PID ${rootPid}.`
+              };
+            }
+            return {
+              reliable: true,
+              rootAlive: state === "alive",
+              rootIdentityMatched: true,
+              survivingDescendants: []
+            };
+          }
+        : (rootPid, expectedIdentity, observed) =>
+            inspectLocalProcessTree(
+              rootPid,
+              expectedIdentity,
+              observed,
+              this.#platform,
+              this.#sourceEnv
+            ));
+
+    this.#readProcessIdentity =
+      deps.readProcessIdentity ??
+      (this.#usesCustomSpawn || this.#usesCustomSinglePidProbeOnly
+        ? async (pid) => ({
+            pid,
+            parentPid: process.pid,
+            imageName: isGitBinaryExecutable(this.#gitExecutable) ? "git.exe" : this.#gitExecutable,
+            creationTimeMs: Date.now()
+          })
+        : (pid) => readLocalProcessIdentity(pid, this.#platform, this.#sourceEnv));
+
     this.#sleep = deps.sleep ?? defaultSleep;
   }
 
@@ -200,19 +728,52 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
     );
   }
 
-  async #waitForVerifiedPidExit(
-    pid: number,
+  async #waitForVerifiedProcessTreeExit(
+    rootPid: number,
+    expectedIdentity: ProcessIdentity | null,
+    observedOwnedPids: Map<number, ProcessIdentity>,
     timeoutMs: number,
     pollIntervalMs: number
-  ): Promise<PidLivenessState> {
+  ): Promise<{
+    readonly state: PidLivenessState;
+    readonly survivingDescendantPids: readonly number[];
+    readonly identityMismatch: boolean;
+    readonly detail?: string;
+  }> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
     for (;;) {
-      const state = await this.#isPidAlive(pid);
-      if (state === "exited" || state === "unknown") {
-        return state;
+      const snapshot = await this.#inspectProcessTree(rootPid, expectedIdentity, observedOwnedPids);
+      if (!snapshot.reliable) {
+        return {
+          state: "unknown",
+          survivingDescendantPids: snapshot.survivingDescendants.map((d) => d.pid),
+          identityMismatch: false,
+          ...(snapshot.reason !== undefined ? { detail: snapshot.reason } : {})
+        };
       }
+
+      for (const desc of snapshot.survivingDescendants) {
+        observedOwnedPids.set(desc.pid, desc);
+      }
+
+      const anyAlive = snapshot.rootAlive || snapshot.survivingDescendants.length > 0;
+      if (!anyAlive) {
+        return {
+          state: "exited",
+          survivingDescendantPids: [],
+          identityMismatch: !snapshot.rootIdentityMatched
+        };
+      }
+
       if (Date.now() >= deadline) {
-        return "alive";
+        return {
+          state: "alive",
+          survivingDescendantPids: snapshot.survivingDescendants.map((d) => d.pid),
+          identityMismatch: !snapshot.rootIdentityMatched,
+          detail: snapshot.survivingDescendants.length > 0
+            ? `Surviving descendant PID(s): ${snapshot.survivingDescendants.map((d) => `${d.imageName ?? "proc"}(${d.pid})`).join(", ")}`
+            : `Root PID ${rootPid} still alive`
+        };
       }
       await this.#sleep(Math.min(pollIntervalMs, Math.max(1, deadline - Date.now())));
     }
@@ -284,7 +845,8 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
       child = this.#spawnProcess(this.#gitExecutable, input.args, {
         cwd: input.cwd,
         env: sanitizedEnv,
-        windowsHide: true
+        windowsHide: true,
+        ...(this.#platform !== "win32" ? { detached: true } : {})
       });
     } catch (error) {
       const msg = redactSecretsFromText(error instanceof Error ? error.message : String(error));
@@ -304,7 +866,34 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
     }
 
     const childPid = typeof child.pid === "number" && child.pid > 0 ? child.pid : null;
+    const observedOwnedPids = new Map<number, ProcessIdentity>();
+    let rootIdentity: ProcessIdentity | null =
+      childPid !== null
+        ? {
+            pid: childPid,
+            parentPid: process.pid,
+            imageName: isGitBinaryExecutable(this.#gitExecutable)
+              ? this.#platform === "win32"
+                ? "git.exe"
+                : "git"
+              : null,
+            creationTimeMs: startedAtMs
+          }
+        : null;
+
+    let identityReadPromise: Promise<void> = Promise.resolve();
     if (childPid !== null) {
+      observedOwnedPids.set(childPid, rootIdentity!);
+      identityReadPromise = this.#readProcessIdentity(childPid)
+        .then((id) => {
+          if (id !== null) {
+            rootIdentity = id;
+            observedOwnedPids.set(childPid, id);
+          }
+        })
+        .catch(() => {
+          // Keep spawn-timestamp baseline identity if process exited before read completed.
+        });
       try {
         input.onProcessSpawned?.(childPid);
       } catch {
@@ -317,7 +906,6 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
-    let childExited = false;
     let exitCode: number | null = null;
     let exitSignal: NodeJS.Signals | null = null;
     let spawnErrorMessage: string | null = null;
@@ -326,6 +914,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
     let terminationRequested = false;
     let terminationOk = true;
     let terminationDetail = "";
+    let terminationIdentityMismatch = false;
     let killPromise: Promise<void> | null = null;
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
@@ -372,13 +961,30 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         settled = true;
         clearTimersAndListeners();
 
+        await identityReadPromise;
         if (killPromise !== null) {
           await killPromise;
         }
 
         const durationMs = Math.max(0, Date.now() - startedAtMs);
 
+        // Spawn/runtime error path: STILL verify OS process-tree exit when childPid was assigned!
         if (spawnErrorMessage !== null) {
+          let pidExitConfirmed = childPid === null;
+          let survivingDescendantPids: readonly number[] = [];
+          let identityMismatch = false;
+          if (childPid !== null) {
+            const check = await this.#waitForVerifiedProcessTreeExit(
+              childPid,
+              rootIdentity,
+              observedOwnedPids,
+              Math.min(killVerifyTimeoutMs, 500),
+              killPollIntervalMs
+            );
+            pidExitConfirmed = check.state === "exited";
+            survivingDescendantPids = check.survivingDescendantPids;
+            identityMismatch = check.identityMismatch;
+          }
           resolvePromise({
             outcome: "spawn_error",
             exitCode: null,
@@ -386,8 +992,11 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
             stdout,
             stderr,
             childPid,
+            processIdentity: rootIdentity,
+            survivingDescendantPids,
+            identityMismatchDetected: identityMismatch,
             terminationRequested,
-            pidExitConfirmed: childExited,
+            pidExitConfirmed,
             uncertain: true,
             durationMs,
             reason: `Git subprocess spawn/runtime error: ${spawnErrorMessage}`
@@ -395,36 +1004,51 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
           return;
         }
 
-        // If an interrupt occurred (timeout / abort / lease_expired), NEVER trust AbortSignal
-        // or child close alone — explicitly verify child PID exit liveness!
+        // Interrupt path (timeout / abort / lease_expired): verify ENTIRE process tree exited!
         if (interruptReason !== null) {
-          let pidState: PidLivenessState = "unknown";
+          let checkResult: {
+            readonly state: PidLivenessState;
+            readonly survivingDescendantPids: readonly number[];
+            readonly identityMismatch: boolean;
+            readonly detail?: string;
+          } = {
+            state: "unknown",
+            survivingDescendantPids: [],
+            identityMismatch: terminationIdentityMismatch
+          };
           if (childPid !== null) {
-            pidState = await this.#waitForVerifiedPidExit(
+            checkResult = await this.#waitForVerifiedProcessTreeExit(
               childPid,
+              rootIdentity,
+              observedOwnedPids,
               killVerifyTimeoutMs,
               killPollIntervalMs
             );
           }
 
+          const anyIdentityMismatch = terminationIdentityMismatch || checkResult.identityMismatch;
           let outcome: SupervisedGitOutcome = interruptReason;
-          let pidExitConfirmed = pidState === "exited";
+          let pidExitConfirmed = checkResult.state === "exited" && !anyIdentityMismatch;
           let reason = interruptDetail;
 
-          if (!terminationOk && pidState !== "exited") {
+          if (anyIdentityMismatch) {
+            outcome = "termination_failed";
+            pidExitConfirmed = false;
+            reason = `${interruptDetail}; PID reuse/identity mismatch detected for PID ${String(childPid)}; refused to kill unrelated OS process (${terminationDetail}).`;
+          } else if (!terminationOk && checkResult.state !== "exited") {
             outcome = "termination_failed";
             pidExitConfirmed = false;
             reason = `${interruptDetail}; ${terminationDetail}`;
-          } else if (pidState === "alive") {
+          } else if (checkResult.state === "alive") {
             outcome = "pid_still_alive";
             pidExitConfirmed = false;
-            reason = `${interruptDetail}; supervised child PID ${String(childPid)} remained alive after termination request.`;
-          } else if (pidState === "unknown") {
+            reason = `${interruptDetail}; owned process tree for PID ${String(childPid)} remained active (${checkResult.detail ?? "still alive"}).`;
+          } else if (checkResult.state === "unknown") {
             outcome = "pid_state_unknown";
             pidExitConfirmed = false;
-            reason = `${interruptDetail}; unable to verify exit state of child PID ${String(childPid)}.`;
+            reason = `${interruptDetail}; unable to verify exit of process tree for PID ${String(childPid)} (${checkResult.detail ?? "unknown"}).`;
           } else {
-            reason = `${interruptDetail}; verified child PID ${String(childPid)} exited.`;
+            reason = `${interruptDetail}; verified entire owned process tree for PID ${String(childPid)} exited.`;
           }
 
           resolvePromise({
@@ -434,6 +1058,9 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
             stdout,
             stderr,
             childPid,
+            processIdentity: rootIdentity,
+            survivingDescendantPids: checkResult.survivingDescendantPids,
+            identityMismatchDetected: anyIdentityMismatch,
             terminationRequested,
             pidExitConfirmed,
             uncertain: true,
@@ -443,14 +1070,24 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
           return;
         }
 
-        // Normal completion: confirm PID is no longer alive (when PID was known).
+        // Normal completion: parent exit alone is NOT sufficient — verify ZERO surviving descendants!
         if (childPid !== null) {
-          const postExitState = await this.#waitForVerifiedPidExit(
+          const postExitCheck = await this.#waitForVerifiedProcessTreeExit(
             childPid,
+            rootIdentity,
+            observedOwnedPids,
             Math.min(killVerifyTimeoutMs, 500),
             killPollIntervalMs
           );
-          if (postExitState === "alive") {
+          if (postExitCheck.state === "alive") {
+            // A descendant (or root) survived parent close! Request cleanup of surviving owned
+            // descendants AND fail closed as uncertain (`pid_still_alive`) so worktree is NOT reused!
+            terminationRequested = true;
+            try {
+              await this.#terminateProcessTree(childPid, rootIdentity, observedOwnedPids);
+            } catch {
+              // Fail closed regardless.
+            }
             resolvePromise({
               outcome: "pid_still_alive",
               exitCode,
@@ -458,15 +1095,18 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
               stdout,
               stderr,
               childPid,
-              terminationRequested: false,
+              processIdentity: rootIdentity,
+              survivingDescendantPids: postExitCheck.survivingDescendantPids,
+              identityMismatchDetected: postExitCheck.identityMismatch,
+              terminationRequested,
               pidExitConfirmed: false,
               uncertain: true,
               durationMs,
-              reason: `Child PID ${childPid} still reports alive after close event.`
+              reason: `Process tree for PID ${childPid} remained active after parent close (${postExitCheck.detail ?? "surviving descendant"}).`
             });
             return;
           }
-          if (postExitState === "unknown") {
+          if (postExitCheck.state === "unknown") {
             resolvePromise({
               outcome: "pid_state_unknown",
               exitCode,
@@ -474,11 +1114,14 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
               stdout,
               stderr,
               childPid,
+              processIdentity: rootIdentity,
+              survivingDescendantPids: postExitCheck.survivingDescendantPids,
+              identityMismatchDetected: postExitCheck.identityMismatch,
               terminationRequested: false,
               pidExitConfirmed: false,
               uncertain: true,
               durationMs,
-              reason: `Cannot confirm exit state for child PID ${childPid}.`
+              reason: `Cannot confirm process-tree exit for PID ${childPid}: ${postExitCheck.detail ?? "unknown"}.`
             });
             return;
           }
@@ -491,6 +1134,9 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
             stdout,
             stderr,
             childPid: null,
+            processIdentity: null,
+            survivingDescendantPids: [],
+            identityMismatchDetected: false,
             terminationRequested: false,
             pidExitConfirmed: false,
             uncertain: true,
@@ -508,11 +1154,14 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
             stdout,
             stderr,
             childPid,
+            processIdentity: rootIdentity,
+            survivingDescendantPids: [],
+            identityMismatchDetected: false,
             terminationRequested: false,
             pidExitConfirmed: true,
             uncertain: false,
             durationMs,
-            reason: `git ${input.args.join(" ")} completed cleanly (exit 0).`
+            reason: `git ${input.args.join(" ")} completed cleanly (exit 0) with verified empty process tree.`
           });
           return;
         }
@@ -524,6 +1173,9 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
           stdout,
           stderr,
           childPid,
+          processIdentity: rootIdentity,
+          survivingDescendantPids: [],
+          identityMismatchDetected: false,
           terminationRequested: false,
           pidExitConfirmed: true,
           uncertain: false,
@@ -544,11 +1196,17 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         clearTimersAndListeners();
 
         killPromise = (async () => {
+          await identityReadPromise;
           if (childPid !== null) {
             terminationRequested = true;
-            const termRes = await this.#terminateProcessTree(childPid);
+            const termRes = await this.#terminateProcessTree(
+              childPid,
+              rootIdentity,
+              observedOwnedPids
+            );
             terminationOk = termRes.ok;
             terminationDetail = termRes.detail;
+            terminationIdentityMismatch = termRes.identityMismatch === true;
           } else {
             terminationRequested = false;
             terminationOk = false;
@@ -612,7 +1270,6 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
       });
 
       child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
-        childExited = true;
         exitCode = code;
         exitSignal = signal;
         void finish();

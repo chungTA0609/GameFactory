@@ -234,6 +234,7 @@ export interface ResolveFailedTaskInput {
   readonly beforeTaskRef?: string | null;
   /** Optional max UTF-8 bytes for copied compile_retry error_slice (defaults to 8192). */
   readonly errorSliceMaxBytes?: number;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
 }
 
 export interface ResolveFailedTaskResult {
@@ -241,6 +242,13 @@ export interface ResolveFailedTaskResult {
   readonly task: TaskRecord;
   readonly newAttempt?: TaskAttemptRecord;
   readonly auditEvent: AuditEventRecord;
+}
+
+export interface ResolveFailedTaskInTxResult {
+  readonly decision: RetryPolicyDecision;
+  readonly task: TaskRecord;
+  readonly newAttempt?: TaskAttemptRecord;
+  readonly deferredAuditEvent: import("../repositories/types.js").AppendAuditEventInput;
 }
 
 export interface ApproveTaskReviewInput {

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import type {
@@ -58,65 +58,226 @@ function stripRefsHeads(branchRef: string | null): string | null {
   return branchRef.replace(/^refs\/heads\//, "");
 }
 
+function pathsOverlapNormalized(a: string, b: string): boolean {
+  const normA = normalizeForPathCompare(a);
+  const normB = normalizeForPathCompare(b);
+  if (normA === normB) {
+    return true;
+  }
+  const relAB = relative(normA, normB);
+  if (relAB.length > 0 && !relAB.startsWith("..") && !isAbsolute(relAB)) {
+    return true;
+  }
+  const relBA = relative(normB, normA);
+  return relBA.length > 0 && !relBA.startsWith("..") && !isAbsolute(relBA);
+}
+
+function tokenizeCommandLine(commandLine: string): readonly string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i]!;
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function isAbsoluteWindowsOrPosixPath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\") || value.startsWith("/");
+}
+
+/**
+ * Extracts explicit absolute target directory paths specified via `-C <dir>`, `--work-tree=<dir>`,
+ * or `--git-dir=<dir>` on a Git process command line. Relative paths cannot prove disjointness
+ * without OS working-directory inspection, so only absolute paths are returned.
+ */
+export function extractExplicitAbsoluteGitTargetPaths(commandLine: string): readonly string[] {
+  const tokens = tokenizeCommandLine(commandLine);
+  const targets: string[] = [];
+  for (let i = 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token === "--") {
+      break;
+    }
+    if (token === "-C" || token === "--work-tree" || token === "--git-dir") {
+      const next = tokens[i + 1];
+      if (next !== undefined && isAbsoluteWindowsOrPosixPath(next)) {
+        targets.push(next);
+      }
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--work-tree=")) {
+      const val = token.slice("--work-tree=".length);
+      if (isAbsoluteWindowsOrPosixPath(val)) {
+        targets.push(val);
+      }
+      continue;
+    }
+    if (token.startsWith("--git-dir=")) {
+      const val = token.slice("--git-dir=".length);
+      if (isAbsoluteWindowsOrPosixPath(val)) {
+        targets.push(val);
+      }
+      continue;
+    }
+  }
+  return targets;
+}
+
+export interface WindowsGitProcessDetectorDeps {
+  readonly platform?: NodeJS.Platform;
+  readonly listGitProcesses?: () => Promise<readonly GitProcessInfo[]>;
+}
+
 /**
  * Native Windows PowerShell CIM probe for active `git.exe` processes operating against
- * a target worktree path. Fails CLOSED (`probeReliable: false`) when process inspection
- * cannot prove safety.
+ * a target worktree path (F02 hardened).
+ *
+ * Fail-closed classification:
+ * 1. If a `git.exe` command line references `targetPath` or an overlapping explicit `-C`/`--work-tree`/`--git-dir`
+ *    path -> reports it as an active conflicting Git process (`activeProcesses`).
+ * 2. If a `git.exe` command line specifies explicit absolute `-C`/`--work-tree` path(s) that are
+ *    positively disjoint from `targetPath` -> safely classified as unrelated.
+ * 3. If a `git.exe` process has NO explicit absolute `-C`/`--work-tree` path (for example `git reset`
+ *    invoked with `cwd = slot-1` and no `-C`, or an external `git.exe` with unknown target) ->
+ *    association CANNOT be disproved reliably -> fails CLOSED (`probeReliable: false`)!
  */
 export class WindowsGitProcessDetector implements GitProcessDetector {
-  public async findActiveGitProcesses(targetPath: string): Promise<GitProcessProbeResult> {
-    if (process.platform !== "win32") {
-      return {
-        probeReliable: false,
-        activeProcesses: [],
-        reason: `WindowsGitProcessDetector requires win32 platform (current: ${process.platform}).`
-      };
-    }
+  readonly #platform: NodeJS.Platform;
+  readonly #listGitProcesses: (() => Promise<readonly GitProcessInfo[]>) | undefined;
 
-    const normalizedTarget = normalizeForPathCompare(targetPath);
+  public constructor(deps: WindowsGitProcessDetectorDeps = {}) {
+    this.#platform = deps.platform ?? process.platform;
+    this.#listGitProcesses = deps.listGitProcesses;
+  }
+
+  async #queryLiveWindowsGitProcesses(): Promise<readonly GitProcessInfo[]> {
     const psScript = [
       "$ErrorActionPreference = 'Stop'",
       "$procs = Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^git(\\.exe)?$' } | Select-Object ProcessId, Name, CommandLine",
       "if ($null -eq $procs) { '[]' } else { @($procs) | ConvertTo-Json -Compress }"
     ].join("; ");
 
+    const probeEnv = buildSanitizedSubprocessEnv({
+      profile: "static_check",
+      parentEnv: process.env,
+      platform: this.#platform
+    });
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, env: probeEnv }
+    );
+
+    const trimmed = stdout.trim();
+    const parsed: unknown = trimmed.length === 0 ? [] : JSON.parse(trimmed);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    const results: GitProcessInfo[] = [];
+    for (const item of list) {
+      if (typeof item !== "object" || item === null) {
+        continue;
+      }
+      const row = item as {
+        ProcessId?: unknown;
+        Name?: unknown;
+        CommandLine?: unknown;
+      };
+      const pid = typeof row.ProcessId === "number" ? row.ProcessId : -1;
+      const name = typeof row.Name === "string" ? row.Name : "git.exe";
+      const commandLine = typeof row.CommandLine === "string" ? row.CommandLine : "";
+      results.push({ pid, name, commandLine });
+    }
+    return results;
+  }
+
+  public async findActiveGitProcesses(targetPath: string): Promise<GitProcessProbeResult> {
+    if (this.#platform !== "win32") {
+      return {
+        probeReliable: false,
+        activeProcesses: [],
+        reason: `WindowsGitProcessDetector requires win32 platform (current: ${this.#platform}).`
+      };
+    }
+
+    const normalizedTarget = normalizeForPathCompare(targetPath);
+
     try {
-      const probeEnv = buildSanitizedSubprocessEnv({
-        profile: "static_check",
-        parentEnv: process.env,
-        platform: process.platform
-      });
-      const { stdout } = await execFileAsync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", psScript],
-        { windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, env: probeEnv }
-      );
+      const processes =
+        this.#listGitProcesses !== undefined
+          ? await this.#listGitProcesses()
+          : await this.#queryLiveWindowsGitProcesses();
 
-      const trimmed = stdout.trim();
-      const parsed: unknown = trimmed.length === 0 ? [] : JSON.parse(trimmed);
-      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const confirmedTargetProcesses: GitProcessInfo[] = [];
+      const unattributableProcesses: GitProcessInfo[] = [];
 
-      const activeProcesses: GitProcessInfo[] = [];
-      for (const item of list) {
-        if (typeof item !== "object" || item === null) {
+      for (const proc of processes) {
+        const cmdLine = proc.commandLine ?? "";
+        const cmdNormalized = cmdLine.replaceAll("/", "\\").toLowerCase();
+        const explicitAbsTargets = extractExplicitAbsoluteGitTargetPaths(cmdLine);
+
+        const overlapsViaExplicitArg = explicitAbsTargets.some((explicitPath) =>
+          pathsOverlapNormalized(explicitPath, targetPath)
+        );
+        const matchesTargetSubstring =
+          cmdLine.trim().length > 0 && cmdNormalized.includes(normalizedTarget);
+
+        if (overlapsViaExplicitArg || matchesTargetSubstring) {
+          confirmedTargetProcesses.push(proc);
           continue;
         }
-        const row = item as {
-          ProcessId?: unknown;
-          Name?: unknown;
-          CommandLine?: unknown;
-        };
-        const pid = typeof row.ProcessId === "number" ? row.ProcessId : -1;
-        const name = typeof row.Name === "string" ? row.Name : "git.exe";
-        const cmdLine = typeof row.CommandLine === "string" ? row.CommandLine : "";
-        const cmdNormalized = cmdLine.replaceAll("/", "\\").toLowerCase();
 
-        if (cmdLine.trim().length === 0 || cmdNormalized.includes(normalizedTarget)) {
-          activeProcesses.push({ pid, name, commandLine: cmdLine });
+        // Only consider a running git.exe positively unrelated if it carries an explicit absolute
+        // -C / --work-tree / --git-dir path that is strictly disjoint from targetPath!
+        if (explicitAbsTargets.length > 0) {
+          continue;
         }
+
+        // Command line lacks explicit absolute worktree attribution (e.g. `cwd`-scoped git without `-C`
+        // or empty command line): CANNOT prove it is unrelated to targetPath -> fail closed!
+        unattributableProcesses.push(proc);
       }
 
-      return { probeReliable: true, activeProcesses };
+      if (confirmedTargetProcesses.length > 0) {
+        return {
+          probeReliable: true,
+          activeProcesses: [...confirmedTargetProcesses, ...unattributableProcesses]
+        };
+      }
+
+      if (unattributableProcesses.length > 0) {
+        const summary = unattributableProcesses.map((p) => `${p.name}(${p.pid})`).join(", ");
+        return {
+          probeReliable: false,
+          activeProcesses: unattributableProcesses,
+          reason: `Detected active Git process(es) without explicit worktree attribution (${summary}); cannot prove target "${targetPath}" is unaffected.`
+        };
+      }
+
+      return { probeReliable: true, activeProcesses: [] };
     } catch (error) {
       const detail = error instanceof Error ? error.message : "unknown probe failure";
       return {

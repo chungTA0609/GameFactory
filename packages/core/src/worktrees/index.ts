@@ -5,6 +5,7 @@ export {
 } from "./errors.js";
 
 export type {
+  ArchivedUntrackedFileEntry,
   BootstrapFeatureBranchInput,
   BootstrapFeatureBranchResult,
   BranchCheckoutOwnership,
@@ -26,6 +27,7 @@ export type {
   GitWorkingTreeStatus,
   GitWorktreeListEntry,
   HandoffRuleApplied,
+  LeaseDispositionStatus,
   MergeFeatureBranchInput,
   MergeFeatureBranchResult,
   PersistedRecoveryEvidence,
@@ -33,12 +35,19 @@ export type {
   PrepareTaskWorktreeInput,
   PrepareTaskWorktreeResult,
   PrimaryCheckoutState,
+  ProcessIdentity,
+  ProcessTreeInspectionResult,
+  ProtectedLeaseDispositionEvidence,
   ReconcileCommittedTaskShaInput,
+  RecoveryBundleManifest,
   RemoveSlotWorktreeInput,
+  RestoreRecoveryBundleInput,
+  RestoreRecoveryBundleResult,
   RollbackFailedTaskInput,
   RollbackFailedTaskResult,
   RollbackFailedTaskUnderFencedLeaseInput,
   RollbackFailedTaskUnderFencedLeaseResult,
+  RollbackTaskProvenance,
   SourceBaselineEvidenceBundle,
   StickyAffinityResolution,
   SupervisedGitExecInput,
@@ -75,18 +84,29 @@ export {
 } from "./process-guard.js";
 
 export {
+  extractExplicitAbsoluteGitTargetPaths,
   WindowsGitProcessDetector,
   WorktreeCheckoutInspector,
-  worktreePathsEqual
+  worktreePathsEqual,
+  type WindowsGitProcessDetectorDeps
 } from "./checkout-inspector.js";
 
 export { FeatureBranchHandoffCoordinator } from "./handoff-coordinator.js";
 
 export {
+  inspectLocalProcessTree,
   probeLocalPidLiveness,
+  processIdentitiesMatch,
+  readLocalProcessIdentity,
   SupervisedGitProcessRunner,
   terminateOwnedProcessTree
 } from "./supervised-git-runner.js";
+
+export {
+  enumerateUntrackedRollbackCandidates,
+  isProtectedRollbackPath,
+  restoreRecoveryEvidenceBundle
+} from "./recovery-bundle.js";
 
 export {
   classifyP3I003WindowsLockError,

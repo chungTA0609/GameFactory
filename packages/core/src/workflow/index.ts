@@ -23,6 +23,7 @@ export {
   type RecordTaskFailureInput,
   type RejectTaskForReworkInput,
   type RejectTaskForReworkResult,
+  type ResolveFailedTaskInTxResult,
   type ResolveFailedTaskInput,
   type ResolveFailedTaskResult,
   type RetryBudgetSnapshot,

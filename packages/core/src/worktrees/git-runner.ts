@@ -56,7 +56,11 @@ export class ChildProcessGitRunner implements GitCommandRunner {
         parentEnv: this.#sourceEnv ?? process.env,
         platform: process.platform
       });
-      const { stdout, stderr } = await execFileAsync(this.#gitExecutable, [...args], {
+      const effectiveArgs =
+        /^(?:.*[/\\])?git(?:\.exe)?$/i.test(this.#gitExecutable.trim()) && args[0] !== "-C"
+          ? ["-C", cwd, ...args]
+          : [...args];
+      const { stdout, stderr } = await execFileAsync(this.#gitExecutable, effectiveArgs, {
         cwd,
         windowsHide: true,
         maxBuffer: GIT_MAX_BUFFER_BYTES,

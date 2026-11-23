@@ -1,5 +1,12 @@
 import type { ChildProcess } from "node:child_process";
-import type { LeaseResourceType, ResourceLeaseRecord, TaskState } from "../repositories/types.js";
+import type { Tier4bSourceBaselineLockHook } from "../repositories/lock-order.js";
+import type {
+  AppendAuditEventInput,
+  LeaseResourceType,
+  ResourceLeaseRecord,
+  SqlExecutor,
+  TaskState
+} from "../repositories/types.js";
 import type {
   LeaseClaimToken,
   ResourceLeaseToken,
@@ -61,6 +68,12 @@ export interface WorktreeSlotLockFile {
   readonly ownerPid: number | null;
   readonly ownerHostname: string | null;
   readonly writtenAt: string;
+  /** True when `prepareTaskOnFeatureBranch` affirmatively verified a clean worktree before execution. */
+  readonly preTaskCleanVerified?: boolean;
+  /** Exact repository-relative untracked paths present before task start (empty when clean). */
+  readonly preTaskUntrackedPaths?: readonly string[];
+  /** UTC epoch ms recorded when the attempt began in this worktree. */
+  readonly preparedAtMs?: number;
 }
 
 export interface FixedWorktreeManagerConfig {
@@ -192,6 +205,71 @@ export interface ReconcileCommittedTaskShaInput {
   readonly actor: string;
 }
 
+export interface RollbackTaskProvenance {
+  /** Optional explicit task scope override (otherwise loaded from persisted `task.scope`). */
+  readonly authorizedScope?: readonly string[];
+  /** Repository-relative paths positively established as created/modified by this task attempt. */
+  readonly knownTaskOwnedPaths?: readonly string[];
+  /** Exact repository-relative untracked paths present BEFORE this task started (NEVER deleted). */
+  readonly preExistingUntrackedPaths?: readonly string[];
+  /** True ONLY when the worktree was affirmatively verified clean immediately before task start. */
+  readonly cleanBeforeTaskStart?: boolean;
+  /** Optional UTC epoch ms when task execution started; older untracked files without explicit ownership are refused. */
+  readonly taskStartedAtMs?: number;
+}
+
+export interface ArchivedUntrackedFileEntry {
+  readonly repoRelativePath: string;
+  readonly archiveFileName: string;
+  readonly archiveFilePath: string;
+  readonly byteLength: number;
+  readonly sha256: string;
+  readonly mode: number;
+  readonly mtimeMs: number;
+}
+
+export interface RecoveryBundleManifest {
+  readonly schemaVersion: "2.0";
+  readonly slotId: string;
+  readonly worktreePath: string;
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly attemptId: string;
+  readonly beforeTaskRef: string;
+  readonly capturedAt: string;
+  readonly actor: string;
+  readonly fencingToken?: number;
+  readonly status: GitWorkingTreeStatus;
+  readonly diffPath: string;
+  readonly diffSha256: string;
+  readonly diffByteLength: number;
+  readonly untrackedBundleDir: string | null;
+  readonly archivedUntrackedFiles: readonly ArchivedUntrackedFileEntry[];
+  readonly trackedModifiedPaths: readonly string[];
+}
+
+export interface RestoreRecoveryBundleInput {
+  readonly manifestPath: string;
+  readonly targetWorktreePath: string;
+  /** Defaults to false: NEVER overwrites existing files in targetWorktreePath unless explicitly requested. */
+  readonly overwriteExisting?: boolean;
+  /** Optional: also apply preserved tracked diff patch if true (defaults to false). */
+  readonly applyTrackedPatch?: boolean;
+}
+
+export interface RestoreRecoveryBundleResult {
+  readonly manifestPath: string;
+  readonly targetWorktreePath: string;
+  readonly beforeTaskRef: string;
+  readonly restoredUntrackedFiles: readonly {
+    readonly repoRelativePath: string;
+    readonly restoredPath: string;
+    readonly byteLength: number;
+    readonly sha256: string;
+  }[];
+  readonly trackedPatchApplied: boolean;
+}
+
 export interface RollbackFailedTaskInput {
   readonly projectId: string;
   readonly featureRecordId: string;
@@ -203,6 +281,18 @@ export interface RollbackFailedTaskInput {
   readonly actor: string;
   /** Explicit operator/runner confirmation that the isolated slot holds no unsaved human edits. */
   readonly confirmNoUserChanges: boolean;
+  /** Scope and creation provenance used to authorize lossless scoped cleanup. */
+  readonly taskProvenance?: RollbackTaskProvenance;
+  /** Optional deterministic lifecycle hooks for Tier A failure/drift verification. */
+  readonly hooks?: {
+    readonly beforeEvidenceVerify?: (paths: {
+      readonly preservedDiffPath: string;
+      readonly preservedManifestPath: string;
+      readonly preservedBundleDir: string | null;
+      readonly archivedUntrackedFiles: readonly ArchivedUntrackedFileEntry[];
+    }) => Promise<void>;
+    readonly beforeCleanup?: () => Promise<void>;
+  };
 }
 
 export interface RollbackFailedTaskResult {
@@ -211,8 +301,11 @@ export interface RollbackFailedTaskResult {
   readonly restoredRef: string;
   readonly preservedDiffPath: string;
   readonly preservedManifestPath: string;
+  readonly preservedBundleDir?: string | null;
   readonly diffSha256?: string;
   readonly manifestSha256?: string;
+  readonly archivedUntrackedCount?: number;
+  readonly deletedUntrackedPaths?: readonly string[];
   readonly unityLibraryPreserved: boolean;
 }
 
@@ -519,6 +612,24 @@ export interface BootstrapFeatureBranchResult {
 
 export type PidLivenessState = "alive" | "exited" | "unknown";
 
+export interface ProcessIdentity {
+  readonly pid: number;
+  readonly parentPid: number | null;
+  readonly imageName: string | null;
+  /** OS creation timestamp in epoch ms (or ISO string normalized to ms) to prevent PID-reuse kills. */
+  readonly creationTimeMs: number | null;
+  readonly commandLine?: string | null;
+}
+
+export interface ProcessTreeInspectionResult {
+  /** False when OS process-tree inspection failed or could not verify descendant state (fail closed). */
+  readonly reliable: boolean;
+  readonly rootAlive: boolean;
+  readonly rootIdentityMatched: boolean;
+  readonly survivingDescendants: readonly ProcessIdentity[];
+  readonly reason?: string;
+}
+
 export type SupervisedGitOutcome =
   | "completed"
   | "nonzero_exit"
@@ -541,12 +652,27 @@ export interface SupervisedGitProcessRunnerDeps {
       readonly cwd: string;
       readonly env: Record<string, string>;
       readonly windowsHide: boolean;
+      readonly detached?: boolean;
     }
   ) => ChildProcess;
   readonly terminateProcessTree?: (
-    pid: number
-  ) => Promise<{ readonly requested: boolean; readonly ok: boolean; readonly detail: string }>;
+    pid: number,
+    identity?: ProcessIdentity | null
+  ) => Promise<{
+    readonly requested: boolean;
+    readonly ok: boolean;
+    readonly detail: string;
+    readonly identityMismatch?: boolean;
+  }>;
   readonly isPidAlive?: (pid: number) => Promise<PidLivenessState>;
+  /** Optional full OS process-tree & identity inspector (prevents PID reuse & orphaned descendants). */
+  readonly inspectProcessTree?: (
+    rootPid: number,
+    expectedRootIdentity: ProcessIdentity | null,
+    observedOwnedPids?: ReadonlyMap<number, ProcessIdentity>
+  ) => Promise<ProcessTreeInspectionResult>;
+  /** Optional OS process identity reader invoked right after spawn. */
+  readonly readProcessIdentity?: (pid: number) => Promise<ProcessIdentity | null>;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -569,6 +695,9 @@ export interface SupervisedGitExecResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly childPid: number | null;
+  readonly processIdentity?: ProcessIdentity | null;
+  readonly survivingDescendantPids?: readonly number[];
+  readonly identityMismatchDetected?: boolean;
   readonly terminationRequested: boolean;
   readonly pidExitConfirmed: boolean;
   readonly uncertain: boolean;
@@ -579,9 +708,32 @@ export interface SupervisedGitExecResult {
 export interface PersistedRecoveryEvidence {
   readonly preservedDiffPath: string;
   readonly preservedManifestPath: string;
+  readonly preservedBundleDir: string | null;
   readonly diffSha256: string;
   readonly manifestSha256: string;
   readonly diffByteLength: number;
+  readonly archivedUntrackedFiles: readonly ArchivedUntrackedFileEntry[];
+  readonly trackedModifiedPaths: readonly string[];
+}
+
+export type LeaseDispositionStatus =
+  | "active"
+  | "released"
+  | "expired"
+  | "recovery_blocked"
+  | "not_found"
+  | "unknown";
+
+export interface ProtectedLeaseDispositionEvidence {
+  readonly leaseId: string;
+  readonly resourceType: LeaseResourceType;
+  readonly resourceKey: string;
+  readonly slotId: string;
+  readonly expectedFencingToken: number;
+  readonly observedStatus: LeaseDispositionStatus;
+  readonly observedFencingToken: number | null;
+  readonly confirmedQuarantined: boolean;
+  readonly detail: string;
 }
 
 export interface RollbackFailedTaskUnderFencedLeaseInput {
@@ -596,14 +748,17 @@ export interface RollbackFailedTaskUnderFencedLeaseInput {
   readonly actor: string;
   /** Explicit confirmation that the isolated slot holds no unsaved human modifications. */
   readonly confirmNoUserChanges: boolean;
+  /** Scope and creation provenance used to authorize lossless scoped cleanup. */
+  readonly taskProvenance?: RollbackTaskProvenance;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
   readonly abortSignal?: AbortSignal;
   readonly gitTimeoutMs?: number;
   readonly leaseCheckIntervalMs?: number;
   readonly failureReason?: string;
   /**
-   * Optional lawful task-resolution callback executed in Phase C strictly BEFORE conditional
-   * lease release on clean rollback, or with `rollbackClean: false` when rollback is uncertain
-   * (forcing `Failed -> Blocked`).
+   * Optional lawful task-resolution callback executed INSIDE the single atomic Phase C
+   * transaction (T2..T6) strictly BEFORE Tier 7 lease verification/release and Tier 9 audit
+   * on clean rollback, or with `rollbackClean: false` when rollback is uncertain (`Failed -> Blocked`).
    */
   readonly resolveTask?: (context: {
     readonly rollbackClean: boolean;
@@ -612,31 +767,47 @@ export interface RollbackFailedTaskUnderFencedLeaseInput {
     readonly preservedManifestPath: string | null;
     readonly diffSha256: string | null;
     readonly manifestSha256: string | null;
-  }) => Promise<{ readonly finalTaskState: TaskState; readonly canRetry: boolean }>;
+    readonly tx?: SqlExecutor;
+    readonly deferAuditEvent?: boolean;
+  }) => Promise<{
+    readonly finalTaskState: TaskState;
+    readonly canRetry: boolean;
+    readonly deferredAuditEvents?: readonly AppendAuditEventInput[];
+  }>;
   /** Optional deterministic lifecycle hooks for Tier A concurrency & failure tests. */
   readonly hooks?: {
     readonly beforeEvidenceVerify?: (paths: {
       readonly preservedDiffPath: string;
       readonly preservedManifestPath: string;
+      readonly preservedBundleDir: string | null;
+      readonly archivedUntrackedFiles: readonly ArchivedUntrackedFileEntry[];
     }) => Promise<void>;
     readonly beforeReset?: () => Promise<void>;
     readonly betweenResetAndClean?: () => Promise<void>;
+    readonly beforeUntrackedDelete?: () => Promise<void>;
     readonly afterCleanBeforeResolve?: () => Promise<void>;
+    readonly afterResolveBeforeLeaseRelease?: (tx: SqlExecutor) => Promise<void>;
+    readonly beforePhaseCAudit?: (tx: SqlExecutor) => Promise<void>;
   };
 }
 
 export interface RollbackFailedTaskUnderFencedLeaseResult {
-  readonly status: "rolled_back_clean" | "recovery_blocked";
+  readonly status: "rolled_back_clean" | "recovery_blocked" | "recovery_unconfirmed";
   readonly slotId: string;
   readonly worktreePath: string;
   readonly restoredRef: string;
   readonly preservedDiffPath: string | null;
   readonly preservedManifestPath: string | null;
+  readonly preservedBundleDir?: string | null;
   readonly diffSha256: string | null;
   readonly manifestSha256: string | null;
+  readonly archivedUntrackedCount?: number;
+  readonly deletedUntrackedPaths?: readonly string[];
   readonly unityLibraryPreserved: boolean;
   readonly leasesReleased: boolean;
   readonly leasesBlockedForRecovery: boolean;
+  readonly recoveryQuarantineConfirmed?: boolean;
+  readonly leaseDispositions?: readonly ProtectedLeaseDispositionEvidence[];
   readonly finalTaskState: TaskState | null;
   readonly idempotentNoOp: boolean;
   readonly errorCode: string | null;

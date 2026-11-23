@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   runPureDbTransaction,
+  type AppendAuditEventInput,
   type FactoryRepositories,
   type LeaseResourceType,
   type ResourceLeaseRecord,
@@ -971,15 +972,26 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
   /**
    * Idempotent safe release for any resource lease (including nullable taskId/attemptId
    * leases such as pre-execution branch bootstrap and branch handoff leases).
+   * When `options.deferAuditEvent === true`, Tier 9 audit insertion is deferred and returned
+   * so multi-lease / Phase C transactions preserve strict `T7 -> T9` ordering.
    */
   public async releaseResourceLease(
     claim: ResourceLeaseToken,
     actor = claim.holderId,
-    executor?: SqlExecutor
-  ): Promise<{ readonly lease: ResourceLeaseRecord; readonly alreadyReleased: boolean }> {
+    executor?: SqlExecutor,
+    options?: { readonly deferAuditEvent?: boolean }
+  ): Promise<{
+    readonly lease: ResourceLeaseRecord;
+    readonly alreadyReleased: boolean;
+    readonly deferredAuditEvent?: AppendAuditEventInput;
+  }> {
     const run = async (
       tx: SqlExecutor
-    ): Promise<{ readonly lease: ResourceLeaseRecord; readonly alreadyReleased: boolean }> => {
+    ): Promise<{
+      readonly lease: ResourceLeaseRecord;
+      readonly alreadyReleased: boolean;
+      readonly deferredAuditEvent?: AppendAuditEventInput;
+    }> => {
       const existing = await this.#repos.telemetryLeases.getLeaseById(claim.leaseId, tx);
       if (existing === undefined) {
         throw new SchedulerError(
@@ -1027,24 +1039,27 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
         claim.fencingToken
       );
 
-      await this.#repos.telemetryLeases.appendAuditEvent(
-        {
-          projectId: released.projectId,
-          taskId: released.taskId,
-          attemptId: released.attemptId,
-          eventType: "lease.released",
-          actor,
-          payload: {
-            lease_id: released.id,
-            resource_type: released.resourceType,
-            resource_key: released.resourceKey,
-            slot_id: released.slotId,
-            holder_id: released.holderId,
-            fencing_token: released.fencingToken
-          }
-        },
-        tx
-      );
+      const auditInput: AppendAuditEventInput = {
+        projectId: released.projectId,
+        taskId: released.taskId,
+        attemptId: released.attemptId,
+        eventType: "lease.released",
+        actor,
+        payload: {
+          lease_id: released.id,
+          resource_type: released.resourceType,
+          resource_key: released.resourceKey,
+          slot_id: released.slotId,
+          holder_id: released.holderId,
+          fencing_token: released.fencingToken
+        }
+      };
+
+      if (options?.deferAuditEvent === true) {
+        return { lease: released, alreadyReleased: false, deferredAuditEvent: auditInput };
+      }
+
+      await this.#repos.telemetryLeases.appendAuditEvent(auditInput, tx);
 
       return { lease: released, alreadyReleased: false };
     };
@@ -1053,6 +1068,77 @@ export class ResourceLeaseManager implements LeaseFencingGuard {
       ? run(executor)
       : runPureDbTransaction(this.#db, run, {
           operation: "releaseResourceLease",
+          retryOnLockFailure: true
+        });
+  }
+
+  /**
+   * Atomically releases multiple resource leases (for example `[slotLease, branchLease]`)
+   * in a single pure-DB transaction with deterministic `leaseId ASC` Tier 7 lock ordering.
+   *
+   * - If ANY lease fails fencing or release, ALL earlier lease releases in this call roll back!
+   * - All Tier 9 `lease.released` audit events are emitted strictly AFTER all Tier 7 releases
+   *   succeed (or returned deferred when `options.deferAuditEvent === true`).
+   */
+  public async releaseMultipleResourceLeasesAtomically(
+    claims: readonly ResourceLeaseToken[],
+    actor?: string,
+    executor?: SqlExecutor,
+    options?: { readonly deferAuditEvent?: boolean }
+  ): Promise<{
+    readonly releases: readonly {
+      readonly lease: ResourceLeaseRecord;
+      readonly alreadyReleased: boolean;
+    }[];
+    readonly deferredAuditEvents: readonly AppendAuditEventInput[];
+  }> {
+    if (claims.length === 0) {
+      return { releases: [], deferredAuditEvents: [] };
+    }
+
+    // Deduplicate and order deterministically by leaseId ASC (strict Tier 7 lock order).
+    const deduped = new Map<string, ResourceLeaseToken>();
+    for (const c of claims) {
+      if (!deduped.has(c.leaseId)) {
+        deduped.set(c.leaseId, c);
+      }
+    }
+    const orderedClaims = [...deduped.values()].sort((a, b) =>
+      a.leaseId < b.leaseId ? -1 : a.leaseId > b.leaseId ? 1 : 0
+    );
+
+    const run = async (tx: SqlExecutor) => {
+      const releases: Array<{ readonly lease: ResourceLeaseRecord; readonly alreadyReleased: boolean }> = [];
+      const deferredAuditEvents: AppendAuditEventInput[] = [];
+
+      // Tier 7: release ALL leases atomically first (zero T9 writes between lease releases!).
+      for (const claim of orderedClaims) {
+        const res = await this.releaseResourceLease(
+          claim,
+          actor ?? claim.holderId,
+          tx,
+          { deferAuditEvent: true }
+        );
+        releases.push({ lease: res.lease, alreadyReleased: res.alreadyReleased });
+        if (res.deferredAuditEvent !== undefined) {
+          deferredAuditEvents.push(res.deferredAuditEvent);
+        }
+      }
+
+      // Tier 9: append all lease.released audits strictly AFTER all Tier 7 updates succeed!
+      if (options?.deferAuditEvent !== true) {
+        for (const audit of deferredAuditEvents) {
+          await this.#repos.telemetryLeases.appendAuditEvent(audit, tx);
+        }
+      }
+
+      return { releases, deferredAuditEvents };
+    };
+
+    return executor !== undefined
+      ? run(executor)
+      : runPureDbTransaction(this.#db, run, {
+          operation: "releaseMultipleResourceLeasesAtomically",
           retryOnLockFailure: true
         });
   }

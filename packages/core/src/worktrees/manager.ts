@@ -1,24 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync,
   existsSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readFileSync,
   realpathSync,
   rmSync,
-  writeFileSync,
-  writeSync
+  writeFileSync
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import {
   lockFeatureGovernanceRowsForShare,
   runPureDbTransaction,
+  type AppendAuditEventInput,
   type FactoryRepositories,
   type SqlExecutor,
+  type TaskState,
   type TransactionalDatabase
 } from "../repositories/index.js";
 import {
@@ -48,6 +46,13 @@ import {
   resolveFeatureBranchName
 } from "./git-runner.js";
 import { WindowsUnityProcessDetector } from "./process-guard.js";
+import {
+  captureAndVerifyLosslessRecoveryBundle,
+  deleteVerifiedUntrackedFilesSafely,
+  validateRollbackInventoryScopeAndProvenance,
+  verifyPersistedFileSha256Strict,
+  verifyUntrackedInventoryUnchangedBeforeDelete
+} from "./recovery-bundle.js";
 import { SupervisedGitProcessRunner } from "./supervised-git-runner.js";
 import { executeWithP3I003WindowsRetry } from "./windows-retry.js";
 import type {
@@ -61,11 +66,13 @@ import type {
   GitExecResult,
   GitProcessDetector,
   GitWorktreeListEntry,
+  LeaseDispositionStatus,
   MergeFeatureBranchInput,
   MergeFeatureBranchResult,
   PersistedRecoveryEvidence,
   PrepareTaskWorktreeInput,
   PrepareTaskWorktreeResult,
+  ProtectedLeaseDispositionEvidence,
   ReconcileCommittedTaskShaInput,
   RemoveSlotWorktreeInput,
   RollbackFailedTaskInput,
@@ -888,6 +895,7 @@ export class FixedWorktreeManager {
     });
 
     // Write external slot lockfile ONLY after before_task_ref DB persistence commits.
+    // Records clean pre-task baseline provenance for F01 lossless scoped rollback.
     this.#writeLockFile({
       slotId: this.slotId,
       leaseId: validLease.id,
@@ -897,7 +905,10 @@ export class FixedWorktreeManager {
       attemptId: input.slot.lease.attemptId,
       ownerPid: input.ownerPid ?? process.pid,
       ownerHostname: input.ownerHostname ?? hostname(),
-      writtenAt: new Date().toISOString()
+      writtenAt: new Date().toISOString(),
+      preTaskCleanVerified: true,
+      preTaskUntrackedPaths: [],
+      preparedAtMs: Date.now()
     });
 
     return {
@@ -1434,165 +1445,24 @@ export class FixedWorktreeManager {
     }
   }
 
-  async #writeDurableFileWithP3I003Retry(
-    filePath: string,
-    content: string,
-    operation: string,
-    canRetryBeforeAttempt?: () => Promise<{ readonly allowed: boolean; readonly reason?: string }>
-  ): Promise<{ readonly sha256: string; readonly byteLength: number }> {
-    const buffer = Buffer.from(content, "utf8");
-    const expectedSha256 = createHash("sha256").update(buffer).digest("hex");
-
-    await executeWithP3I003WindowsRetry(
-      () => {
-        const fd = openSync(filePath, "w");
-        try {
-          let offset = 0;
-          while (offset < buffer.length) {
-            const written = writeSync(fd, buffer, offset, buffer.length - offset);
-            if (written <= 0) {
-              throw new Error(`Short write while persisting "${filePath}".`);
-            }
-            offset += written;
-          }
-          fsyncSync(fd);
-        } finally {
-          closeSync(fd);
-        }
-      },
-      {
-        operation,
-        ...(canRetryBeforeAttempt !== undefined ? { canRetryBeforeAttempt } : {})
-      }
-    );
-
-    return { sha256: expectedSha256, byteLength: buffer.length };
-  }
-
   #verifyPersistedFileSha256(filePath: string, expectedSha256: string, label: string): void {
-    let actualSha256: string;
-    try {
-      const onDisk = readFileSync(filePath);
-      actualSha256 = createHash("sha256").update(onDisk).digest("hex");
-    } catch (error) {
-      throw new WorktreeError(
-        "WT_RECOVERY_EVIDENCE_FAILED",
-        `Cannot read back persisted ${label} at "${filePath}" for SHA-256 verification: ${error instanceof Error ? error.message : String(error)}`,
-        { slotId: this.slotId, worktreePath: this.worktreePath }
-      );
-    }
-    if (actualSha256 !== expectedSha256) {
-      throw new WorktreeError(
-        "WT_RECOVERY_EVIDENCE_FAILED",
-        `Persisted ${label} at "${filePath}" failed SHA-256 integrity check (expected ${expectedSha256}, actual ${actualSha256}). Refusing destructive rollback.`,
-        { slotId: this.slotId, worktreePath: this.worktreePath }
-      );
-    }
-  }
-
-  async #captureAndVerifyRecoveryEvidence(params: {
-    readonly taskId: string;
-    readonly taskKey: string;
-    readonly attemptId: string;
-    readonly beforeTaskRef: string;
-    readonly actor: string;
-    readonly fencingToken?: number;
-    readonly canRetryFs?: () => Promise<{ readonly allowed: boolean; readonly reason?: string }>;
-    readonly beforeEvidenceVerify?: (paths: {
-      readonly preservedDiffPath: string;
-      readonly preservedManifestPath: string;
-    }) => Promise<void>;
-  }): Promise<PersistedRecoveryEvidence> {
-    this.#assertRecoveryDiffsDirExternal();
-
-    await executeWithP3I003WindowsRetry(
-      () => {
-        mkdirSync(this.#config.recoveryDiffsDir, { recursive: true });
-      },
-      {
-        operation: "mkdir_recovery_diffs_dir",
-        ...(params.canRetryFs !== undefined ? { canRetryBeforeAttempt: params.canRetryFs } : {})
-      }
-    );
-    // Re-verify canonical path AFTER creating directory (blocks post-mkdir junction tricks).
-    this.#assertRecoveryDiffsDirExternal();
-
-    const stamp = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
-    const safeTaskKey = params.taskKey.replace(/[^A-Za-z0-9_-]/g, "_");
-    const uniqueSuffix = randomUUID().slice(0, 8);
-    const baseName = `${safeTaskKey}-${params.attemptId}-${stamp}-${uniqueSuffix}`;
-    const preservedDiffPath = resolve(this.#config.recoveryDiffsDir, `${baseName}.patch`);
-    const preservedManifestPath = resolve(this.#config.recoveryDiffsDir, `${baseName}.json`);
-
-    const diffRes = await this.#gitOrThrow(["diff", params.beforeTaskRef], this.worktreePath);
-    const statusRes = await this.#gitOrThrow(
-      ["status", "--porcelain", "-z", "--untracked-files=all"],
-      this.worktreePath
-    );
-    const parsedStatus = parseGitStatusPorcelainZ(statusRes.stdout);
-
-    const diffWrite = await this.#writeDurableFileWithP3I003Retry(
-      preservedDiffPath,
-      diffRes.stdout,
-      "write_recovery_diff_patch",
-      params.canRetryFs
-    );
-
-    const manifestJson = `${JSON.stringify(
-      {
-        slotId: this.slotId,
-        worktreePath: this.worktreePath,
-        taskId: params.taskId,
-        taskKey: params.taskKey,
-        attemptId: params.attemptId,
-        beforeTaskRef: params.beforeTaskRef,
-        capturedAt: new Date().toISOString(),
-        actor: params.actor,
-        ...(params.fencingToken !== undefined ? { fencingToken: params.fencingToken } : {}),
-        status: parsedStatus,
-        diffPath: preservedDiffPath,
-        diffSha256: diffWrite.sha256,
-        diffByteLength: diffWrite.byteLength
-      },
-      null,
-      2
-    )}\n`;
-
-    const manifestWrite = await this.#writeDurableFileWithP3I003Retry(
-      preservedManifestPath,
-      manifestJson,
-      "write_recovery_manifest_json",
-      params.canRetryFs
-    );
-
-    if (params.beforeEvidenceVerify !== undefined) {
-      await params.beforeEvidenceVerify({ preservedDiffPath, preservedManifestPath });
-    }
-
-    this.#verifyPersistedFileSha256(preservedDiffPath, diffWrite.sha256, "recovery diff patch");
-    this.#verifyPersistedFileSha256(
-      preservedManifestPath,
-      manifestWrite.sha256,
-      "recovery manifest"
-    );
-
-    return {
-      preservedDiffPath,
-      preservedManifestPath,
-      diffSha256: diffWrite.sha256,
-      manifestSha256: manifestWrite.sha256,
-      diffByteLength: diffWrite.byteLength
-    };
+    verifyPersistedFileSha256Strict(filePath, expectedSha256, label, {
+      slotId: this.slotId,
+      worktreePath: this.worktreePath
+    });
   }
 
   /**
-   * Conditional, non-destructive-by-default OFFLINE rollback to `before_task_ref`:
+   * Conditional, lossless, task-scoped OFFLINE rollback to `before_task_ref` (F01 hardened):
    * 1. Verifies isolated secondary worktree (never resets primary repository).
-   * 2. Requires `confirmNoUserChanges === true`.
-   * 3. Refuses while Unity.exe is active OR any active/recovery-blocked lease exists on the slot.
-   * 4. Durably preserves (`fsync` + SHA-256 verified) external Git diff + status manifest BEFORE resetting.
-   * 5. Restores tracked files to `before_task_ref` and cleans ONLY untracked non-ignored files
-   *    (`git clean -fd` with `Library/` exclusions, NEVER `-fdx`) so Unity `Library/` stays intact.
+   * 2. Requires `confirmNoUserChanges === true` (precondition only; NEVER treated as ownership proof).
+   * 3. Refuses while Unity.exe or active/unattributable Git process is running OR any holding lease exists.
+   * 4. Enforces strict task scope & creation provenance for EVERY modified tracked file and EVERY
+   *    non-ignored untracked file; refuses symlinks/junctions, out-of-scope files, and pre-existing files.
+   * 5. Durably persists (`fsync` + SHA-256 readback verified) external tracked `.patch`, FULL raw bytes
+   *    of every authorized untracked file, and schemaVersion `"2.0"` restoration manifest BEFORE mutation.
+   * 6. Restores tracked files to `before_task_ref` and deletes ONLY exact verified archived untracked files
+   *    after re-checking inventory drift (NEVER runs unscoped `git clean -fd`), keeping `Library/` intact.
    */
   public async rollbackFailedTaskToBeforeRef(
     input: RollbackFailedTaskInput
@@ -1616,31 +1486,85 @@ export class FixedWorktreeManager {
       );
     }
 
-    // Strict offline guard: never reset while Unity OR any slot lease is active/recovery-blocked.
+    // Strict offline guard: never reset while Unity, Git, OR any slot lease is active/recovery-blocked.
     await this.#assertNoActiveUnity("rollbackFailedTaskToBeforeRef");
+    await this.#assertNoActiveGitProcesses("rollbackFailedTaskToBeforeRef");
     await this.#assertNoHoldingLeases(input.projectId, "rollbackFailedTaskToBeforeRef");
 
     // Verify beforeTaskRef resolves to a valid commit in this worktree.
     await this.#gitOrThrow(["rev-parse", "--verify", `${beforeTaskRef}^{commit}`], this.worktreePath);
 
-    // Durably preserve & SHA-256 verify external diff + manifest BEFORE any reset/clean.
-    const evidence = await this.#captureAndVerifyRecoveryEvidence({
+    // Load persisted task scope (if available) and enforce strict F01 scope + provenance validation.
+    const taskRecord = await this.#repos.tasks.getTaskById(input.taskId);
+    const slotLockFile = this.#readLockFile();
+    const inventory = await validateRollbackInventoryScopeAndProvenance({
+      git: this.#git,
+      worktreePath: this.worktreePath,
+      slotId: this.slotId,
+      beforeTaskRef,
+      taskId: input.taskId,
+      attemptId: input.attemptId,
+      taskScope: taskRecord?.scope,
+      unityProjectRelativePath: this.#config.unityProjectRelativePath,
+      ...(input.taskProvenance !== undefined ? { taskProvenance: input.taskProvenance } : {}),
+      slotLockFile
+    });
+
+    // Durably preserve & SHA-256 verify external diff + full untracked contents + manifest BEFORE any mutation!
+    const evidence = await captureAndVerifyLosslessRecoveryBundle({
+      git: this.#git,
+      worktreePath: this.worktreePath,
+      slotId: this.slotId,
+      recoveryDiffsDir: this.#config.recoveryDiffsDir,
+      assertRecoveryDiffsDirExternal: () => this.#assertRecoveryDiffsDirExternal(),
       taskId: input.taskId,
       taskKey: input.taskKey,
       attemptId: input.attemptId,
       beforeTaskRef,
-      actor: input.actor
+      actor: input.actor,
+      inventory,
+      ...(input.hooks?.beforeEvidenceVerify !== undefined
+        ? { beforeEvidenceVerify: input.hooks.beforeEvidenceVerify }
+        : {})
     });
 
     const libraryExistedBefore = existsSync(this.unityLibraryPath);
 
-    // Restore tracked files to exact beforeTaskRef and remove untracked non-ignored files only
-    // (never `-x`, preserving gitignored Unity Library/ cache).
-    await this.#gitOrThrow(["reset", "--hard", beforeTaskRef], this.worktreePath);
-    await this.#gitOrThrow(
-      ["clean", "-fd", "-e", "Library/", "-e", "**/Library/"],
-      this.worktreePath
-    );
+    if (input.hooks?.beforeCleanup !== undefined) {
+      await input.hooks.beforeCleanup();
+    }
+
+    // Re-verify untracked inventory did not drift between archive capture and cleanup!
+    if (evidence.archivedUntrackedFiles.length > 0) {
+      await verifyUntrackedInventoryUnchangedBeforeDelete({
+        git: this.#git,
+        worktreePath: this.worktreePath,
+        slotId: this.slotId,
+        archivedUntrackedFiles: evidence.archivedUntrackedFiles
+      });
+    }
+
+    // Restore verified in-scope tracked files to exact beforeTaskRef.
+    if (inventory.hasTrackedChanges) {
+      await this.#gitOrThrow(["reset", "--hard", beforeTaskRef], this.worktreePath);
+    }
+
+    // Targeted lossless cleanup: unlink ONLY verified archived untracked files (NEVER broad `git clean -fd`).
+    let deletedUntrackedPaths: readonly string[] = [];
+    if (evidence.archivedUntrackedFiles.length > 0) {
+      await verifyUntrackedInventoryUnchangedBeforeDelete({
+        git: this.#git,
+        worktreePath: this.worktreePath,
+        slotId: this.slotId,
+        archivedUntrackedFiles: evidence.archivedUntrackedFiles
+      });
+      deletedUntrackedPaths = await deleteVerifiedUntrackedFilesSafely({
+        worktreePath: this.worktreePath,
+        slotId: this.slotId,
+        archivedUntrackedFiles: evidence.archivedUntrackedFiles
+      });
+    }
+
     await executeWithP3I003WindowsRetry(
       () => {
         this.#removeLockFileIfExists();
@@ -1663,6 +1587,9 @@ export class FixedWorktreeManager {
         restored_ref: beforeTaskRef,
         preserved_diff_path: evidence.preservedDiffPath,
         preserved_manifest_path: evidence.preservedManifestPath,
+        preserved_bundle_dir: evidence.preservedBundleDir,
+        archived_untracked_count: evidence.archivedUntrackedFiles.length,
+        deleted_untracked_paths: deletedUntrackedPaths,
         diff_sha256: evidence.diffSha256,
         manifest_sha256: evidence.manifestSha256,
         unity_library_preserved: unityLibraryPreserved
@@ -1675,25 +1602,30 @@ export class FixedWorktreeManager {
       restoredRef: beforeTaskRef,
       preservedDiffPath: evidence.preservedDiffPath,
       preservedManifestPath: evidence.preservedManifestPath,
+      preservedBundleDir: evidence.preservedBundleDir,
       diffSha256: evidence.diffSha256,
       manifestSha256: evidence.manifestSha256,
+      archivedUntrackedCount: evidence.archivedUntrackedFiles.length,
+      deletedUntrackedPaths,
       unityLibraryPreserved
     };
   }
 
   /**
-   * Supervised Fenced Rollback (`P4-T04`, Architecture v1.0 Section 11):
+   * Supervised Fenced Rollback (`P4-T04`, Architecture v1.0 Section 11 + F01/F02/F03 Safety Repairs):
    *
-   * Automated rollback path under continuously held fenced slot (+ optional branch) lease(s):
-   * - Phase A: Verifies task/attempt/ref/lease identity, absence of Unity/Git processes, and
-   *   durably persists (`fsync` + SHA-256) external `.recovery-diffs/` evidence BEFORE any reset.
-   * - Phase B: Runs supervised `git reset --hard` and `git clean -fd -e Library/ -e **\/Library/`
-   *   with child PID tracking, Windows `taskkill /T /F` termination + verified PID exit, and
-   *   between-command fencing revalidation (zero open PG tx during Git).
-   * - Phase C: Proves clean worktree at `beforeTaskRef`, zero active Unity/Git, intact `Library/`
-   *   and recovery evidence, valid fencing, and persisted lawful task resolution BEFORE releasing
-   *   protected leases. On ANY uncertainty, transitions protected leases to `recovery_blocked`
-   *   (NEVER unconditional `finally` release!) and resolves the task to `Blocked`.
+   * - Phase A: Verifies durable task/attempt/ref/lease state, absence of active Unity/Git processes,
+   *   strict task-scope & provenance of EVERY tracked and untracked change, and durably archives +
+   *   SHA-256 readback-verifies external `.patch` + full untracked file contents + manifest BEFORE mutation.
+   * - Phase B: Runs supervised `git reset --hard` (with OS process identity & full descendant-tree
+   *   verification) and targeted drift-checked deletion of ONLY exact verified archived untracked files
+   *   (NEVER unscoped `git clean -fd`), preserving `Library/` and revalidating fencing at every boundary.
+   * - Phase C: After verifying clean worktree, intact evidence, intact `Library/`, and zero active
+   *   Unity/Git processes OUTSIDE PostgreSQL, executes ONE single atomic pure-DB transaction in strict
+   *   canonical lock order (`T2 -> T3 -> T4a [-> T4b] -> T5 -> T6 -> T7 -> T9`) committing task
+   *   resolution, ALL protected-lease releases, and ALL audit events together — or rolling back all of
+   *   them together. On ANY uncertainty, reports honest per-lease recovery quarantine dispositions
+   *   (`recovery_blocked` only when positively confirmed; otherwise `recovery_unconfirmed`).
    */
   public async rollbackFailedTaskUnderFencedLease(
     input: RollbackFailedTaskUnderFencedLeaseInput
@@ -1742,10 +1674,234 @@ export class FixedWorktreeManager {
       }
     };
 
-    // Phase A.1 — Fail closed BEFORE any work if leases are already stale/expired.
-    await assertAllProtectedLeasesValid();
+    const libraryExistedBefore = existsSync(this.unityLibraryPath);
+    const supervisedGitOutcomes: SupervisedGitExecResult[] = [];
+    let evidence: PersistedRecoveryEvidence | null = null;
+    let deletedUntrackedPaths: readonly string[] = [];
 
-    // Phase A.2 — Verify exact task/attempt identity and lawful failure state in DB.
+    /**
+     * Honestly transitions every still-active protected lease to `recovery_blocked` and verifies
+     * the resulting durable disposition of EACH lease. NEVER fabricates `leasesBlockedForRecovery: true`
+     * when a write throws, returns `undefined`, or observes a non-`recovery_blocked` status!
+     */
+    const quarantineAndInspectLeases = async (
+      errorCode: string,
+      reason: string
+    ): Promise<{
+      readonly allConfirmed: boolean;
+      readonly dispositions: readonly ProtectedLeaseDispositionEvidence[];
+    }> => {
+      const dispositions: ProtectedLeaseDispositionEvidence[] = [];
+      for (const token of protectedLeases) {
+        try {
+          const updated = await this.#leaseManager.markResourceLeaseRecoveryBlocked(
+            token,
+            `Fenced rollback uncertain/blocked [${errorCode}]: ${reason}`,
+            input.actor
+          );
+          if (
+            updated !== undefined &&
+            updated.status === "recovery_blocked" &&
+            updated.fencingToken === token.fencingToken
+          ) {
+            dispositions.push({
+              leaseId: token.leaseId,
+              resourceType: token.resourceType,
+              resourceKey: token.resourceKey,
+              slotId: token.slotId,
+              expectedFencingToken: token.fencingToken,
+              observedStatus: "recovery_blocked",
+              observedFencingToken: updated.fencingToken,
+              confirmedQuarantined: true,
+              detail: "Lease positively confirmed recovery_blocked with matching fencing token."
+            });
+            continue;
+          }
+
+          // Inspect durable state if markResourceLeaseRecoveryBlocked returned undefined or different status.
+          const current =
+            updated ?? (await this.#repos.telemetryLeases.getLeaseById(token.leaseId));
+          if (current === undefined) {
+            dispositions.push({
+              leaseId: token.leaseId,
+              resourceType: token.resourceType,
+              resourceKey: token.resourceKey,
+              slotId: token.slotId,
+              expectedFencingToken: token.fencingToken,
+              observedStatus: "not_found",
+              observedFencingToken: null,
+              confirmedQuarantined: false,
+              detail: `Lease "${token.leaseId}" was not found when confirming recovery_blocked quarantine.`
+            });
+          } else {
+            const observedStatus: LeaseDispositionStatus =
+              current.status === "active" ||
+              current.status === "released" ||
+              current.status === "expired" ||
+              current.status === "recovery_blocked"
+                ? current.status
+                : "unknown";
+            const confirmedQuarantined =
+              observedStatus === "recovery_blocked" &&
+              current.fencingToken === token.fencingToken;
+            dispositions.push({
+              leaseId: token.leaseId,
+              resourceType: token.resourceType,
+              resourceKey: token.resourceKey,
+              slotId: token.slotId,
+              expectedFencingToken: token.fencingToken,
+              observedStatus,
+              observedFencingToken: current.fencingToken,
+              confirmedQuarantined,
+              detail: confirmedQuarantined
+                ? "Lease already confirmed recovery_blocked with matching fencing token."
+                : `Expected recovery_blocked (token=${token.fencingToken}), observed status="${observedStatus}" (token=${current.fencingToken}).`
+            });
+          }
+        } catch (err) {
+          dispositions.push({
+            leaseId: token.leaseId,
+            resourceType: token.resourceType,
+            resourceKey: token.resourceKey,
+            slotId: token.slotId,
+            expectedFencingToken: token.fencingToken,
+            observedStatus: "unknown",
+            observedFencingToken: null,
+            confirmedQuarantined: false,
+            detail: `Failed to quarantine lease "${token.leaseId}": ${err instanceof Error ? err.message : String(err)}`
+          });
+        }
+      }
+
+      const allConfirmed =
+        dispositions.length > 0 && dispositions.every((d) => d.confirmedQuarantined);
+      return { allConfirmed, dispositions };
+    };
+
+    const failClosedToRecoveryBlocked = async (params: {
+      readonly errorCode: string;
+      readonly reason: string;
+      readonly skipResolveTask?: boolean;
+      readonly observedTaskState?: TaskState | null;
+      readonly commitOutcomeUnknown?: boolean;
+    }): Promise<RollbackFailedTaskUnderFencedLeaseResult> => {
+      // NEVER release uncertain leases! Quarantine every protected lease and verify actual dispositions.
+      const quarantine = await quarantineAndInspectLeases(params.errorCode, params.reason);
+
+      let finalTaskState: TaskState | null =
+        params.observedTaskState !== undefined
+          ? params.observedTaskState
+          : params.commitOutcomeUnknown === true
+            ? null
+            : "Failed";
+
+      if (input.resolveTask !== undefined && params.skipResolveTask !== true) {
+        // Inspect durable DB state first so we NEVER invoke resolveTask a second time on an
+        // already-transitioned task!
+        let stillFailedInDb = true;
+        try {
+          const latestTask = await this.#repos.tasks.getTaskById(input.taskId);
+          if (latestTask !== undefined) {
+            finalTaskState = latestTask.currentState;
+            stillFailedInDb = latestTask.currentState === "Failed";
+          } else {
+            stillFailedInDb = false;
+            finalTaskState = null;
+          }
+        } catch {
+          stillFailedInDb = false;
+          finalTaskState = null;
+        }
+
+        if (stillFailedInDb) {
+          try {
+            const resolved = await input.resolveTask({
+              rollbackClean: false,
+              rollbackReason: params.reason,
+              preservedDiffPath: evidence?.preservedDiffPath ?? null,
+              preservedManifestPath: evidence?.preservedManifestPath ?? null,
+              diffSha256: evidence?.diffSha256 ?? null,
+              manifestSha256: evidence?.manifestSha256 ?? null
+            });
+            finalTaskState = resolved.finalTaskState;
+          } catch {
+            // Preserve honest unconfirmed/blocked status even if task resolution persistence fails.
+          }
+        }
+      }
+
+      const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
+
+      try {
+        await this.#repos.telemetryLeases.appendAuditEvent({
+          projectId: input.slot.projectId,
+          featureRecordId: input.slot.featureRecordId,
+          specRevisionId: input.specRevisionId,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          eventType: quarantine.allConfirmed
+            ? "worktree.fenced_rollback_blocked"
+            : "worktree.fenced_rollback_unconfirmed",
+          actor: input.actor,
+          payload: {
+            slot_id: this.slotId,
+            restored_ref: beforeTaskRef,
+            error_code: params.errorCode,
+            reason: params.reason,
+            preserved_diff_path: evidence?.preservedDiffPath ?? null,
+            preserved_manifest_path: evidence?.preservedManifestPath ?? null,
+            preserved_bundle_dir: evidence?.preservedBundleDir ?? null,
+            archived_untracked_count: evidence?.archivedUntrackedFiles.length ?? 0,
+            diff_sha256: evidence?.diffSha256 ?? null,
+            manifest_sha256: evidence?.manifestSha256 ?? null,
+            unity_library_preserved: unityLibraryPreserved,
+            recovery_quarantine_confirmed: quarantine.allConfirmed,
+            lease_dispositions: quarantine.dispositions,
+            supervised_git_outcomes: supervisedGitOutcomes.map((o) => ({
+              outcome: o.outcome,
+              exit_code: o.exitCode,
+              child_pid: o.childPid,
+              surviving_descendant_pids: o.survivingDescendantPids ?? [],
+              identity_mismatch_detected: o.identityMismatchDetected ?? false,
+              termination_requested: o.terminationRequested,
+              pid_exit_confirmed: o.pidExitConfirmed,
+              uncertain: o.uncertain
+            }))
+          }
+        });
+      } catch {
+        // Never allow secondary audit errors to trigger lease release or fabricate confirmation.
+      }
+
+      return {
+        status: quarantine.allConfirmed ? "recovery_blocked" : "recovery_unconfirmed",
+        slotId: this.slotId,
+        worktreePath: this.worktreePath,
+        restoredRef: beforeTaskRef,
+        preservedDiffPath: evidence?.preservedDiffPath ?? null,
+        preservedManifestPath: evidence?.preservedManifestPath ?? null,
+        preservedBundleDir: evidence?.preservedBundleDir ?? null,
+        diffSha256: evidence?.diffSha256 ?? null,
+        manifestSha256: evidence?.manifestSha256 ?? null,
+        archivedUntrackedCount: evidence?.archivedUntrackedFiles.length ?? 0,
+        deletedUntrackedPaths,
+        unityLibraryPreserved,
+        leasesReleased: false,
+        leasesBlockedForRecovery: quarantine.allConfirmed,
+        recoveryQuarantineConfirmed: quarantine.allConfirmed,
+        leaseDispositions: quarantine.dispositions,
+        finalTaskState,
+        idempotentNoOp: false,
+        errorCode: params.errorCode,
+        reason: quarantine.allConfirmed
+          ? params.reason
+          : `${params.reason} | Quarantine unconfirmed for one or more protected leases.`,
+        supervisedGitOutcomes
+      };
+    };
+
+    // Phase A.0 — Inspect durable task & lease state BEFORE failing pre-admission so duplicate
+    // post-crash rollbacks converge idempotently or fail closed without stranding active leases!
     const taskRecord = await this.#repos.tasks.getTaskById(input.taskId);
     if (
       taskRecord === undefined ||
@@ -1759,13 +1915,96 @@ export class FixedWorktreeManager {
         { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
       );
     }
+
     if (taskRecord.currentState !== "Failed") {
+      // Check whether this is a duplicate retry after a crash/lost response on an already-completed rollback.
+      const leaseRecords = await Promise.all(
+        protectedLeases.map((token) => this.#repos.telemetryLeases.getLeaseById(token.leaseId))
+      );
+      const allLeasesAlreadyReleased =
+        leaseRecords.length > 0 &&
+        leaseRecords.every(
+          (rec, idx) =>
+            rec !== undefined &&
+            rec.status === "released" &&
+            rec.fencingToken === protectedLeases[idx]!.fencingToken
+        );
+      const anyLeaseStillActive = leaseRecords.some((rec) => rec?.status === "active");
+
+      if (
+        (taskRecord.currentState === "Ready" || taskRecord.currentState === "Blocked") &&
+        allLeasesAlreadyReleased
+      ) {
+        // Verify worktree is actually clean at beforeTaskRef without running destructive Git!
+        const headCheck = await this.#git.exec(["rev-parse", "HEAD"], this.worktreePath);
+        const statusCheck = await this.#git.exec(
+          ["status", "--porcelain", "-z", "--untracked-files=all"],
+          this.worktreePath
+        );
+        const cleanAtRef =
+          headCheck.exitCode === 0 &&
+          headCheck.stdout.trim().toLowerCase() === beforeTaskRef &&
+          statusCheck.exitCode === 0 &&
+          parseGitStatusPorcelainZ(statusCheck.stdout).clean;
+
+        if (cleanAtRef) {
+          const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
+          return {
+            status: "rolled_back_clean",
+            slotId: this.slotId,
+            worktreePath: this.worktreePath,
+            restoredRef: beforeTaskRef,
+            preservedDiffPath: null,
+            preservedManifestPath: null,
+            preservedBundleDir: null,
+            diffSha256: null,
+            manifestSha256: null,
+            archivedUntrackedCount: 0,
+            deletedUntrackedPaths: [],
+            unityLibraryPreserved,
+            leasesReleased: true,
+            leasesBlockedForRecovery: false,
+            recoveryQuarantineConfirmed: false,
+            leaseDispositions: protectedLeases.map((token, idx) => ({
+              leaseId: token.leaseId,
+              resourceType: token.resourceType,
+              resourceKey: token.resourceKey,
+              slotId: token.slotId,
+              expectedFencingToken: token.fencingToken,
+              observedStatus: "released",
+              observedFencingToken: leaseRecords[idx]?.fencingToken ?? token.fencingToken,
+              confirmedQuarantined: false,
+              detail: "Already released in prior committed Phase C transaction."
+            })),
+            finalTaskState: taskRecord.currentState,
+            idempotentNoOp: true,
+            errorCode: null,
+            reason: `Duplicate rollback converged idempotently: task "${input.taskKey}" is already "${taskRecord.currentState}", all protected leases are released, and worktree is clean at ${beforeTaskRef}.`,
+            supervisedGitOutcomes: []
+          };
+        }
+      }
+
+      if (anyLeaseStillActive) {
+        return await failClosedToRecoveryBlocked({
+          errorCode: "WT_ROLLBACK_PRECONDITION_FAILED",
+          reason: `Duplicate or post-crash rollback found task "${input.taskKey}" in state "${taskRecord.currentState}" (expected "Failed") while protected lease(s) remained active; quarantining leases without repeating destructive Git.`,
+          skipResolveTask: true,
+          observedTaskState: taskRecord.currentState
+        });
+      }
+
       throw new WorktreeError(
         "WT_ROLLBACK_PRECONDITION_FAILED",
         `Fenced rollback requires task "${input.taskKey}" in lawful state "Failed" (found "${taskRecord.currentState}").`,
         { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
       );
     }
+
+    // Phase A.1 — Fail closed BEFORE any work if leases are already stale/expired.
+    await assertAllProtectedLeasesValid();
+
+    // Phase A.2 — Verify exact attempt identity and isolated secondary worktree registration.
     const attemptRecord = await this.#repos.tasks.getAttemptById(input.attemptId);
     if (
       attemptRecord === undefined ||
@@ -1787,100 +2026,6 @@ export class FixedWorktreeManager {
         { slotId: this.slotId, worktreePath: this.worktreePath }
       );
     }
-
-    const libraryExistedBefore = existsSync(this.unityLibraryPath);
-    const supervisedGitOutcomes: SupervisedGitExecResult[] = [];
-    let evidence: PersistedRecoveryEvidence | null = null;
-
-    const failClosedToRecoveryBlocked = async (params: {
-      readonly errorCode: string;
-      readonly reason: string;
-      readonly skipResolveTask?: boolean;
-    }): Promise<RollbackFailedTaskUnderFencedLeaseResult> => {
-      // NEVER release uncertain leases! Transition every still-active protected lease to recovery_blocked.
-      for (const token of protectedLeases) {
-        try {
-          await this.#leaseManager.markResourceLeaseRecoveryBlocked(
-            token,
-            `Fenced rollback uncertain/blocked [${params.errorCode}]: ${params.reason}`,
-            input.actor
-          );
-        } catch {
-          // Lease may already be expired or recovery_blocked; never release it.
-        }
-      }
-
-      let finalTaskState: import("../repositories/types.js").TaskState | null = taskRecord.currentState;
-      if (input.resolveTask !== undefined && params.skipResolveTask !== true) {
-        try {
-          const resolved = await input.resolveTask({
-            rollbackClean: false,
-            rollbackReason: params.reason,
-            preservedDiffPath: evidence?.preservedDiffPath ?? null,
-            preservedManifestPath: evidence?.preservedManifestPath ?? null,
-            diffSha256: evidence?.diffSha256 ?? null,
-            manifestSha256: evidence?.manifestSha256 ?? null
-          });
-          finalTaskState = resolved.finalTaskState;
-        } catch {
-          // Preserve recovery_blocked status even if task resolution persistence fails.
-        }
-      }
-
-      const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
-
-      try {
-        await this.#repos.telemetryLeases.appendAuditEvent({
-          projectId: input.slot.projectId,
-          featureRecordId: input.slot.featureRecordId,
-          specRevisionId: input.specRevisionId,
-          taskId: input.taskId,
-          attemptId: input.attemptId,
-          eventType: "worktree.fenced_rollback_blocked",
-          actor: input.actor,
-          payload: {
-            slot_id: this.slotId,
-            restored_ref: beforeTaskRef,
-            error_code: params.errorCode,
-            reason: params.reason,
-            preserved_diff_path: evidence?.preservedDiffPath ?? null,
-            preserved_manifest_path: evidence?.preservedManifestPath ?? null,
-            diff_sha256: evidence?.diffSha256 ?? null,
-            manifest_sha256: evidence?.manifestSha256 ?? null,
-            unity_library_preserved: unityLibraryPreserved,
-            supervised_git_outcomes: supervisedGitOutcomes.map((o) => ({
-              outcome: o.outcome,
-              exit_code: o.exitCode,
-              child_pid: o.childPid,
-              termination_requested: o.terminationRequested,
-              pid_exit_confirmed: o.pidExitConfirmed,
-              uncertain: o.uncertain
-            }))
-          }
-        });
-      } catch {
-        // Never allow secondary audit errors to trigger lease release.
-      }
-
-      return {
-        status: "recovery_blocked",
-        slotId: this.slotId,
-        worktreePath: this.worktreePath,
-        restoredRef: beforeTaskRef,
-        preservedDiffPath: evidence?.preservedDiffPath ?? null,
-        preservedManifestPath: evidence?.preservedManifestPath ?? null,
-        diffSha256: evidence?.diffSha256 ?? null,
-        manifestSha256: evidence?.manifestSha256 ?? null,
-        unityLibraryPreserved,
-        leasesReleased: false,
-        leasesBlockedForRecovery: true,
-        finalTaskState,
-        idempotentNoOp: false,
-        errorCode: params.errorCode,
-        reason: params.reason,
-        supervisedGitOutcomes
-      };
-    };
 
     const isAbortSignaled = (): boolean => input.abortSignal?.aborted === true;
 
@@ -1914,14 +2059,35 @@ export class FixedWorktreeManager {
       await this.#assertNoActiveGitProcesses("rollbackFailedTaskUnderFencedLease");
       await this.#gitOrThrow(["rev-parse", "--verify", `${beforeTaskRef}^{commit}`], this.worktreePath);
 
-      // Phase A.4 — Durably capture & SHA-256 verify external `.recovery-diffs/` evidence BEFORE any destructive Git.
-      evidence = await this.#captureAndVerifyRecoveryEvidence({
+      // Phase A.4 — Enforce strict F01 scope & ownership provenance on ALL tracked & untracked changes!
+      const slotLockFile = this.#readLockFile();
+      const inventory = await validateRollbackInventoryScopeAndProvenance({
+        git: this.#git,
+        worktreePath: this.worktreePath,
+        slotId: this.slotId,
+        beforeTaskRef,
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+        taskScope: taskRecord.scope,
+        unityProjectRelativePath: this.#config.unityProjectRelativePath,
+        ...(input.taskProvenance !== undefined ? { taskProvenance: input.taskProvenance } : {}),
+        slotLockFile
+      });
+
+      // Phase A.5 — Durably capture & SHA-256 verify external `.recovery-diffs/` lossless bundle BEFORE any mutation!
+      evidence = await captureAndVerifyLosslessRecoveryBundle({
+        git: this.#git,
+        worktreePath: this.worktreePath,
+        slotId: this.slotId,
+        recoveryDiffsDir: this.#config.recoveryDiffsDir,
+        assertRecoveryDiffsDirExternal: () => this.#assertRecoveryDiffsDirExternal(),
         taskId: input.taskId,
         taskKey: input.taskKey,
         attemptId: input.attemptId,
         beforeTaskRef,
         actor: input.actor,
         fencingToken: input.slot.lease.fencingToken,
+        inventory,
         canRetryFs: canRetryFsSafely,
         ...(input.hooks?.beforeEvidenceVerify !== undefined
           ? { beforeEvidenceVerify: input.hooks.beforeEvidenceVerify }
@@ -1931,15 +2097,9 @@ export class FixedWorktreeManager {
       // Re-verify protected lease fencing before Phase B destructive commands.
       await assertAllProtectedLeasesValid();
 
-      // Phase B — Check for idempotent duplicate recovery (already clean at exact beforeTaskRef).
-      const preHeadRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.worktreePath);
-      const preHeadSha = assertValidCommitSha(preHeadRes.stdout, "current_head");
-      const preStatusRes = await this.#gitOrThrow(
-        ["status", "--porcelain", "-z", "--untracked-files=all"],
-        this.worktreePath
-      );
+      // Phase B — Idempotent check: already clean at exact beforeTaskRef?
       const alreadyCleanAtRef =
-        preHeadSha === beforeTaskRef && parseGitStatusPorcelainZ(preStatusRes.stdout).clean;
+        !inventory.hasTrackedChanges && inventory.untrackedTargets.length === 0;
 
       if (!alreadyCleanAtRef) {
         if (input.hooks?.beforeReset !== undefined) {
@@ -1953,76 +2113,80 @@ export class FixedWorktreeManager {
         }
         await assertAllProtectedLeasesValid();
 
-        // Phase B.1 — Supervised `git reset --hard <beforeTaskRef>`.
-        const resetResult = await this.#supervisedGit.execSupervised({
-          args: ["reset", "--hard", beforeTaskRef],
-          cwd: this.worktreePath,
-          ...(input.gitTimeoutMs !== undefined ? { timeoutMs: input.gitTimeoutMs } : {}),
-          ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
-          ...(input.leaseCheckIntervalMs !== undefined
-            ? { leaseCheckIntervalMs: input.leaseCheckIntervalMs }
-            : {}),
-          verifyLeaseStillValid: areAllProtectedLeasesValid
-        });
-        supervisedGitOutcomes.push(resetResult);
-
-        if (resetResult.outcome !== "completed" || resetResult.uncertain || !resetResult.pidExitConfirmed) {
-          return await failClosedToRecoveryBlocked({
-            errorCode:
-              resetResult.outcome === "lease_expired"
-                ? "SCH_LEASE_EXPIRED"
-                : resetResult.outcome === "timeout"
-                  ? "WT_GIT_PROCESS_TIMEOUT"
-                  : resetResult.uncertain
-                    ? "WT_GIT_PROCESS_UNCERTAIN"
-                    : "WT_GIT_COMMAND_FAILED",
-            reason: `Supervised git reset --hard failed (${resetResult.outcome}): ${resetResult.reason}`
+        // Phase B.1 — Supervised `git reset --hard <beforeTaskRef>` (only if tracked files / HEAD changed).
+        if (inventory.hasTrackedChanges) {
+          const resetResult = await this.#supervisedGit.execSupervised({
+            args: ["reset", "--hard", beforeTaskRef],
+            cwd: this.worktreePath,
+            ...(input.gitTimeoutMs !== undefined ? { timeoutMs: input.gitTimeoutMs } : {}),
+            ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
+            ...(input.leaseCheckIntervalMs !== undefined
+              ? { leaseCheckIntervalMs: input.leaseCheckIntervalMs }
+              : {}),
+            verifyLeaseStillValid: areAllProtectedLeasesValid
           });
+          supervisedGitOutcomes.push(resetResult);
+
+          if (resetResult.outcome !== "completed" || resetResult.uncertain || !resetResult.pidExitConfirmed) {
+            return await failClosedToRecoveryBlocked({
+              errorCode:
+                resetResult.outcome === "lease_expired"
+                  ? "SCH_LEASE_EXPIRED"
+                  : resetResult.outcome === "timeout"
+                    ? "WT_GIT_PROCESS_TIMEOUT"
+                    : resetResult.uncertain
+                      ? "WT_GIT_PROCESS_UNCERTAIN"
+                      : "WT_GIT_COMMAND_FAILED",
+              reason: `Supervised git reset --hard failed (${resetResult.outcome}): ${resetResult.reason}`
+            });
+          }
         }
 
-        // Between-command boundary: re-check hooks, abort, fencing, and Unity/Git liveness BEFORE launching git clean!
+        // Between-command boundary: re-check hooks, abort, fencing, and Unity/Git liveness BEFORE untracked deletion!
         if (input.hooks?.betweenResetAndClean !== undefined) {
           await input.hooks.betweenResetAndClean();
         }
         if (isAbortSignaled()) {
           return await failClosedToRecoveryBlocked({
             errorCode: "WT_GIT_PROCESS_UNCERTAIN",
-            reason: "AbortSignal triggered between git reset and git clean; git clean was not launched."
+            reason: "AbortSignal triggered between git reset and untracked cleanup; untracked cleanup was not started."
           });
         }
         await assertAllProtectedLeasesValid();
         await this.#assertNoActiveUnity("rollbackFailedTaskUnderFencedLease.preClean");
         await this.#assertNoActiveGitProcesses("rollbackFailedTaskUnderFencedLease.preClean");
 
-        // Phase B.2 — Supervised `git clean -fd` (NEVER `-x`, preserving Unity Library/).
-        const cleanResult = await this.#supervisedGit.execSupervised({
-          args: ["clean", "-fd", "-e", "Library/", "-e", "**/Library/"],
-          cwd: this.worktreePath,
-          ...(input.gitTimeoutMs !== undefined ? { timeoutMs: input.gitTimeoutMs } : {}),
-          ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
-          ...(input.leaseCheckIntervalMs !== undefined
-            ? { leaseCheckIntervalMs: input.leaseCheckIntervalMs }
-            : {}),
-          verifyLeaseStillValid: areAllProtectedLeasesValid
-        });
-        supervisedGitOutcomes.push(cleanResult);
+        // Phase B.2 — Targeted, drift-checked lossless deletion of ONLY verified archived untracked files!
+        if (evidence.archivedUntrackedFiles.length > 0) {
+          if (input.hooks?.beforeUntrackedDelete !== undefined) {
+            await input.hooks.beforeUntrackedDelete();
+          }
+          if (isAbortSignaled()) {
+            return await failClosedToRecoveryBlocked({
+              errorCode: "WT_GIT_PROCESS_UNCERTAIN",
+              reason: "AbortSignal triggered before verified untracked file deletion."
+            });
+          }
+          await assertAllProtectedLeasesValid();
 
-        if (cleanResult.outcome !== "completed" || cleanResult.uncertain || !cleanResult.pidExitConfirmed) {
-          return await failClosedToRecoveryBlocked({
-            errorCode:
-              cleanResult.outcome === "lease_expired"
-                ? "SCH_LEASE_EXPIRED"
-                : cleanResult.outcome === "timeout"
-                  ? "WT_GIT_PROCESS_TIMEOUT"
-                  : cleanResult.uncertain
-                    ? "WT_GIT_PROCESS_UNCERTAIN"
-                    : "WT_GIT_COMMAND_FAILED",
-            reason: `Supervised git clean -fd failed (${cleanResult.outcome}): ${cleanResult.reason}`
+          // Re-verify live untracked inventory & SHA-256 match archived bundle 1-for-1!
+          await verifyUntrackedInventoryUnchangedBeforeDelete({
+            git: this.#git,
+            worktreePath: this.worktreePath,
+            slotId: this.slotId,
+            archivedUntrackedFiles: evidence.archivedUntrackedFiles
+          });
+
+          deletedUntrackedPaths = await deleteVerifiedUntrackedFilesSafely({
+            worktreePath: this.worktreePath,
+            slotId: this.slotId,
+            archivedUntrackedFiles: evidence.archivedUntrackedFiles,
+            canRetryFs: canRetryFsSafely
           });
         }
       }
 
-      // Phase C — Post-cleanup verification, lawful task resolution, and conditional lease release.
+      // Phase C (Pre-TX External Verification — strictly zero DB locks held during Git/FS!)
       if (input.hooks?.afterCleanBeforeResolve !== undefined) {
         await input.hooks.afterCleanBeforeResolve();
       }
@@ -2048,11 +2212,11 @@ export class FixedWorktreeManager {
       if (!postStatus.clean) {
         return await failClosedToRecoveryBlocked({
           errorCode: "WT_DIRTY_WORKING_TREE",
-          reason: "Worktree remained dirty after supervised rollback cleanup."
+          reason: "Worktree remained dirty after supervised scoped rollback cleanup."
         });
       }
 
-      // Verify external recovery evidence survived git clean intact with matching SHA-256!
+      // Verify external recovery bundle (patch + manifest + EVERY archived untracked file) survived intact!
       this.#verifyPersistedFileSha256(
         evidence.preservedDiffPath,
         evidence.diffSha256,
@@ -2063,6 +2227,13 @@ export class FixedWorktreeManager {
         evidence.manifestSha256,
         "post-clean recovery manifest"
       );
+      for (const archived of evidence.archivedUntrackedFiles) {
+        this.#verifyPersistedFileSha256(
+          archived.archiveFilePath,
+          archived.sha256,
+          `post-clean archived untracked file "${archived.repoRelativePath}"`
+        );
+      }
 
       const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
       if (!unityLibraryPreserved) {
@@ -2082,68 +2253,207 @@ export class FixedWorktreeManager {
         }
       );
 
-      // Persist lawful task resolution BEFORE releasing leases (failed persistence MUST NOT release!).
-      let finalTaskState: import("../repositories/types.js").TaskState | null = taskRecord.currentState;
-      if (input.resolveTask !== undefined) {
+      // Phase C (Single Atomic Pure-DB Transaction — strict ascending T2 -> T3 -> T4a [-> T4b] -> T5 -> T6 -> T7 -> T9!)
+      // ZERO Git or filesystem I/O inside this transaction!
+      let finalTaskState: TaskState | null = taskRecord.currentState;
+      let releasedLeaseDispositions: ProtectedLeaseDispositionEvidence[] = [];
+      try {
+        const phaseCResult = await runPureDbTransaction(
+          this.#db,
+          async (tx) => {
+            const deferredAudits: AppendAuditEventInput[] = [];
+            let resolvedState: TaskState | null = taskRecord.currentState;
+
+            // 1. Canonical Tier 2 -> Tier 3 -> Tier 4a [-> Tier 4b] -> Tier 5 -> Tier 6:
+            //    Prepare lawful task resolution inside this exact transaction (NO early commit, NO T9 before T7!).
+            if (input.resolveTask !== undefined) {
+              const resolved = await input.resolveTask({
+                rollbackClean: true,
+                rollbackReason: alreadyCleanAtRef
+                  ? `Worktree already clean at ${beforeTaskRef} (idempotent recovery).`
+                  : `Supervised fenced rollback restored clean worktree to ${beforeTaskRef}.`,
+                preservedDiffPath: evidence!.preservedDiffPath,
+                preservedManifestPath: evidence!.preservedManifestPath,
+                diffSha256: evidence!.diffSha256,
+                manifestSha256: evidence!.manifestSha256,
+                tx,
+                deferAuditEvent: true
+              });
+              resolvedState = resolved.finalTaskState;
+              if (resolved.deferredAuditEvents !== undefined) {
+                deferredAudits.push(...resolved.deferredAuditEvents);
+              }
+            } else {
+              await lockFeatureGovernanceRowsForShare(tx, {
+                projectId: input.slot.projectId,
+                featureRecordId: input.slot.featureRecordId,
+                specRevisionId: input.specRevisionId,
+                ...(input.tier4bLockHook !== undefined
+                  ? { tier4bLockHook: input.tier4bLockHook }
+                  : {})
+              });
+              await tx.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [input.taskId]);
+            }
+
+            if (input.hooks?.afterResolveBeforeLeaseRelease !== undefined) {
+              await input.hooks.afterResolveBeforeLeaseRelease(tx);
+            }
+
+            // 2. Canonical Tier 7: verify ALL protected leases in deterministic leaseId ASC order!
+            //    If ANY lease expired or its fencing token changed, throwing rolls back T5/T6!
+            await assertAllProtectedLeasesValid(tx);
+
+            // 3. Canonical Tier 7: release ALL protected leases atomically inside this SAME transaction!
+            //    If releasing protectedLeases[1] fails, protectedLeases[0] AND T5/T6 roll back together!
+            const atomicRelease = await this.#leaseManager.releaseMultipleResourceLeasesAtomically(
+              protectedLeases,
+              input.actor,
+              tx,
+              { deferAuditEvent: true }
+            );
+
+            // 4. Canonical Tier 9: append ALL audit events strictly AFTER all T5/T6/T7 mutations succeed!
+            if (input.hooks?.beforePhaseCAudit !== undefined) {
+              await input.hooks.beforePhaseCAudit(tx);
+            }
+
+            for (const deferredAudit of deferredAudits) {
+              await this.#repos.telemetryLeases.appendAuditEvent(deferredAudit, tx);
+            }
+
+            await this.#repos.telemetryLeases.appendAuditEvent(
+              {
+                projectId: input.slot.projectId,
+                featureRecordId: input.slot.featureRecordId,
+                specRevisionId: input.specRevisionId,
+                taskId: input.taskId,
+                attemptId: input.attemptId,
+                eventType: "worktree.fenced_rollback_completed",
+                actor: input.actor,
+                payload: {
+                  slot_id: this.slotId,
+                  restored_ref: beforeTaskRef,
+                  idempotent_no_op: alreadyCleanAtRef,
+                  preserved_diff_path: evidence!.preservedDiffPath,
+                  preserved_manifest_path: evidence!.preservedManifestPath,
+                  preserved_bundle_dir: evidence!.preservedBundleDir,
+                  archived_untracked_count: evidence!.archivedUntrackedFiles.length,
+                  deleted_untracked_paths: deletedUntrackedPaths,
+                  diff_sha256: evidence!.diffSha256,
+                  manifest_sha256: evidence!.manifestSha256,
+                  unity_library_preserved: unityLibraryPreserved,
+                  final_task_state: resolvedState
+                }
+              },
+              tx
+            );
+
+            for (const leaseAudit of atomicRelease.deferredAuditEvents) {
+              await this.#repos.telemetryLeases.appendAuditEvent(leaseAudit, tx);
+            }
+
+            const dispositions: ProtectedLeaseDispositionEvidence[] = atomicRelease.releases.map(
+              (rel) => ({
+                leaseId: rel.lease.id,
+                resourceType: rel.lease.resourceType,
+                resourceKey: rel.lease.resourceKey,
+                slotId: rel.lease.slotId,
+                expectedFencingToken: rel.lease.fencingToken,
+                observedStatus: "released",
+                observedFencingToken: rel.lease.fencingToken,
+                confirmedQuarantined: false,
+                detail: rel.alreadyReleased
+                  ? "Lease was already released."
+                  : "Lease released atomically in Phase C transaction."
+              })
+            );
+
+            return { resolvedState, dispositions };
+          },
+          { operation: "rollbackFailedTaskUnderFencedLease.phaseC", retryOnLockFailure: true }
+        );
+        finalTaskState = phaseCResult.resolvedState;
+        releasedLeaseDispositions = phaseCResult.dispositions;
+      } catch (phaseCErr) {
+        // Phase C failed or commit acknowledgment was lost. NEVER repeat destructive Git!
+        // Inspect durable DB state before taking fail-closed recovery action.
+        const errCode =
+          phaseCErr instanceof Error &&
+          "code" in phaseCErr &&
+          typeof (phaseCErr as { code?: unknown }).code === "string"
+            ? (phaseCErr as { code: string }).code
+            : "WF_STALE_STATE";
+        const errMsg = phaseCErr instanceof Error ? phaseCErr.message : String(phaseCErr);
+
         try {
-          const resolved = await input.resolveTask({
-            rollbackClean: true,
-            rollbackReason: alreadyCleanAtRef
-              ? `Worktree already clean at ${beforeTaskRef} (idempotent recovery).`
-              : `Supervised fenced rollback restored clean worktree to ${beforeTaskRef}.`,
-            preservedDiffPath: evidence.preservedDiffPath,
-            preservedManifestPath: evidence.preservedManifestPath,
-            diffSha256: evidence.diffSha256,
-            manifestSha256: evidence.manifestSha256
-          });
-          finalTaskState = resolved.finalTaskState;
-        } catch (resolveErr) {
+          const durableTask = await this.#repos.tasks.getTaskById(input.taskId);
+          const durableLeases = await Promise.all(
+            protectedLeases.map((token) => this.#repos.telemetryLeases.getLeaseById(token.leaseId))
+          );
+          const allAlreadyReleased =
+            durableLeases.length > 0 &&
+            durableLeases.every(
+              (rec, idx) =>
+                rec !== undefined &&
+                rec.status === "released" &&
+                rec.fencingToken === protectedLeases[idx]!.fencingToken
+            );
+          if (
+            durableTask !== undefined &&
+            (durableTask.currentState === "Ready" || durableTask.currentState === "Blocked") &&
+            allAlreadyReleased
+          ) {
+            // Commit actually succeeded before the error/disconnect -> converge idempotently!
+            return {
+              status: "rolled_back_clean",
+              slotId: this.slotId,
+              worktreePath: this.worktreePath,
+              restoredRef: beforeTaskRef,
+              preservedDiffPath: evidence.preservedDiffPath,
+              preservedManifestPath: evidence.preservedManifestPath,
+              preservedBundleDir: evidence.preservedBundleDir,
+              diffSha256: evidence.diffSha256,
+              manifestSha256: evidence.manifestSha256,
+              archivedUntrackedCount: evidence.archivedUntrackedFiles.length,
+              deletedUntrackedPaths,
+              unityLibraryPreserved,
+              leasesReleased: true,
+              leasesBlockedForRecovery: false,
+              recoveryQuarantineConfirmed: false,
+              leaseDispositions: protectedLeases.map((token, idx) => ({
+                leaseId: token.leaseId,
+                resourceType: token.resourceType,
+                resourceKey: token.resourceKey,
+                slotId: token.slotId,
+                expectedFencingToken: token.fencingToken,
+                observedStatus: "released",
+                observedFencingToken: durableLeases[idx]?.fencingToken ?? token.fencingToken,
+                confirmedQuarantined: false,
+                detail: "Verified released in durable DB after Phase C commit-ack uncertainty."
+              })),
+              finalTaskState: durableTask.currentState,
+              idempotentNoOp: true,
+              errorCode: null,
+              reason: `Phase C commit confirmed durably after response error (${errMsg}); converged idempotently.`,
+              supervisedGitOutcomes
+            };
+          }
+
           return await failClosedToRecoveryBlocked({
-            errorCode:
-              resolveErr instanceof Error && "code" in resolveErr && typeof (resolveErr as { code?: unknown }).code === "string"
-                ? ((resolveErr as { code: string }).code)
-                : "WF_STALE_STATE",
-            reason: `Task resolution persistence failed after rollback: ${resolveErr instanceof Error ? resolveErr.message : String(resolveErr)}`,
-            skipResolveTask: true
+            errorCode: errCode,
+            reason: `Atomic Phase C persistence failed after rollback: ${errMsg}`,
+            skipResolveTask: true,
+            observedTaskState: durableTask?.currentState ?? null
+          });
+        } catch {
+          // DB completely unreachable -> commit result unknown; report honest unconfirmed outcome!
+          return await failClosedToRecoveryBlocked({
+            errorCode: errCode,
+            reason: `Atomic Phase C commit result unknown (DB unreachable during post-error verification): ${errMsg}`,
+            skipResolveTask: true,
+            commitOutcomeUnknown: true
           });
         }
-      }
-
-      // Record completion audit strictly under valid Tier 7 fencing (T7 -> T9).
-      await runPureDbTransaction(
-        this.#db,
-        async (tx) => {
-          await assertAllProtectedLeasesValid(tx);
-          await this.#repos.telemetryLeases.appendAuditEvent(
-            {
-              projectId: input.slot.projectId,
-              featureRecordId: input.slot.featureRecordId,
-              specRevisionId: input.specRevisionId,
-              taskId: input.taskId,
-              attemptId: input.attemptId,
-              eventType: "worktree.fenced_rollback_completed",
-              actor: input.actor,
-              payload: {
-                slot_id: this.slotId,
-                restored_ref: beforeTaskRef,
-                idempotent_no_op: alreadyCleanAtRef,
-                preserved_diff_path: evidence!.preservedDiffPath,
-                preserved_manifest_path: evidence!.preservedManifestPath,
-                diff_sha256: evidence!.diffSha256,
-                manifest_sha256: evidence!.manifestSha256,
-                unity_library_preserved: unityLibraryPreserved,
-                final_task_state: finalTaskState
-              }
-            },
-            tx
-          );
-        },
-        { operation: "rollbackFailedTaskUnderFencedLease.audit", retryOnLockFailure: true }
-      );
-
-      // Conditional Lease Release: release protected leases ONLY after ALL safety checks & persistence succeeded!
-      for (const token of protectedLeases) {
-        await this.#leaseManager.releaseResourceLease(token, input.actor);
       }
 
       return {
@@ -2153,17 +2463,22 @@ export class FixedWorktreeManager {
         restoredRef: beforeTaskRef,
         preservedDiffPath: evidence.preservedDiffPath,
         preservedManifestPath: evidence.preservedManifestPath,
+        preservedBundleDir: evidence.preservedBundleDir,
         diffSha256: evidence.diffSha256,
         manifestSha256: evidence.manifestSha256,
+        archivedUntrackedCount: evidence.archivedUntrackedFiles.length,
+        deletedUntrackedPaths,
         unityLibraryPreserved,
         leasesReleased: true,
         leasesBlockedForRecovery: false,
+        recoveryQuarantineConfirmed: false,
+        leaseDispositions: releasedLeaseDispositions,
         finalTaskState,
         idempotentNoOp: alreadyCleanAtRef,
         errorCode: null,
         reason: alreadyCleanAtRef
-          ? `Worktree already clean at ${beforeTaskRef}; verified evidence and released protected lease(s).`
-          : `Supervised fenced rollback restored clean worktree to ${beforeTaskRef} and released protected lease(s).`,
+          ? `Worktree already clean at ${beforeTaskRef}; verified evidence and released protected lease(s) atomically.`
+          : `Supervised scoped rollback restored clean worktree to ${beforeTaskRef} and committed atomic Phase C resolution + lease release.`,
         supervisedGitOutcomes
       };
     } catch (error) {

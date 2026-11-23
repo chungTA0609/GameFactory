@@ -309,3 +309,134 @@ test("P4-T04 (Worker): StatelessCodeSceneWorker retains recovery_blocked lease o
   assert.equal(clean.getResolvedStateHealthy(), true);
   assert.equal(clean.getReleaseCalls(), 0, "Fenced rollback already released leases cleanly; finally does not double-release");
 });
+
+test("P4-T04 (F03-C8 Worker): Heartbeat failure exiting via finally quarantines BOTH slotLease and branchLease (never skips quarantine and never releases) and handles recovery_unconfirmed safely", async () => {
+  const blockedIds = [];
+  let releaseCalls = 0;
+
+  const claimWithBranch = makeClaim();
+  claimWithBranch.slot.branchLease = {
+    leaseId: "lease-branch-99",
+    projectId: PROJECT_ID,
+    resourceType: "feature_branch",
+    resourceKey: `${PROJECT_ID}:${FEATURE_ID}`,
+    slotId: "feat/market-stall",
+    holderId: "w1",
+    fencingToken: 2,
+    taskId: TASK1_ID,
+    attemptId: ATTEMPT1_ID,
+    expiresAt: new Date(Date.now() + 60_000).toISOString()
+  };
+
+  const ac = new AbortController();
+  let heartbeatFailed = false;
+
+  const worker = new StatelessCodeSceneWorker({
+    factoryConfig: {
+      providers: {
+        codex: { provider: "openai", model: "gpt-5.3-codex", promptCaching: true },
+        antigravity: { provider: "antigravity", model: "gemini-2.5-pro", promptCaching: false }
+      },
+      unity: {}
+    },
+    repos: {},
+    workflow: {
+      async assertSpecRevisionApproved() {
+        return { decision: "approved" };
+      },
+      async recordFailure() {
+        throw new Error("DB unreachable while recording failure after heartbeat loss");
+      }
+    },
+    scheduler: {
+      async startClaimedTask() {
+        // Simulate heartbeat failing immediately after task starts, before catch/finally runs!
+        heartbeatFailed = true;
+        ac.abort(new Error("Heartbeat lost"));
+        throw new Error("Simulated abrupt startClaimedTask throw after heartbeat failure");
+      }
+    },
+    leaseManager: {
+      startLeaseHeartbeat(claim) {
+        return {
+          signal: ac.signal,
+          ttlMs: 60_000,
+          intervalMs: 20_000,
+          currentClaim: claim,
+          renewalCount: 0,
+          get failed() {
+            return heartbeatFailed;
+          },
+          get failureError() {
+            return heartbeatFailed ? new Error("Heartbeat lost") : null;
+          },
+          assertHealthy() {},
+          async stop() {}
+        };
+      },
+      async releaseClaimedLease() {
+        releaseCalls += 1;
+        return { alreadyReleased: false };
+      },
+      async releaseResourceLease() {
+        releaseCalls += 1;
+        return { alreadyReleased: false };
+      },
+      async releaseMultipleResourceLeasesAtomically() {
+        releaseCalls += 1;
+        return { releases: [], deferredAuditEvents: [] };
+      },
+      async markResourceLeaseRecoveryBlocked(token) {
+        blockedIds.push(token.leaseId);
+        return { id: token.leaseId, status: "recovery_blocked", fencingToken: token.fencingToken };
+      }
+    },
+    worktreeManager: {
+      async prepareTaskOnFeatureBranch() {
+        return {
+          slotId: "slot-1",
+          worktreePath: "C:/fake-worktree/slot-1",
+          unityProjectPath: "C:/fake-worktree/slot-1",
+          unityLibraryPath: "C:/fake-worktree/slot-1/Library",
+          branchName: "feat/market-stall",
+          beforeTaskRef: BEFORE_REF
+        };
+      }
+    },
+    packetBuilder: {},
+    budgetCoordinator: {},
+    diffGuardrails: {},
+    staticCheckRunner: {},
+    commitPolicy: {},
+    codexExecutor: {}
+  });
+
+  const res = await worker.executeClaimedTask({
+    claim: claimWithBranch,
+    featureId: "market-stall",
+    actor: "worker",
+    unityEditorVersion: "6000.3.28f1"
+  });
+
+  assert.equal(res.leaseReleased, false, "MUST NOT release leases when heartbeat failed!");
+  assert.equal(res.leaseRetainedForRecovery, true);
+  assert.equal(releaseCalls, 0);
+  assert.deepEqual(
+    blockedIds,
+    ["lease-1", "lease-branch-99"],
+    "BOTH slot lease and companion branchLease MUST be quarantined on heartbeat failure!"
+  );
+
+  // Also verify recovery_unconfirmed from rollbackFailedTaskUnderFencedLease never releases leases!
+  const unconfirmed = makeWorkerFixture({ rollbackStatus: "recovery_unconfirmed" });
+  const resUnconfirmed = await unconfirmed.worker.executeClaimedTask({
+    claim: makeClaim(),
+    featureId: "market-stall",
+    actor: "worker",
+    unityEditorVersion: "6000.3.28f1"
+  });
+  assert.equal(resUnconfirmed.status, "BLOCKED");
+  assert.equal(resUnconfirmed.leaseReleased, false);
+  assert.equal(resUnconfirmed.leaseRetainedForRecovery, true);
+  assert.equal(unconfirmed.getReleaseCalls(), 0);
+});

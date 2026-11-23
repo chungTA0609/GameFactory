@@ -171,24 +171,37 @@ export class RuleBasedTaskDispatcher {
       const sanitizedMessage = redactSecretsFromText(
         error instanceof Error ? error.message : String(error)
       );
-      leaseReleased = await this.#releaseLeaseBestEffort(claim, input.actor);
+      // F03 safety invariant: NEVER blindly release an uncertain slot/branch lease after an
+      // unhandled worker/port exception! Quarantine all protected leases to `recovery_blocked`.
+      leaseReleased = false;
+      const quarantine = await this.#quarantineLeasesOnPortError(
+        claim,
+        `Unhandled handler port exception for "${claim.task.taskKey}": ${sanitizedMessage}`,
+        input.actor
+      );
 
-      await this.#deps.repos.telemetryLeases.appendAuditEvent({
-        projectId: claim.slot.projectId,
-        featureRecordId: claim.slot.featureRecordId,
-        specRevisionId: claim.task.specRevisionId,
-        taskId: claim.task.id,
-        attemptId: claim.attempt.id,
-        eventType: "dispatcher.port_error",
-        actor: input.actor,
-        payload: {
-          rule_id: rawDecision.ruleId,
-          target_route: rawDecision.targetRoute,
-          task_key: claim.task.taskKey,
-          error: sanitizedMessage,
-          lease_released: leaseReleased
-        }
-      });
+      try {
+        await this.#deps.repos.telemetryLeases.appendAuditEvent({
+          projectId: claim.slot.projectId,
+          featureRecordId: claim.slot.featureRecordId,
+          specRevisionId: claim.task.specRevisionId,
+          taskId: claim.task.id,
+          attemptId: claim.attempt.id,
+          eventType: "dispatcher.port_error",
+          actor: input.actor,
+          payload: {
+            rule_id: rawDecision.ruleId,
+            target_route: rawDecision.targetRoute,
+            task_key: claim.task.taskKey,
+            error: sanitizedMessage,
+            lease_released: false,
+            lease_quarantine_confirmed: quarantine.allConfirmed,
+            lease_dispositions: quarantine.dispositions
+          }
+        });
+      } catch {
+        // Never allow secondary audit failure to trigger lease release.
+      }
 
       const currentTask = await this.#deps.repos.tasks.getTaskById(claim.task.id);
       return {
@@ -199,7 +212,7 @@ export class RuleBasedTaskDispatcher {
         claim,
         finalTaskState: currentTask?.currentState ?? claim.task.currentState,
         reason: `Dispatched handler port for "${claim.task.taskKey}" threw an unhandled error: ${sanitizedMessage}`,
-        leaseReleased,
+        leaseReleased: false,
         humanReviewCompleted: false
       };
     }
@@ -312,9 +325,103 @@ export class RuleBasedTaskDispatcher {
     };
   }
 
+  async #quarantineLeasesOnPortError(
+    claim: ScheduledTaskClaim,
+    reason: string,
+    actor: string
+  ): Promise<{
+    readonly allConfirmed: boolean;
+    readonly dispositions: readonly {
+      readonly leaseId: string;
+      readonly observedStatus: string;
+      readonly confirmedQuarantined: boolean;
+      readonly detail: string;
+    }[];
+  }> {
+    const protectedLeases = [
+      claim.slot.lease,
+      ...(claim.slot.branchLease !== undefined ? [claim.slot.branchLease] : [])
+    ].sort((a, b) => (a.leaseId < b.leaseId ? -1 : a.leaseId > b.leaseId ? 1 : 0));
+
+    const mgr = this.#deps.leaseManager as unknown as {
+      markResourceLeaseRecoveryBlocked?: (
+        token: typeof claim.slot.lease | NonNullable<typeof claim.slot.branchLease>,
+        blockReason: string,
+        blockActor: string
+      ) => Promise<{ readonly status?: string; readonly fencingToken?: number } | undefined>;
+    };
+
+    const dispositions: Array<{
+      readonly leaseId: string;
+      readonly observedStatus: string;
+      readonly confirmedQuarantined: boolean;
+      readonly detail: string;
+    }> = [];
+
+    for (const token of protectedLeases) {
+      if (typeof mgr.markResourceLeaseRecoveryBlocked !== "function") {
+        dispositions.push({
+          leaseId: token.leaseId,
+          observedStatus: "unknown",
+          confirmedQuarantined: false,
+          detail: "leaseManager does not expose markResourceLeaseRecoveryBlocked; lease retained unreleased."
+        });
+        continue;
+      }
+      try {
+        const res = await mgr.markResourceLeaseRecoveryBlocked(token, reason, actor);
+        if (res !== undefined && res.status === "recovery_blocked") {
+          dispositions.push({
+            leaseId: token.leaseId,
+            observedStatus: "recovery_blocked",
+            confirmedQuarantined: true,
+            detail: "Confirmed recovery_blocked."
+          });
+        } else {
+          dispositions.push({
+            leaseId: token.leaseId,
+            observedStatus: res?.status ?? "not_found",
+            confirmedQuarantined: false,
+            detail: `Expected recovery_blocked but observed ${res?.status ?? "undefined"}.`
+          });
+        }
+      } catch (err) {
+        dispositions.push({
+          leaseId: token.leaseId,
+          observedStatus: "unknown",
+          confirmedQuarantined: false,
+          detail: redactSecretsFromText(err instanceof Error ? err.message : String(err))
+        });
+      }
+    }
+
+    return {
+      allConfirmed:
+        dispositions.length > 0 && dispositions.every((d) => d.confirmedQuarantined),
+      dispositions
+    };
+  }
+
   async #releaseLeaseBestEffort(claim: ScheduledTaskClaim, actor: string): Promise<boolean> {
     try {
-      await this.#deps.leaseManager.releaseClaimedLease(claim.slot.lease, actor);
+      const protectedLeases = [
+        claim.slot.lease,
+        ...(claim.slot.branchLease !== undefined ? [claim.slot.branchLease] : [])
+      ];
+      const mgr = this.#deps.leaseManager as unknown as {
+        releaseMultipleResourceLeasesAtomically?: (
+          tokens: readonly (typeof claim.slot.lease | NonNullable<typeof claim.slot.branchLease>)[],
+          releaseActor: string
+        ) => Promise<unknown>;
+      };
+      if (
+        protectedLeases.length > 1 &&
+        typeof mgr.releaseMultipleResourceLeasesAtomically === "function"
+      ) {
+        await mgr.releaseMultipleResourceLeasesAtomically(protectedLeases, actor);
+      } else {
+        await this.#deps.leaseManager.releaseClaimedLease(claim.slot.lease, actor);
+      }
       return true;
     } catch {
       return false;

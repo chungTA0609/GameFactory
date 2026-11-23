@@ -49,6 +49,7 @@ import type {
   RecordTaskFailureInput,
   RejectTaskForReworkInput,
   RejectTaskForReworkResult,
+  ResolveFailedTaskInTxResult,
   ResolveFailedTaskInput,
   ResolveFailedTaskResult,
   RetryPolicyDecision,
@@ -1232,6 +1233,338 @@ export class WorkflowEngine {
   }
 
   /**
+   * Executes `Failed -> Ready` or `Failed -> Blocked` strictly inside an existing caller-owned
+   * pure-DB transaction (`T2 -> T3 -> T4a [-> T4b] -> T5 -> T6`) WITHOUT writing Tier 9
+   * `audit_events`, returning `deferredAuditEvent` so callers such as atomic Phase C rollback
+   * can verify/release Tier 7 `resource_leases` strictly BEFORE appending Tier 9 audit events!
+   */
+  public async resolveFailedTaskInTransaction(
+    input: ResolveFailedTaskInput,
+    tx: SqlExecutor
+  ): Promise<ResolveFailedTaskInTxResult> {
+    // Canonical Tier 2 -> Tier 3 -> Tier 4a [-> Tier 4b] BEFORE Tier 5 tasks (P4-T02 / F03).
+    // Pre-validate spec approval strictly at Tier 2..4b so we NEVER re-lock T2..T4a after T5!
+    let specApprovalError: unknown = null;
+    try {
+      await this.assertSpecRevisionApproved(
+        input.expectedSpecRevisionId,
+        input.expectedSpecRevision,
+        input.expectedSnapshotHash,
+        tx,
+        input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : undefined
+      );
+    } catch (approvalErr) {
+      specApprovalError = approvalErr;
+      await this.#lockGovernanceRowsForShare(input.expectedSpecRevisionId, tx);
+    }
+
+    // Tier 5: lock task FOR UPDATE.
+    const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
+    if (task.currentState !== "Failed") {
+      throw new WorkflowError(
+        "WF_STALE_STATE",
+        `resolveFailedTask requires task in state "Failed" (found "${task.currentState}").`,
+        { taskId: task.id, attemptId: input.failedAttemptId, fromState: task.currentState }
+      );
+    }
+
+    // Tier 6: verify failed attempt is latest attempt in Failed state.
+    const failedAttempt = await this.#assertLatestAttemptInState(
+      task.id,
+      input.failedAttemptId,
+      "Failed",
+      tx
+    );
+    if (failedAttempt.specRevisionId !== task.specRevisionId) {
+      throw new WorkflowError(
+        "WF_STALE_SPEC_REVISION",
+        `Failed attempt "${failedAttempt.id}" belongs to spec revision "${failedAttempt.specRevisionId}", not "${task.specRevisionId}".`,
+        {
+          taskId: task.id,
+          attemptId: failedAttempt.id,
+          specRevisionId: task.specRevisionId
+        }
+      );
+    }
+
+    let decision: RetryPolicyDecision;
+    let cycleStartAttemptId: string | null = null;
+    let compileRetriesUsedInCycle: number | null = null;
+    let effectiveCycleTokensUsed: number | undefined = input.tokensUsed;
+    let effectiveCycleTurnsUsed: number | undefined = input.turnsUsed;
+    let cycleHasUnknownTokenMetrics = false;
+
+    if (input.forceBlockReason !== undefined && input.forceBlockReason.trim().length > 0) {
+      decision = {
+        canRetry: false,
+        targetState: "Blocked",
+        reason: input.forceBlockReason.trim()
+      };
+    } else {
+      const attempts = await this.#repos.tasks.listAttemptsByTask(task.id, tx);
+      let cycle;
+      try {
+        cycle = resolveBudgetCycleAttempts({
+          taskId: task.id,
+          targetAttemptId: failedAttempt.id,
+          expectedSpecRevisionId: task.specRevisionId,
+          attempts
+        });
+      } catch (cycleError) {
+        const detail =
+          cycleError instanceof Error ? cycleError.message : "Unable to resolve budget cycle.";
+        decision = {
+          canRetry: false,
+          targetState: "Blocked",
+          reason: `Unhealthy attempt cycle history; failing closed to Blocked: ${detail}`
+        };
+        cycle = undefined;
+      }
+
+      if (cycle !== undefined) {
+        cycleStartAttemptId = cycle.cycleStartAttemptId;
+        compileRetriesUsedInCycle = cycle.compileRetriesUsedInCycle;
+
+        const unattributedResult = await tx.query<{ unattributed_count: string | number }>(
+          `
+          SELECT COUNT(*) AS unattributed_count
+          FROM tool_usage_records
+          WHERE task_id = $1 AND cost_category = 'llm' AND attempt_id IS NULL
+          `,
+          [task.id]
+        );
+        const unattributedLlmCount = Number(
+          unattributedResult.rows[0]?.unattributed_count ?? 0
+        );
+
+        if (unattributedLlmCount > 0) {
+          decision = {
+            canRetry: false,
+            targetState: "Blocked",
+            reason: `Found ${unattributedLlmCount} unattributed LLM tool_usage_records (attempt_id IS NULL) on task "${task.id}"; failing closed to Blocked.`
+          };
+        } else {
+          const cycleUsageRecords =
+            await this.#repos.telemetryLeases.listToolUsageByAttemptIds(
+              cycle.cycleAttemptIds,
+              tx
+            );
+          const hasPersistedCycleLlmUsage = cycleUsageRecords.some(
+            (record) => record.costCategory === "llm"
+          );
+          const persistedCycleUsage = aggregateToolUsageRecords(cycleUsageRecords);
+          cycleHasUnknownTokenMetrics = persistedCycleUsage.hasUnknownTokenMetrics;
+
+          effectiveCycleTokensUsed =
+            input.tokensUsed !== undefined
+              ? Math.max(input.tokensUsed, persistedCycleUsage.knownTotalTokens)
+              : hasPersistedCycleLlmUsage &&
+                  (!persistedCycleUsage.hasUnknownTokenMetrics ||
+                    persistedCycleUsage.knownTotalTokens > 0)
+                ? persistedCycleUsage.knownTotalTokens
+                : undefined;
+          effectiveCycleTurnsUsed =
+            input.turnsUsed !== undefined
+              ? Math.max(input.turnsUsed, persistedCycleUsage.turnsUsed)
+              : hasPersistedCycleLlmUsage
+                ? persistedCycleUsage.turnsUsed
+                : undefined;
+
+          let effectiveLifetimeTokensUsed = input.taskLifetimeTokensUsed;
+          let effectiveLifetimeTurnsUsed = input.taskLifetimeTurnsUsed;
+          if (
+            input.taskLifetimeMaxTokens !== undefined ||
+            input.taskLifetimeMaxTurns !== undefined
+          ) {
+            const taskUsageRecords = await this.#repos.telemetryLeases.listToolUsageByTask(
+              task.id,
+              tx
+            );
+            const persistedLifetimeUsage = aggregateToolUsageRecords(taskUsageRecords);
+            effectiveLifetimeTokensUsed =
+              input.taskLifetimeTokensUsed !== undefined
+                ? Math.max(input.taskLifetimeTokensUsed, persistedLifetimeUsage.knownTotalTokens)
+                : persistedLifetimeUsage.knownTotalTokens;
+            effectiveLifetimeTurnsUsed =
+              input.taskLifetimeTurnsUsed !== undefined
+                ? Math.max(input.taskLifetimeTurnsUsed, persistedLifetimeUsage.turnsUsed)
+                : persistedLifetimeUsage.turnsUsed;
+          }
+
+          decision = evaluateFailedRetryPolicy({
+            handler: task.handler,
+            compileRetriesUsed: cycle.compileRetriesUsedInCycle,
+            maxCompileRetries: task.compileRetries,
+            maxTokens: task.maxTokens,
+            maxTurns: task.maxTurns,
+            staticCheckStatus: task.staticCheckStatus,
+            ...(effectiveCycleTokensUsed !== undefined
+              ? { tokensUsed: effectiveCycleTokensUsed }
+              : {}),
+            ...(effectiveCycleTurnsUsed !== undefined
+              ? { turnsUsed: effectiveCycleTurnsUsed }
+              : {}),
+            ...(input.taskLifetimeMaxTokens !== undefined
+              ? { taskLifetimeMaxTokens: input.taskLifetimeMaxTokens }
+              : {}),
+            ...(effectiveLifetimeTokensUsed !== undefined
+              ? { taskLifetimeTokensUsed: effectiveLifetimeTokensUsed }
+              : {}),
+            ...(input.taskLifetimeMaxTurns !== undefined
+              ? { taskLifetimeMaxTurns: input.taskLifetimeMaxTurns }
+              : {}),
+            ...(effectiveLifetimeTurnsUsed !== undefined
+              ? { taskLifetimeTurnsUsed: effectiveLifetimeTurnsUsed }
+              : {}),
+            ...(input.recoverable !== undefined ? { recoverable: input.recoverable } : {})
+          });
+        }
+      } else {
+        decision = decision!;
+      }
+    }
+
+    assertTransitionAllowed("Failed", decision.targetState, {
+      taskId: task.id,
+      attemptId: failedAttempt.id
+    });
+
+    if (decision.canRetry) {
+      // Spec approval was already locked & validated strictly at T2..T4b before T5!
+      if (specApprovalError !== null) {
+        throw specApprovalError;
+      }
+
+      if (
+        input.retryAttemptIdempotencyKey === undefined ||
+        input.retryAttemptIdempotencyKey.trim().length === 0
+      ) {
+        throw new WorkflowError(
+          "WF_INVALID_INPUT",
+          "retryAttemptIdempotencyKey is required when scheduling a Failed -> Ready retry attempt.",
+          { taskId: task.id, attemptId: failedAttempt.id, fromState: "Failed", toState: "Ready" }
+        );
+      }
+
+      const inheritedErrorSlice =
+        failedAttempt.errorSlice !== null && failedAttempt.errorSlice.trim().length > 0
+          ? boundDiagnosticErrorSlice(failedAttempt.errorSlice, {
+              maxBytes: input.errorSliceMaxBytes ?? DEFAULT_ERROR_SLICE_MAX_BYTES
+            })
+          : null;
+
+      // Tier 5 write BEFORE Tier 6 writes (strictly monotonic T5 -> T6 -> T7 -> T9!).
+      await tx.query(
+        "UPDATE tasks SET current_state = 'Ready', static_check_status = NULL, updated_at = NOW() WHERE id = $1",
+        [task.id]
+      );
+
+      const newAttempt = await this.#repos.tasks.createTaskAttempt(
+        {
+          taskRunId: failedAttempt.taskRunId,
+          taskId: task.id,
+          specRevisionId: task.specRevisionId,
+          attemptKind: "compile_retry",
+          state: "Ready",
+          idempotencyKey: input.retryAttemptIdempotencyKey,
+          errorSlice: inheritedErrorSlice,
+          beforeTaskRef: input.beforeTaskRef ?? failedAttempt.beforeTaskRef,
+          taskAlreadyLockedInTx: true
+        },
+        tx
+      );
+
+      await tx.query(
+        "UPDATE task_runs SET status = 'ready', updated_at = NOW() WHERE id = $1 AND task_id = $2",
+        [failedAttempt.taskRunId, task.id]
+      );
+
+      const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+      if (updatedTask === undefined) {
+        throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
+          taskId: task.id
+        });
+      }
+
+      return {
+        decision,
+        task: updatedTask,
+        newAttempt,
+        deferredAuditEvent: {
+          projectId: task.projectId,
+          featureRecordId: task.featureRecordId,
+          specRevisionId: task.specRevisionId,
+          taskId: task.id,
+          attemptId: newAttempt.id,
+          eventType: "task.transition.retry_ready",
+          actor: input.actor,
+          payload: {
+            from_state: "Failed",
+            to_state: "Ready",
+            previous_attempt_id: failedAttempt.id,
+            new_attempt_id: newAttempt.id,
+            cycle_start_attempt_id: cycleStartAttemptId,
+            compile_retries_used_in_cycle: compileRetriesUsedInCycle,
+            cycle_tokens_used:
+              cycleHasUnknownTokenMetrics && (effectiveCycleTokensUsed ?? 0) === 0
+                ? "unknown"
+                : (effectiveCycleTokensUsed ?? null),
+            cycle_has_unknown_token_metrics: cycleHasUnknownTokenMetrics,
+            cycle_turns_used: effectiveCycleTurnsUsed ?? null,
+            has_error_slice: inheritedErrorSlice !== null,
+            reason: decision.reason
+          }
+        }
+      };
+    }
+
+    await tx.query(
+      "UPDATE tasks SET current_state = 'Blocked', updated_at = NOW() WHERE id = $1",
+      [task.id]
+    );
+    await tx.query(
+      "UPDATE task_runs SET status = 'blocked', finished_at = NOW(), updated_at = NOW() WHERE id = $1 AND task_id = $2",
+      [failedAttempt.taskRunId, task.id]
+    );
+
+    const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+    if (updatedTask === undefined) {
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
+        taskId: task.id
+      });
+    }
+
+    return {
+      decision,
+      task: updatedTask,
+      deferredAuditEvent: {
+        projectId: task.projectId,
+        featureRecordId: task.featureRecordId,
+        specRevisionId: task.specRevisionId,
+        taskId: task.id,
+        attemptId: failedAttempt.id,
+        eventType: "task.transition.blocked",
+        actor: input.actor,
+        payload: {
+          from_state: "Failed",
+          to_state: "Blocked",
+          failed_attempt_id: failedAttempt.id,
+          cycle_start_attempt_id: cycleStartAttemptId,
+          compile_retries_used_in_cycle: compileRetriesUsedInCycle,
+          cycle_tokens_used:
+            cycleHasUnknownTokenMetrics && (effectiveCycleTokensUsed ?? 0) === 0
+              ? "unknown"
+              : (effectiveCycleTokensUsed ?? null),
+          cycle_has_unknown_token_metrics: cycleHasUnknownTokenMetrics,
+          cycle_turns_used: effectiveCycleTurnsUsed ?? null,
+          static_check_status: task.staticCheckStatus,
+          reason: decision.reason
+        }
+      }
+    };
+  }
+
+  /**
    * Failed -> Ready (bounded compile retry) OR Failed -> Blocked (limits exceeded / non-recoverable).
    */
   public async resolveFailedTask(input: ResolveFailedTaskInput): Promise<ResolveFailedTaskResult> {
@@ -1239,316 +1572,17 @@ export class WorkflowEngine {
       return await runPureDbTransaction(
         this.#db,
         async (tx) => {
-          // Canonical Tier 2 -> Tier 3 -> Tier 4a BEFORE Tier 5 tasks (P4-T02).
-          // Eliminates any T5 -> T3/T4a inversion when retrying Failed -> Ready.
-          await this.#lockGovernanceRowsForShare(input.expectedSpecRevisionId, tx);
-          const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
-        if (task.currentState !== "Failed") {
-          throw new WorkflowError(
-            "WF_STALE_STATE",
-            `resolveFailedTask requires task in state "Failed" (found "${task.currentState}").`,
-            { taskId: task.id, attemptId: input.failedAttemptId, fromState: task.currentState }
-          );
-        }
-
-        const failedAttempt = await this.#assertLatestAttemptInState(
-          task.id,
-          input.failedAttemptId,
-          "Failed",
-          tx
-        );
-        if (failedAttempt.specRevisionId !== task.specRevisionId) {
-          throw new WorkflowError(
-            "WF_STALE_SPEC_REVISION",
-            `Failed attempt "${failedAttempt.id}" belongs to spec revision "${failedAttempt.specRevisionId}", not "${task.specRevisionId}".`,
-            {
-              taskId: task.id,
-              attemptId: failedAttempt.id,
-              specRevisionId: task.specRevisionId
-            }
-          );
-        }
-
-        let decision: RetryPolicyDecision;
-        let cycleStartAttemptId: string | null = null;
-        let compileRetriesUsedInCycle: number | null = null;
-        let effectiveCycleTokensUsed: number | undefined = input.tokensUsed;
-        let effectiveCycleTurnsUsed: number | undefined = input.turnsUsed;
-        let cycleHasUnknownTokenMetrics = false;
-
-        if (input.forceBlockReason !== undefined && input.forceBlockReason.trim().length > 0) {
-          decision = {
-            canRetry: false,
-            targetState: "Blocked",
-            reason: input.forceBlockReason.trim()
-          };
-        } else {
-          // Resolve the active initial/rework cycle deterministically inside the locked
-          // transaction so compile_retry count and cycle LLM usage share identical boundaries
-          // and cannot miss concurrently persisted usage records (M-04).
-          const attempts = await this.#repos.tasks.listAttemptsByTask(task.id, tx);
-          let cycle;
-          try {
-            cycle = resolveBudgetCycleAttempts({
-              taskId: task.id,
-              targetAttemptId: failedAttempt.id,
-              expectedSpecRevisionId: task.specRevisionId,
-              attempts
-            });
-          } catch (cycleError) {
-            const detail =
-              cycleError instanceof Error ? cycleError.message : "Unable to resolve budget cycle.";
-            decision = {
-              canRetry: false,
-              targetState: "Blocked",
-              reason: `Unhealthy attempt cycle history; failing closed to Blocked: ${detail}`
-            };
-            cycle = undefined;
-          }
-
-          if (cycle !== undefined) {
-            cycleStartAttemptId = cycle.cycleStartAttemptId;
-            compileRetriesUsedInCycle = cycle.compileRetriesUsedInCycle;
-
-            const unattributedResult = await tx.query<{ unattributed_count: string | number }>(
-              `
-              SELECT COUNT(*) AS unattributed_count
-              FROM tool_usage_records
-              WHERE task_id = $1 AND cost_category = 'llm' AND attempt_id IS NULL
-              `,
-              [task.id]
-            );
-            const unattributedLlmCount = Number(
-              unattributedResult.rows[0]?.unattributed_count ?? 0
-            );
-
-            if (unattributedLlmCount > 0) {
-              decision = {
-                canRetry: false,
-                targetState: "Blocked",
-                reason: `Found ${unattributedLlmCount} unattributed LLM tool_usage_records (attempt_id IS NULL) on task "${task.id}"; failing closed to Blocked.`
-              };
-            } else {
-              const cycleUsageRecords =
-                await this.#repos.telemetryLeases.listToolUsageByAttemptIds(
-                  cycle.cycleAttemptIds,
-                  tx
-                );
-              const hasPersistedCycleLlmUsage = cycleUsageRecords.some(
-                (record) => record.costCategory === "llm"
-              );
-              const persistedCycleUsage = aggregateToolUsageRecords(cycleUsageRecords);
-              cycleHasUnknownTokenMetrics = persistedCycleUsage.hasUnknownTokenMetrics;
-
-              effectiveCycleTokensUsed =
-                input.tokensUsed !== undefined
-                  ? Math.max(input.tokensUsed, persistedCycleUsage.knownTotalTokens)
-                  : hasPersistedCycleLlmUsage &&
-                      (!persistedCycleUsage.hasUnknownTokenMetrics ||
-                        persistedCycleUsage.knownTotalTokens > 0)
-                    ? persistedCycleUsage.knownTotalTokens
-                    : undefined;
-              effectiveCycleTurnsUsed =
-                input.turnsUsed !== undefined
-                  ? Math.max(input.turnsUsed, persistedCycleUsage.turnsUsed)
-                  : hasPersistedCycleLlmUsage
-                    ? persistedCycleUsage.turnsUsed
-                    : undefined;
-
-              let effectiveLifetimeTokensUsed = input.taskLifetimeTokensUsed;
-              let effectiveLifetimeTurnsUsed = input.taskLifetimeTurnsUsed;
-              if (
-                input.taskLifetimeMaxTokens !== undefined ||
-                input.taskLifetimeMaxTurns !== undefined
-              ) {
-                const taskUsageRecords = await this.#repos.telemetryLeases.listToolUsageByTask(
-                  task.id,
-                  tx
-                );
-                const persistedLifetimeUsage = aggregateToolUsageRecords(taskUsageRecords);
-                effectiveLifetimeTokensUsed =
-                  input.taskLifetimeTokensUsed !== undefined
-                    ? Math.max(input.taskLifetimeTokensUsed, persistedLifetimeUsage.knownTotalTokens)
-                    : persistedLifetimeUsage.knownTotalTokens;
-                effectiveLifetimeTurnsUsed =
-                  input.taskLifetimeTurnsUsed !== undefined
-                    ? Math.max(input.taskLifetimeTurnsUsed, persistedLifetimeUsage.turnsUsed)
-                    : persistedLifetimeUsage.turnsUsed;
-              }
-
-              decision = evaluateFailedRetryPolicy({
-                handler: task.handler,
-                compileRetriesUsed: cycle.compileRetriesUsedInCycle,
-                maxCompileRetries: task.compileRetries,
-                maxTokens: task.maxTokens,
-                maxTurns: task.maxTurns,
-                staticCheckStatus: task.staticCheckStatus,
-                ...(effectiveCycleTokensUsed !== undefined
-                  ? { tokensUsed: effectiveCycleTokensUsed }
-                  : {}),
-                ...(effectiveCycleTurnsUsed !== undefined
-                  ? { turnsUsed: effectiveCycleTurnsUsed }
-                  : {}),
-                ...(input.taskLifetimeMaxTokens !== undefined
-                  ? { taskLifetimeMaxTokens: input.taskLifetimeMaxTokens }
-                  : {}),
-                ...(effectiveLifetimeTokensUsed !== undefined
-                  ? { taskLifetimeTokensUsed: effectiveLifetimeTokensUsed }
-                  : {}),
-                ...(input.taskLifetimeMaxTurns !== undefined
-                  ? { taskLifetimeMaxTurns: input.taskLifetimeMaxTurns }
-                  : {}),
-                ...(effectiveLifetimeTurnsUsed !== undefined
-                  ? { taskLifetimeTurnsUsed: effectiveLifetimeTurnsUsed }
-                  : {}),
-                ...(input.recoverable !== undefined ? { recoverable: input.recoverable } : {})
-              });
-            }
-          } else {
-            decision = decision!;
-          }
-        }
-
-        assertTransitionAllowed("Failed", decision.targetState, {
-          taskId: task.id,
-          attemptId: failedAttempt.id
-        });
-
-        if (decision.canRetry) {
-          await this.assertSpecRevisionApproved(
-            input.expectedSpecRevisionId,
-            input.expectedSpecRevision,
-            input.expectedSnapshotHash,
-            tx
-          );
-
-          if (
-            input.retryAttemptIdempotencyKey === undefined ||
-            input.retryAttemptIdempotencyKey.trim().length === 0
-          ) {
-            throw new WorkflowError(
-              "WF_INVALID_INPUT",
-              "retryAttemptIdempotencyKey is required when scheduling a Failed -> Ready retry attempt.",
-              { taskId: task.id, attemptId: failedAttempt.id, fromState: "Failed", toState: "Ready" }
-            );
-          }
-
-          // Copy ONLY the bounded, secret-redacted diagnostic slice from the immediately
-          // preceding failed attempt on this same task & spec revision (H-02).
-          const inheritedErrorSlice =
-            failedAttempt.errorSlice !== null && failedAttempt.errorSlice.trim().length > 0
-              ? boundDiagnosticErrorSlice(failedAttempt.errorSlice, {
-                  maxBytes: input.errorSliceMaxBytes ?? DEFAULT_ERROR_SLICE_MAX_BYTES
-                })
-              : null;
-
-          const newAttempt = await this.#repos.tasks.createTaskAttempt(
-            {
-              taskRunId: failedAttempt.taskRunId,
-              taskId: task.id,
-              specRevisionId: task.specRevisionId,
-              attemptKind: "compile_retry",
-              state: "Ready",
-              idempotencyKey: input.retryAttemptIdempotencyKey,
-              errorSlice: inheritedErrorSlice,
-              beforeTaskRef: input.beforeTaskRef ?? failedAttempt.beforeTaskRef
-            },
-            tx
-          );
-
-          await tx.query(
-            "UPDATE tasks SET current_state = 'Ready', static_check_status = NULL, updated_at = NOW() WHERE id = $1",
-            [task.id]
-          );
-          await tx.query(
-            "UPDATE task_runs SET status = 'ready', updated_at = NOW() WHERE id = $1 AND task_id = $2",
-            [failedAttempt.taskRunId, task.id]
-          );
-
-          const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
-          if (updatedTask === undefined) {
-            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
-              taskId: task.id
-            });
-          }
-
+          const inTx = await this.resolveFailedTaskInTransaction(input, tx);
           const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
-            {
-              projectId: task.projectId,
-              featureRecordId: task.featureRecordId,
-              specRevisionId: task.specRevisionId,
-              taskId: task.id,
-              attemptId: newAttempt.id,
-              eventType: "task.transition.retry_ready",
-              actor: input.actor,
-              payload: {
-                from_state: "Failed",
-                to_state: "Ready",
-                previous_attempt_id: failedAttempt.id,
-                new_attempt_id: newAttempt.id,
-                cycle_start_attempt_id: cycleStartAttemptId,
-                compile_retries_used_in_cycle: compileRetriesUsedInCycle,
-                cycle_tokens_used:
-                  cycleHasUnknownTokenMetrics && (effectiveCycleTokensUsed ?? 0) === 0
-                    ? "unknown"
-                    : (effectiveCycleTokensUsed ?? null),
-                cycle_has_unknown_token_metrics: cycleHasUnknownTokenMetrics,
-                cycle_turns_used: effectiveCycleTurnsUsed ?? null,
-                has_error_slice: inheritedErrorSlice !== null,
-                reason: decision.reason
-              }
-            },
+            inTx.deferredAuditEvent,
             tx
           );
-
-          return { decision, task: updatedTask, newAttempt, auditEvent };
-        }
-
-        await tx.query(
-          "UPDATE tasks SET current_state = 'Blocked', updated_at = NOW() WHERE id = $1",
-          [task.id]
-        );
-        await tx.query(
-          "UPDATE task_runs SET status = 'blocked', finished_at = NOW(), updated_at = NOW() WHERE id = $1 AND task_id = $2",
-          [failedAttempt.taskRunId, task.id]
-        );
-
-        const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
-        if (updatedTask === undefined) {
-          throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" not found.`, {
-            taskId: task.id
-          });
-        }
-
-        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
-          {
-            projectId: task.projectId,
-            featureRecordId: task.featureRecordId,
-            specRevisionId: task.specRevisionId,
-            taskId: task.id,
-            attemptId: failedAttempt.id,
-            eventType: "task.transition.blocked",
-            actor: input.actor,
-            payload: {
-              from_state: "Failed",
-              to_state: "Blocked",
-              failed_attempt_id: failedAttempt.id,
-              cycle_start_attempt_id: cycleStartAttemptId,
-              compile_retries_used_in_cycle: compileRetriesUsedInCycle,
-              cycle_tokens_used:
-                cycleHasUnknownTokenMetrics && (effectiveCycleTokensUsed ?? 0) === 0
-                  ? "unknown"
-                  : (effectiveCycleTokensUsed ?? null),
-              cycle_has_unknown_token_metrics: cycleHasUnknownTokenMetrics,
-              cycle_turns_used: effectiveCycleTurnsUsed ?? null,
-              static_check_status: task.staticCheckStatus,
-              reason: decision.reason
-            }
-          },
-          tx
-        );
-
-        return { decision, task: updatedTask, auditEvent };
+          return {
+            decision: inTx.decision,
+            task: inTx.task,
+            ...(inTx.newAttempt !== undefined ? { newAttempt: inTx.newAttempt } : {}),
+            auditEvent
+          };
         },
         { operation: "resolveFailedTask", retryOnLockFailure: true }
       );
