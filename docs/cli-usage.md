@@ -129,6 +129,10 @@ Notes:
 corepack pnpm run factory -- tasks list --config .\factory.config.yaml --project my-mobile-game --feature market-stall-interaction
 corepack pnpm run factory -- status --config .\factory.config.yaml --project my-mobile-game --feature market-stall-interaction --json
 ```
+Status semantics (Model A — Computed Feature Completion; see `docs/architecture/ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT.md`, `PROPOSED — Pending Human Review`):
+- `featureStatus` is the persisted `features.status` governance field (typically `spec_approved` once a spec revision is approved); `eligibleForCompletion` is the authoritative computed completion predicate derived read-only from the active immutable revision and Human Review gates (`per_task` / `milestone_only`).
+- `productionEligible` reflects spec-governance readiness for task execution, **not** production release signing authorization; `releaseApprovals` (`factory release status`) remains a strictly separate human gate.
+- Reading `factory status` is strictly read-only (0 PostgreSQL writes, 0 LLM calls).
 
 ### 8. Dispatch & Execute Tasks (`factory run` / `factory run deterministic`)
 `factory run` (or `factory run next`) dispatches the next ready task through the deterministic 0-LLM `RuleBasedTaskDispatcher` to its configured production handler (`asset_script` -> Zero-LLM Asset Pipeline, `ci_build` -> Android Internal Build Pipeline, `antigravity` -> Stateless Antigravity MCP Worker, `codex` -> Stateless Codex SDK Worker). `factory run deterministic` restricts dispatch strictly to 0-LLM deterministic tasks (`asset_script` / `ci_build`).

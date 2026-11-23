@@ -25,3 +25,16 @@ corepack pnpm run factory -- review history --task <task-id>
 ```
 
 Reading status views consumes **0 LLM tokens**, preserves `null`/`unknown` for unreported billable metrics (never inventing `$0`), and NEVER creates or implies approval.
+
+## Computed Feature Completion Semantics (Model A — Proposed `P3H-001`)
+
+Feature completion is computed read-only by `WorkflowEngine.checkFeatureCompletionEligibility()` rather than persisted via a separate `features.status = 'completed'` transition (see [ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT.md](architecture/ADR_P3H_001_COMPUTED_FEATURE_COMPLETION_CONTRACT.md), currently `PROPOSED — Pending Human Review`):
+
+| Field | Meaning |
+|---|---|
+| `featureStatus` | Persisted `features.status` governance field (`spec_pending`, `spec_approved`, `blocked` in current runtime write paths; `in_progress`, `human_review`, `completed` remain legacy/reserved enum declarations). **Not** the authoritative indicator of computed feature completion. |
+| `specGovernanceStatus` | Governance state of the immutable 4-file spec revision (`draft_pending_approval`, `approved_active`, `approved_superseded`, `rejected`, `conflicting_blocked`). |
+| `eligibleForCompletion` | Computed read-only completion eligibility for the active immutable revision and its task/milestone Human Review gates (`per_task` or `milestone_only`). Does **not** verify on-disk APK existence, holding leases, or release signing approval. |
+| `blockingReasons` | Deterministic list of unsatisfied completion conditions when `eligibleForCompletion` is `false`. |
+| `productionEligible` | Spec-governance production eligibility (whether workers may execute tasks on the active approved revision); **not** production release or signing authorization. |
+| `releaseApprovals` | Separate append-only production release approval records (`release_approvals`); `eligibleForCompletion = true` never implies `productionReleaseApproved = true`. |
