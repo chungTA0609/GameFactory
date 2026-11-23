@@ -43,6 +43,7 @@ import {
   normalizeForFsCompare,
   ReleaseGateError,
   resolveAndLoadGuardrailPolicy,
+  resolveGuardrailPolicyForUnityProject,
   redactSecretsFromText,
   RepositoryError,
   resolveDefaultMigrationsDir,
@@ -64,6 +65,7 @@ import {
   type ProjectRecord,
   type SpecRevisionGovernanceStatus
 } from "@game-factory/core";
+import { defaultToolAllowlistForHandler } from "@game-factory/worker";
 import { CliArgError, getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
 import { createProductionFactoryRuntime } from "./composition/index.js";
 import { runFactoryDoctor } from "./doctor.js";
@@ -1802,34 +1804,73 @@ async function executeDispatchedRunCommand(
       ...(sceneBuildJobPath !== undefined ? { sceneBuildJobPath } : {})
     });
 
+    const effectiveGuardrailPolicy = resolveGuardrailPolicyForUnityProject(
+      runtime.guardrailPolicy,
+      runtime.unityProjectRelativePath
+    );
+
+    const scheduleEval = await runtime.scheduler.evaluateFeatureSchedule({
+      projectId: project.id,
+      featureRecordId: feature.id,
+      specRevisionId: revision.id,
+      expectedSpecRevision: specRevisionKey,
+      expectedSnapshotHash: expectedHash,
+      allowedScopePrefixes: effectiveGuardrailPolicy.globalAllowlist,
+      deniedScopePrefixes: effectiveGuardrailPolicy.additionalDenylist,
+      ...(mode.allowedHandlers !== undefined ? { allowedHandlers: mode.allowedHandlers } : {})
+    });
+
     if (dryRun) {
-      const evaluation = await runtime.scheduler.evaluateFeatureSchedule({
-        projectId: project.id,
-        featureRecordId: feature.id,
-        specRevisionId: revision.id,
-        expectedSpecRevision: specRevisionKey,
-        expectedSnapshotHash: expectedHash,
-        allowedScopePrefixes: runtime.guardrailPolicy.globalAllowlist,
-        deniedScopePrefixes: runtime.guardrailPolicy.additionalDenylist,
-        ...(mode.allowedHandlers !== undefined ? { allowedHandlers: mode.allowedHandlers } : {})
-      });
       writeJsonOrText(
         asJson,
         {
           dryRun: true,
           llmTokensUsedForRouting: 0,
           guardrailPolicySource: runtime.guardrailPolicySource,
-          evaluation
+          evaluation: scheduleEval
         },
         () =>
           [
             `Dry-run schedule evaluation for "${feature.featureId}" (${specRevisionKey}, handlers=[${(mode.allowedHandlers ?? ["asset_script", "ci_build", "antigravity", "codex"]).join(", ")}], 0 routing LLM tokens):`,
-            `  promotableToReady: ${evaluation.promotableToReady.map((t) => t.taskKey).join(", ") || "none"}`,
-            `  claimableReady:    ${evaluation.claimableReady.map((t) => `${t.taskKey}(${t.handler})`).join(", ") || "none"}`,
-            `  waitingReview:     ${evaluation.waitingForHumanReview.map((t) => t.taskKey).join(", ") || "none"}`
+            `  promotableToReady: ${scheduleEval.promotableToReady.map((t) => t.taskKey).join(", ") || "none"}`,
+            `  claimableReady:    ${scheduleEval.claimableReady.map((t) => `${t.taskKey}(${t.handler})`).join(", ") || "none"}`,
+            `  waitingReview:     ${scheduleEval.waitingForHumanReview.map((t) => t.taskKey).join(", ") || "none"}`
           ].join("\n")
       );
       return 0;
+    }
+
+    // P3I-005 Pre-Dispatch Tool Allowlist Preflight: verify required runtime tool IDs are
+    // permitted by config.toolAllowlists BEFORE claiming a task, acquiring a lease, or
+    // causing an irreversible Blocked state transition.
+    const nextCandidate = scheduleEval.claimableReady[0] ?? scheduleEval.promotableToReady[0];
+    if (
+      nextCandidate !== undefined &&
+      (nextCandidate.handler === "antigravity" || nextCandidate.handler === "codex")
+    ) {
+      const handler = nextCandidate.handler;
+      const requiredTools = defaultToolAllowlistForHandler(handler);
+      const configuredAllowlist = new Set(
+        config.toolAllowlists[handler].map((t) => t.trim().toLowerCase())
+      );
+      const deniedTools = new Set(
+        config.toolAllowlists.deniedTools.map((t) => t.trim().toLowerCase())
+      );
+      const stage = handler === "antigravity" ? "worker_antigravity" : "worker_codex";
+      const missingOrDenied = requiredTools.filter(
+        (tool) => deniedTools.has(tool.toLowerCase()) || !configuredAllowlist.has(tool.toLowerCase())
+      );
+      if (missingOrDenied.length > 0) {
+        throw new FactoryConfigError(
+          missingOrDenied.map((tool) => ({
+            code: "CFG_INVALID_TOOL_ALLOWLIST" as const,
+            path: `toolAllowlists.${handler}`,
+            stage,
+            message: `Required runtime worker tool "${tool}" for task "${nextCandidate.taskKey}" (handler="${handler}") is missing from or denied by toolAllowlists.${handler}. Update factory.config.yaml before dispatching.`
+          })),
+          `Pre-dispatch tool allowlist check failed for task "${nextCandidate.taskKey}" (no task claimed, no lease acquired).`
+        );
+      }
     }
 
     const holderId = `cli-${mode.commandName.replace(/\s+/g, "-")}-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -1844,8 +1885,8 @@ async function executeDispatchedRunCommand(
       actor,
       ownerPid: process.pid,
       ownerHostname: hostname(),
-      allowedScopePrefixes: runtime.guardrailPolicy.globalAllowlist,
-      deniedScopePrefixes: runtime.guardrailPolicy.additionalDenylist,
+      allowedScopePrefixes: effectiveGuardrailPolicy.globalAllowlist,
+      deniedScopePrefixes: effectiveGuardrailPolicy.additionalDenylist,
       ...(mode.allowedHandlers !== undefined ? { allowedHandlers: mode.allowedHandlers } : {})
     });
 
@@ -1935,6 +1976,11 @@ export async function handleSpecGenerateCommand(args: ParsedCliArgs): Promise<nu
       ...(guardrailPolicyPath !== undefined ? { guardrailPolicyPath } : {})
     });
 
+    const effectiveSpecGuardrailPolicy = resolveGuardrailPolicyForUnityProject(
+      runtime.guardrailPolicy,
+      runtime.unityProjectRelativePath
+    );
+
     const result = await runtime.specGenerator.generateDraftSpecBundle({
       projectId: project.id,
       featureId,
@@ -1951,8 +1997,8 @@ export async function handleSpecGenerateCommand(args: ParsedCliArgs): Promise<nu
       actor,
       config,
       secretStores: runtime.secretStores,
-      allowedScopePrefixes: runtime.guardrailPolicy.globalAllowlist,
-      deniedScopePrefixes: runtime.guardrailPolicy.additionalDenylist,
+      allowedScopePrefixes: effectiveSpecGuardrailPolicy.globalAllowlist,
+      deniedScopePrefixes: effectiveSpecGuardrailPolicy.additionalDenylist,
       ...(outputDirectory !== undefined ? { outputDirectory: resolve(outputDirectory) } : {})
     });
 

@@ -38,7 +38,7 @@ function sanitizeErrorText(error: unknown, knownSecrets?: readonly string[]): st
   return redactSecretsFromText(raw, knownSecrets);
 }
 
-function defaultToolAllowlistForHandler(handler: "codex" | "antigravity"): readonly string[] {
+export function defaultToolAllowlistForHandler(handler: "codex" | "antigravity"): readonly string[] {
   if (handler === "codex") {
     return ["codex_workspace_write", "unity_editor_builder"];
   }

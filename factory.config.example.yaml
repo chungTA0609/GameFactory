@@ -137,13 +137,11 @@ toolAllowlists:
     - "spec.read_context"
     - "spec.write_outputs"
   antigravity:
-    - "fs.read_slice"
-    - "fs.apply_csharp_patch"
-    - "unity.mcp.scene_builder"
+    - "antigravity_small_task"
+    - "apply_patch"
   codex:
-    - "fs.read_slice"
-    - "fs.apply_csharp_patch"
-    - "unity.mcp.scene_builder"
+    - "codex_workspace_write"
+    - "unity_editor_builder"
   asset_script:
     - "asset.fetch_raw"
     - "unity.cli.import_assets"
