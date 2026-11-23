@@ -46,6 +46,15 @@ import {
 } from "./commands.js";
 
 export {
+  buildFeatureStatusPayload,
+  formatFeatureStatusText,
+  type FeatureStatusJsonPayload,
+  type FeatureStatusPresentationInput,
+  type FeatureStatusTaskSummary,
+  type FeatureStatusUsageSummary
+} from "./status-presentation.js";
+
+export {
   createCiBuildDispatchPort,
   createProductionFactoryRuntime,
   HttpFeatureSpecLlmClient,

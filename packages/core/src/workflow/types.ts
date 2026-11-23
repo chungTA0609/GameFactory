@@ -266,6 +266,8 @@ export interface BlockTaskInHumanReviewInput {
 }
 
 export interface CheckFeatureCompletionOptions {
+  /** Optional project ownership guard; when provided, rejects cross-project featureRecordId mismatches fail-closed. */
+  readonly expectedProjectId?: string;
   readonly featureRecordId: string;
   readonly specRevisionId: string;
   readonly expectedSpecRevision: string;

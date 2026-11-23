@@ -1431,6 +1431,7 @@ export class FixedWorktreeManager {
     input: MergeFeatureBranchInput
   ): Promise<MergeFeatureBranchResult> {
     const eligibility = await this.#workflow.checkFeatureCompletionEligibility({
+      expectedProjectId: input.projectId,
       featureRecordId: input.featureRecordId,
       specRevisionId: input.specRevisionId,
       expectedSpecRevision: input.expectedSpecRevision,

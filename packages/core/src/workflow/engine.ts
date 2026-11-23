@@ -1645,15 +1645,54 @@ export class WorkflowEngine {
       );
     }
 
+    if (
+      options.expectedProjectId !== undefined &&
+      feature.projectId !== options.expectedProjectId
+    ) {
+      throw new WorkflowError(
+        "WF_SPEC_FEATURE_MISMATCH",
+        `Feature "${feature.id}" belongs to project "${feature.projectId}", not expected project "${options.expectedProjectId}".`,
+        {
+          projectId: options.expectedProjectId,
+          featureRecordId: feature.id,
+          specRevisionId: options.specRevisionId
+        }
+      );
+    }
+
     const rawSpecApproval = await this.#repos.specRevisions.getApprovedSpecRevision(
       options.specRevisionId,
       executor
     );
+    const approvalBelongsToFeature =
+      rawSpecApproval !== undefined &&
+      rawSpecApproval.projectId === feature.projectId &&
+      rawSpecApproval.featureRecordId === feature.id;
     const isSuperseded =
       feature.activeSpecRevisionId !== null &&
       feature.activeSpecRevisionId !== options.specRevisionId;
-    const specApproval = isSuperseded ? undefined : rawSpecApproval;
-    const tasks = await this.#repos.tasks.listTasksBySpecRevision(options.specRevisionId, executor);
+    const specApproval =
+      !isSuperseded && approvalBelongsToFeature ? rawSpecApproval : undefined;
+    const rawTasks = await this.#repos.tasks.listTasksBySpecRevision(
+      options.specRevisionId,
+      executor
+    );
+    const foreignTask = rawTasks.find(
+      (task) => task.projectId !== feature.projectId || task.featureRecordId !== feature.id
+    );
+    if (foreignTask !== undefined) {
+      throw new WorkflowError(
+        "WF_SPEC_FEATURE_MISMATCH",
+        `Task "${foreignTask.id}" on spec revision "${options.specRevisionId}" belongs to project/feature (${foreignTask.projectId}/${foreignTask.featureRecordId}), not (${feature.projectId}/${feature.id}).`,
+        {
+          projectId: feature.projectId,
+          featureRecordId: feature.id,
+          specRevisionId: options.specRevisionId,
+          taskId: foreignTask.id
+        }
+      );
+    }
+    const tasks = rawTasks;
 
     const approvedTaskRows = await executor.query<{ task_id: string }>(
       `

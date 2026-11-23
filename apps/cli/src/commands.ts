@@ -69,6 +69,7 @@ import { defaultToolAllowlistForHandler } from "@game-factory/worker";
 import { CliArgError, getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
 import { createProductionFactoryRuntime } from "./composition/index.js";
 import { runFactoryDoctor } from "./doctor.js";
+import { buildFeatureStatusPayload, formatFeatureStatusText } from "./status-presentation.js";
 
 interface RuntimeContext {
   readonly config: FactoryConfig;
@@ -772,6 +773,7 @@ export async function handleTasksListOrStatusCommand(
     const leases = inspection.holdingLeases;
 
     const completion = await ctx.workflow.checkFeatureCompletionEligibility({
+      expectedProjectId: project.id,
       featureRecordId: feature.id,
       specRevisionId: revision.id,
       expectedSpecRevision: revision.specRevision,
@@ -844,55 +846,28 @@ export async function handleTasksListOrStatusCommand(
       releaseApprovalsCount = releaseApprovals.length;
     }
 
-    const payload = {
-      projectKey: project.projectKey,
-      featureId: feature.featureId,
-      featureStatus: feature.status,
-      gitBranch: feature.gitBranch,
-      reviewGateMode: feature.reviewGateMode,
-      specRevision: revision.specRevision,
-      specRevisionId: revision.id,
-      snapshotHash: revision.snapshotHash,
-      specGovernanceStatus: inspection.governanceStatus,
-      specApproved: inspection.governanceStatus === "approved_active",
-      specApprovedBy:
-        inspection.governanceStatus === "approved_active" ||
-        inspection.governanceStatus === "approved_superseded"
-          ? (decision?.actor ?? null)
-          : null,
-      specDecision: decision?.decision ?? null,
-      specDecidedBy: decision?.actor ?? null,
-      specDecidedAt: decision?.decidedAt ?? null,
-      specDecisionNote: decision?.note ?? null,
+    const presentationInput = {
+      project,
+      feature,
+      revision,
+      governanceStatus: inspection.governanceStatus,
+      decision,
       activeSpecRevisionId: inspection.activeSpecRevisionId,
       activeSpecRevision: inspection.activeSpecRevision,
       revisionCount: inspection.revisionHistory.length,
       productionEligible: inspection.productionEligible,
       productionBlockers: inspection.productionBlockers,
-      eligibleForCompletion: completion.eligibleForCompletion,
-      blockingReasons: completion.blockingReasons,
+      completion,
       holdingLeases: leases,
-      ...(detailed
-        ? {
-            usageSummary,
-            buildsCount,
-            artifactsCount,
-            releaseApprovalsCount,
-            llmCallsExecutedForStatus: 0
-          }
-        : {}),
-      tasks: tasks.map((t) => ({
-        id: t.id,
-        taskKey: t.taskKey,
-        kind: t.kind,
-        handler: t.handler,
-        state: t.currentState,
-        staticCheckStatus: t.staticCheckStatus,
-        isMilestone: t.isMilestone,
-        isEndOfFeature: t.isEndOfFeature,
-        latestCommitSha: t.latestCommitSha
-      }))
+      tasks,
+      detailed,
+      usageSummary,
+      buildsCount,
+      artifactsCount,
+      releaseApprovalsCount
     };
+
+    const payload = buildFeatureStatusPayload(presentationInput);
 
     writeJsonOrText(asJson, payload, () => {
       const statusLabel = formatGovernanceStatusLabel(
@@ -901,43 +876,7 @@ export async function handleTasksListOrStatusCommand(
         decision?.note ?? null,
         inspection.activeSpecRevision
       );
-      const lines = [
-        `Feature: ${feature.featureId} (status=${feature.status}, branch=${feature.gitBranch}, review_gate_mode=${feature.reviewGateMode})`,
-        `Spec Revision: ${revision.specRevision} (${revision.snapshotHash.slice(0, 12)}...) | Governance: ${statusLabel}`,
-        ""
-      ];
-      for (const t of tasks) {
-        const flags = [
-          t.isMilestone ? "milestone" : null,
-          t.isEndOfFeature ? "end_of_feature" : null
-        ]
-          .filter(Boolean)
-          .join(",");
-        lines.push(
-          `  ${t.taskKey} [${t.currentState}] handler=${t.handler} static=${t.staticCheckStatus ?? "none"} id=${t.id}${flags ? ` (${flags})` : ""}`
-        );
-      }
-      if (detailed) {
-        lines.push(
-          "",
-          `Active Spec Revision: ${inspection.activeSpecRevision ?? "none"} (total revisions: ${inspection.revisionHistory.length})`,
-          `Holding Leases: ${leases.length} (${leases.map((l) => `${l.slotId}:${l.status}:token=${l.fencingToken}`).join(", ") || "none"})`,
-          `Builds: ${buildsCount} | Product Artifacts: ${artifactsCount} | Release Approvals: ${releaseApprovalsCount}`,
-          `Usage Telemetry (0 LLM calls to read): llm=${usageSummary?.llmRecords ?? 0} rec(s) (${usageSummary?.llmKnownTotalTokens ?? 0} known tokens${usageSummary?.llmHasUnknownTokens ? " + unknown" : ""}, cost=${usageSummary?.llmKnownCostUsd !== null && usageSummary?.llmKnownCostUsd !== undefined ? `$${usageSummary.llmKnownCostUsd}` : "unknown"}), asset_api=${usageSummary?.assetApiRecords ?? 0} (cost=${usageSummary?.assetApiKnownCostUsd !== null && usageSummary?.assetApiKnownCostUsd !== undefined ? `$${usageSummary.assetApiKnownCostUsd}` : "unknown"}), build_infra=${usageSummary?.buildInfraRecords ?? 0} (cost=${usageSummary?.buildInfraKnownCostUsd !== null && usageSummary?.buildInfraKnownCostUsd !== undefined ? `$${usageSummary.buildInfraKnownCostUsd}` : "unknown"})`,
-          `Completion Eligible: ${completion.eligibleForCompletion ? "YES" : "NO"}`
-        );
-        if (inspection.productionBlockers.length > 0) {
-          for (const blocker of inspection.productionBlockers) {
-            lines.push(`  spec_blocker: ${blocker}`);
-          }
-        }
-        if (completion.blockingReasons.length > 0) {
-          for (const reason of completion.blockingReasons) {
-            lines.push(`  blocker: ${reason}`);
-          }
-        }
-      }
-      return lines.join("\n");
+      return formatFeatureStatusText(presentationInput, statusLabel);
     });
 
     return 0;
@@ -2482,6 +2421,7 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
     }
 
     const completion = await workflow.checkFeatureCompletionEligibility({
+      expectedProjectId: project.id,
       featureRecordId: feature.id,
       specRevisionId: artifact.specRevisionId,
       expectedSpecRevision: artifact.specRevision,
