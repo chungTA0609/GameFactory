@@ -30,6 +30,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const DIRECT_BRIDGE_PAYLOAD_KEYS: readonly string[] = [
+  "ok",
+  "error",
+  "agent",
+  "operation",
+  "file",
+  "diff",
+  "response",
+  "applied",
+  "verified",
+  "content_sha256",
+  "model_used",
+  "models_attempted",
+  "fallbacks",
+  "fallback",
+  "cache_hit"
+];
+
+function hasDirectBridgePayloadKey(record: Record<string, unknown>): boolean {
+  return DIRECT_BRIDGE_PAYLOAD_KEYS.some((key) =>
+    Object.prototype.hasOwnProperty.call(record, key)
+  );
+}
+
+function isFastMcpStringResultEnvelope(
+  record: Record<string, unknown>
+): record is { readonly result: string } {
+  const keys = Object.keys(record);
+  return (
+    keys.length === 1 &&
+    keys[0] === "result" &&
+    typeof record["result"] === "string" &&
+    !hasDirectBridgePayloadKey(record)
+  );
+}
+
 export interface ParsedAntigravityToolPayload {
   readonly ok: boolean;
   readonly error: string | null;
@@ -89,6 +125,29 @@ export function parseAntigravityToolResult(
         { details: { toolName } }
       );
     }
+  } else if (isRecord(parsed) && isFastMcpStringResultEnvelope(parsed)) {
+    // FastMCP 1.30.0 wraps Python `-> str` tool outputs as `structuredContent: { result: "<json>" }`.
+    const trimmedEnvelope = parsed.result.trim();
+    if (trimmedEnvelope.length === 0) {
+      throw new AntigravityAdapterError(
+        "AGY_MALFORMED_RESPONSE",
+        "FAILED",
+        "unknown_fatal",
+        `MCP tool "${toolName}" returned an empty structuredContent.result string.`,
+        { details: { toolName } }
+      );
+    }
+    try {
+      parsed = JSON.parse(trimmedEnvelope) as unknown;
+    } catch {
+      throw new AntigravityAdapterError(
+        "AGY_MALFORMED_RESPONSE",
+        "FAILED",
+        "unknown_fatal",
+        `MCP tool "${toolName}" returned invalid JSON inside structuredContent.result: ${redactSecretsFromText(trimmedEnvelope.slice(0, 240), knownSecrets)}`,
+        { details: { toolName } }
+      );
+    }
   }
 
   if (!isRecord(parsed)) {
@@ -97,6 +156,26 @@ export function parseAntigravityToolResult(
       "FAILED",
       "unknown_fatal",
       `MCP tool "${toolName}" returned a non-object JSON payload.`,
+      { details: { toolName } }
+    );
+  }
+
+  if (!hasDirectBridgePayloadKey(parsed)) {
+    throw new AntigravityAdapterError(
+      "AGY_MALFORMED_RESPONSE",
+      "FAILED",
+      "unknown_fatal",
+      `MCP tool "${toolName}" returned a JSON object without recognized bridge payload fields.`,
+      { details: { toolName } }
+    );
+  }
+
+  if (parsed["ok"] !== undefined && typeof parsed["ok"] !== "boolean") {
+    throw new AntigravityAdapterError(
+      "AGY_MALFORMED_RESPONSE",
+      "FAILED",
+      "unknown_fatal",
+      `MCP tool "${toolName}" returned a non-boolean "ok" field.`,
       { details: { toolName } }
     );
   }
