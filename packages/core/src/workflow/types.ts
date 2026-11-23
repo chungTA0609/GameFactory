@@ -1,15 +1,18 @@
 import type { ReviewGateMode } from "@game-factory/contracts";
 import type {
   AuditEventRecord,
+  LeaseResourceType,
   ReviewActionRecord,
   ReworkPersistenceResult,
   SpecApprovalRecord,
+  SqlExecutor,
   StaticCheckStatus,
   TaskAttemptRecord,
   TaskRecord,
   TaskRunRecord,
-  TaskState
-} from "../repositories/types.js";
+  TaskState,
+  Tier4bSourceBaselineLockHook
+} from "../repositories/index.js";
 
 export const TASK_STATES = [
   "Created",
@@ -105,6 +108,7 @@ export interface MarkTaskReadyInput {
   readonly runIdempotencyKey: string;
   readonly attemptIdempotencyKey: string;
   readonly beforeTaskRef?: string | null;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
 }
 
 export interface MarkTaskReadyResult {
@@ -122,6 +126,12 @@ export interface StartTaskAttemptInput {
   readonly expectedSnapshotHash: string;
   readonly actor: string;
   readonly beforeTaskRef?: string | null;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+  /**
+   * Optional Tier 7 hook executed strictly AFTER Tier 5/6 locks & updates and BEFORE Tier 9
+   * audit_events INSERT (used by `DagScheduler.startClaimedTask` to enforce `T2..T6 -> T7 -> T9`).
+   */
+  readonly beforeAuditHook?: (tx: SqlExecutor) => Promise<void>;
 }
 
 export interface TransitionAttemptResult {
@@ -158,6 +168,22 @@ export interface CompleteStaticCheckPassInput {
    * non-empty Git commit SHA is supplied or already persisted on the attempt.
    */
   readonly requireCommittedSha?: boolean;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+  /**
+   * Optional Tier 7 active lease fencing verification (`FOR SHARE` + fresh `clock_timestamp()`)
+   * executed strictly AFTER Tier 5/6 locks & updates and BEFORE Tier 9 audit_events INSERT.
+   */
+  readonly activeLease?: {
+    readonly leaseId: string;
+    readonly projectId: string;
+    readonly resourceType: LeaseResourceType;
+    readonly resourceKey: string;
+    readonly slotId: string;
+    readonly holderId: string;
+    readonly fencingToken: number;
+    readonly taskId: string;
+    readonly attemptId: string;
+  };
 }
 
 export interface CompleteStaticCheckPassResult extends TransitionAttemptResult {
@@ -248,10 +274,12 @@ export interface RejectTaskForReworkInput {
   readonly reviewIdempotencyKey: string;
   readonly attemptIdempotencyKey: string;
   readonly beforeTaskRef?: string | null;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
 }
 
 export interface RejectTaskForReworkResult extends ReworkPersistenceResult {
   readonly task: TaskRecord;
+  readonly idempotentReplay?: boolean;
 }
 
 export interface BlockTaskInHumanReviewInput {

@@ -604,19 +604,21 @@ export class TaskPersistenceRepository {
     const nextRunStatus: TaskRunStatus = input.nextRunStatus ?? "ready";
 
     return this.#runInTx(executor, async (tx) => {
-      const taskLock = await tx.query<{ id: string; spec_revision_id: string }>(
-        "SELECT id, spec_revision_id FROM tasks WHERE id = $1 FOR UPDATE",
-        [input.taskId]
-      );
-      const lockedTask = taskLock.rows[0];
-      if (lockedTask === undefined) {
-        throw new RepositoryError("DB_NOT_FOUND", `Task "${input.taskId}" not found.`);
-      }
-      if (lockedTask.spec_revision_id !== input.specRevisionId) {
-        throw new RepositoryError(
-          "DB_INVALID_INPUT",
-          `Task "${input.taskId}" does not belong to spec revision "${input.specRevisionId}".`
+      if (input.taskAlreadyLockedInTx !== true) {
+        const taskLock = await tx.query<{ id: string; spec_revision_id: string }>(
+          "SELECT id, spec_revision_id FROM tasks WHERE id = $1 FOR UPDATE",
+          [input.taskId]
         );
+        const lockedTask = taskLock.rows[0];
+        if (lockedTask === undefined) {
+          throw new RepositoryError("DB_NOT_FOUND", `Task "${input.taskId}" not found.`);
+        }
+        if (lockedTask.spec_revision_id !== input.specRevisionId) {
+          throw new RepositoryError(
+            "DB_INVALID_INPUT",
+            `Task "${input.taskId}" does not belong to spec revision "${input.specRevisionId}".`
+          );
+        }
       }
 
       const reviewedAttemptCheck = await tx.query<{ id: string }>(
@@ -703,6 +705,13 @@ export class TaskPersistenceRepository {
         "UPDATE task_runs SET status = $1, updated_at = NOW() WHERE id = $2 AND task_id = $3",
         [nextRunStatus, input.taskRunId, input.taskId]
       );
+
+      // Canonical Tier 6 -> Tier 7 -> Tier 9 boundary (P4-T02): run caller's Tier 7 lease
+      // conflict check strictly AFTER Tier 6 writes and BEFORE Tier 9 audit_events INSERT.
+      // Any thrown error rolls back all uncommitted Tier 6 writes atomically.
+      if (input.beforeAuditHook !== undefined) {
+        await input.beforeAuditHook(tx);
+      }
 
       const auditInsert = await tx.query<AuditEventRow>(
         `

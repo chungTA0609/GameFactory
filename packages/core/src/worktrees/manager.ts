@@ -10,10 +10,12 @@ import {
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import type {
-  FactoryRepositories,
-  SqlExecutor,
-  TransactionalDatabase
+import {
+  lockFeatureGovernanceRowsForShare,
+  runPureDbTransaction,
+  type FactoryRepositories,
+  type SqlExecutor,
+  type TransactionalDatabase
 } from "../repositories/index.js";
 import {
   DEFAULT_SLOT_RESOURCE_TYPE,
@@ -1521,18 +1523,58 @@ export class FixedWorktreeManager {
     const headRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.#config.repoRoot);
     const mergeCommitSha = assertValidCommitSha(headRes.stdout, "merge_commit_sha");
 
-    await this.#repos.telemetryLeases.appendAuditEvent({
-      projectId: input.projectId,
-      featureRecordId: input.featureRecordId,
-      specRevisionId: input.specRevisionId,
-      eventType: "worktree.feature_merged",
-      actor: input.actor,
-      payload: {
-        base_branch: this.#config.baseBranch,
-        feature_branch: featureBranch,
-        merge_commit_sha: mergeCommitSha
-      }
-    });
+    // Phase C (Post-Operation Locked Revalidation, P4-T02):
+    // Re-lock T2..T5 FOR SHARE and revalidate Model A + F03 active revision eligibility inside
+    // one short DB transaction BEFORE persisting `worktree.feature_merged` (zero PG tx was held during Git!).
+    await runPureDbTransaction(
+      this.#db,
+      async (tx) => {
+        await lockFeatureGovernanceRowsForShare(tx, {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          specRevisionId: input.specRevisionId
+        });
+        await tx.query(
+          "SELECT id FROM tasks WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
+          [input.specRevisionId]
+        );
+
+        const postMergeEligibility = await this.#workflow.checkFeatureCompletionEligibility(
+          {
+            expectedProjectId: input.projectId,
+            featureRecordId: input.featureRecordId,
+            specRevisionId: input.specRevisionId,
+            expectedSpecRevision: input.expectedSpecRevision,
+            expectedSnapshotHash: input.expectedSnapshotHash
+          },
+          tx
+        );
+        if (!postMergeEligibility.eligibleForCompletion) {
+          throw new WorktreeError(
+            "WT_MERGE_APPROVAL_REQUIRED",
+            `Post-merge locked revalidation failed for feature "${input.featureId}" (merge commit ${mergeCommitSha} requires operator inspection): ${postMergeEligibility.blockingReasons.join("; ")}`,
+            { slotId: this.slotId, branch: this.#config.baseBranch }
+          );
+        }
+
+        await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: input.projectId,
+            featureRecordId: input.featureRecordId,
+            specRevisionId: input.specRevisionId,
+            eventType: "worktree.feature_merged",
+            actor: input.actor,
+            payload: {
+              base_branch: this.#config.baseBranch,
+              feature_branch: featureBranch,
+              merge_commit_sha: mergeCommitSha
+            }
+          },
+          tx
+        );
+      },
+      { operation: "mergeFeatureBranchIntoBase.phaseC", retryOnLockFailure: true }
+    );
 
     return {
       status: "merged",

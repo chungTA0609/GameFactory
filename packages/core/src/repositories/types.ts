@@ -63,8 +63,40 @@ export interface SqlExecutor {
   ): Promise<SqlQueryResult<TRow>>;
 }
 
+export interface TransactionExecutionOptions {
+  /** Per-transaction PostgreSQL `SET LOCAL lock_timeout` in milliseconds (defaults to 5000ms). */
+  readonly lockTimeoutMs?: number;
+  /**
+   * Enable bounded retries on SQLSTATE `40P01`/`55P03`. Defaults to `false` so callers with
+   * external side effects are never retried implicitly; only pure DB-only transactions opt in.
+   */
+  readonly retryOnLockFailure?: boolean;
+  /** Maximum retry attempts when `retryOnLockFailure` is true (0..2, defaults to 2). */
+  readonly maxRetries?: number;
+  readonly onLockRetry?: (event: {
+    readonly attempt: number;
+    readonly maxRetries: number;
+    readonly sqlState: "40P01" | "55P03";
+    readonly operation: string;
+  }) => void;
+}
+
+export interface ReadOnlySnapshotOptions extends TransactionExecutionOptions {}
+
 export interface TransactionalDatabase extends SqlExecutor {
-  withTransaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  withTransaction<T>(
+    fn: (tx: SqlExecutor) => Promise<T>,
+    options?: TransactionExecutionOptions
+  ): Promise<T>;
+  /**
+   * Executes a strictly read-only snapshot transaction (`REPEATABLE READ READ ONLY`) for
+   * snapshot-consistent Model A reads (`ADR P3H-001 F05`). Optional on the interface to
+   * preserve compatibility with legacy unit-test mocks; always implemented on `PostgresDatabase`.
+   */
+  withReadOnlySnapshotTransaction?<T>(
+    fn: (tx: SqlExecutor) => Promise<T>,
+    options?: ReadOnlySnapshotOptions
+  ): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -370,6 +402,18 @@ export interface RecordReworkReviewAndAttemptInput {
   /** Target status for the task_runs row (defaults to 'ready'). */
   readonly nextRunStatus?: TaskRunStatus;
   readonly beforeTaskRef?: string | null;
+  /**
+   * Optional Tier 7 hook executed strictly AFTER Tier 6 `review_actions` / `task_attempts`
+   * INSERTs and `tasks`/`task_runs` UPDATEs, and strictly BEFORE Tier 9 `audit_events` INSERT.
+   * Throwing inside this hook rolls back all uncommitted Tier 6 writes atomically (P4-T02).
+   */
+  readonly beforeAuditHook?: (tx: SqlExecutor) => Promise<void>;
+  /**
+   * Set true ONLY when the calling transaction (`WorkflowEngine.rejectTaskForRework`) has
+   * already locked the Tier 5 `tasks` row `FOR UPDATE` and verified its `spec_revision_id`,
+   * avoiding a redundant Tier 5 re-lock after Tier 6 reads/locks (P4-T02).
+   */
+  readonly taskAlreadyLockedInTx?: boolean;
 }
 
 export interface ReworkPersistenceResult {

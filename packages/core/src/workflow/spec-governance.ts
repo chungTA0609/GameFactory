@@ -14,6 +14,7 @@ import {
   canonicalSpecJson,
   computeSpecArtifactDigests,
   computeSpecSnapshotHash,
+  runPureDbTransaction,
   sha256NormalizedSpecText,
   type AuditEventRecord,
   type ComputedSpecArtifactDigests,
@@ -367,7 +368,7 @@ export function verifyPersistedSpecRevisionIntegrity(
     typeof revision.tasksDocument === "object" &&
     revision.tasksDocument !== null &&
     (revision.tasksDocument as unknown as Record<string, unknown>)["document_type"] ===
-      "factory_implementation_backlog"
+    "factory_implementation_backlog"
   ) {
     issues.push(
       "Persisted tasks_json is FACTORY_IMPLEMENTATION_BACKLOG_v1.0.json instead of a runtime feature TASKS.json."
@@ -538,7 +539,7 @@ export function verifyDiskSpecArtifactsAgainstRevision(input: {
     typeof tasksDocumentRaw === "object" &&
     tasksDocumentRaw !== null &&
     (tasksDocumentRaw as Record<string, unknown>)["document_type"] ===
-      "factory_implementation_backlog"
+    "factory_implementation_backlog"
   ) {
     throw new WorkflowError(
       "WF_SPEC_ARTIFACT_INVALID",
@@ -877,17 +878,17 @@ export class SpecRevisionGovernanceService {
     const diskVerification =
       input.diskArtifacts !== undefined
         ? verifyDiskSpecArtifactsAgainstRevision({
-            paths: input.diskArtifacts,
-            featureId: feature.featureId,
-            reviewGateMode: feature.reviewGateMode,
-            revision,
-            ...(input.allowedScopePrefixes !== undefined
-              ? { allowedScopePrefixes: input.allowedScopePrefixes }
-              : {}),
-            ...(input.deniedScopePrefixes !== undefined
-              ? { deniedScopePrefixes: input.deniedScopePrefixes }
-              : {})
-          })
+          paths: input.diskArtifacts,
+          featureId: feature.featureId,
+          reviewGateMode: feature.reviewGateMode,
+          revision,
+          ...(input.allowedScopePrefixes !== undefined
+            ? { allowedScopePrefixes: input.allowedScopePrefixes }
+            : {}),
+          ...(input.deniedScopePrefixes !== undefined
+            ? { deniedScopePrefixes: input.deniedScopePrefixes }
+            : {})
+        })
         : null;
 
     const tasks = await this.#repos.tasks.listTasksBySpecRevision(revision.id);
@@ -1004,148 +1005,284 @@ export class SpecRevisionGovernanceService {
         ? input.note.trim()
         : null;
 
-    const txResult = await this.#db.withTransaction(async (tx) => {
-      // 1. Lock feature row FOR UPDATE (serializes concurrent approve/reject/switch operations).
-      const { project, feature } = await this.#resolveProjectAndFeatureInTx(
-        input.projectId,
-        input.featureId,
-        tx,
-        true
-      );
+    // Phase A (Pre-Tx External I/O): Verify optional filesystem-exported four artifacts BEFORE
+    // opening the PostgreSQL locking transaction so filesystem reads never occur under DB locks (P4-T02).
+    let preTxDiskVerification: {
+      readonly specRevisionId: string;
+      readonly snapshotHash: string;
+      readonly result: DiskSpecVerificationResult;
+    } | null = null;
+    if (input.diskArtifacts !== undefined) {
+      const preFeature = await this.#repos.projects.getFeatureByKey(input.projectId, input.featureId);
+      if (preFeature !== undefined) {
+        const preRevision = await this.#repos.specRevisions.getSpecRevisionByKey(
+          preFeature.id,
+          input.specRevision
+        );
+        if (preRevision !== undefined) {
+          const verified = verifyDiskSpecArtifactsAgainstRevision({
+            paths: input.diskArtifacts,
+            featureId: preFeature.featureId,
+            reviewGateMode: preFeature.reviewGateMode,
+            revision: preRevision,
+            ...(input.allowedScopePrefixes !== undefined
+              ? { allowedScopePrefixes: input.allowedScopePrefixes }
+              : {}),
+            ...(input.deniedScopePrefixes !== undefined
+              ? { deniedScopePrefixes: input.deniedScopePrefixes }
+              : {})
+          });
+          preTxDiskVerification = {
+            specRevisionId: preRevision.id,
+            snapshotHash: preRevision.snapshotHash,
+            result: verified
+          };
+        }
+      }
+    }
 
-      // 2. Lock target immutable spec_revisions row FOR UPDATE.
-      const revisionLookup = await tx.query<{ id: string }>(
-        `
+    const txResult = await runPureDbTransaction(
+      this.#db,
+      async (tx) => {
+        // Tier 2: Lock feature row FOR UPDATE (serializes concurrent approve/reject/switch operations).
+        const { project, feature } = await this.#resolveProjectAndFeatureInTx(
+          input.projectId,
+          input.featureId,
+          tx,
+          true
+        );
+
+        // Tier 3: Lock target immutable spec_revisions row FOR UPDATE.
+        const revisionLookup = await tx.query<{ id: string }>(
+          `
         SELECT id
         FROM spec_revisions
         WHERE feature_record_id = $1 AND spec_revision = $2
         FOR UPDATE
         `,
-        [feature.id, input.specRevision]
-      );
-      const revId = revisionLookup.rows[0]?.id;
-      if (revId === undefined) {
-        throw new WorkflowError(
-          "WF_ENTITY_NOT_FOUND",
-          `Spec revision "${input.specRevision}" not found for feature "${feature.featureId}".`,
-          {
-            projectId: project.id,
-            featureId: feature.featureId,
-            featureRecordId: feature.id,
-            specRevision: input.specRevision
-          }
+          [feature.id, input.specRevision]
         );
-      }
-
-      const revision = await this.#repos.specRevisions.getSpecRevisionById(revId, tx);
-      if (revision === undefined) {
-        throw new WorkflowError(
-          "WF_ENTITY_NOT_FOUND",
-          `Spec revision "${input.specRevision}" (${revId}) disappeared during transaction.`,
-          { projectId: project.id, featureId: feature.featureId, specRevisionId: revId }
-        );
-      }
-      if (revision.projectId !== project.id || revision.featureRecordId !== feature.id) {
-        throw new WorkflowError(
-          "WF_SPEC_FEATURE_MISMATCH",
-          `Spec revision "${revision.specRevision}" does not belong to feature "${feature.featureId}".`,
-          {
-            projectId: project.id,
-            featureId: feature.featureId,
-            featureRecordId: feature.id,
-            specRevisionId: revision.id,
-            specRevision: revision.specRevision
-          }
-        );
-      }
-
-      // 3. Verify stored four-artifact integrity and exact snapshot hash.
-      const integrity = verifyPersistedSpecRevisionIntegrity(feature, revision, {
-        ...(input.allowedScopePrefixes !== undefined
-          ? { allowedScopePrefixes: input.allowedScopePrefixes }
-          : {}),
-        ...(input.deniedScopePrefixes !== undefined
-          ? { deniedScopePrefixes: input.deniedScopePrefixes }
-          : {})
-      });
-      if (!integrity.valid) {
-        throw new WorkflowError(
-          "WF_SPEC_ARTIFACT_INVALID",
-          `Cannot approve spec revision "${revision.specRevision}": persisted four-artifact bundle integrity failed: ${integrity.issues.slice(0, 6).join(" | ")}`,
-          {
-            projectId: project.id,
-            featureId: feature.featureId,
-            featureRecordId: feature.id,
-            specRevisionId: revision.id,
-            specRevision: revision.specRevision
-          }
-        );
-      }
-
-      if (revision.snapshotHash !== expectedSnapshotHash) {
-        throw new WorkflowError(
-          "WF_SPEC_HASH_MISMATCH",
-          `Snapshot hash mismatch for spec revision "${revision.specRevision}": caller supplied "${expectedSnapshotHash}", authoritative snapshot hash is "${revision.snapshotHash}".`,
-          {
-            projectId: project.id,
-            featureId: feature.featureId,
-            featureRecordId: feature.id,
-            specRevisionId: revision.id,
-            specRevision: revision.specRevision,
-            expectedSnapshotHash,
-            actualSnapshotHash: revision.snapshotHash
-          }
-        );
-      }
-
-      // 4. Verify optional filesystem-exported four artifacts against authoritative snapshot.
-      const diskVerification =
-        input.diskArtifacts !== undefined
-          ? verifyDiskSpecArtifactsAgainstRevision({
-              paths: input.diskArtifacts,
+        const revId = revisionLookup.rows[0]?.id;
+        if (revId === undefined) {
+          throw new WorkflowError(
+            "WF_ENTITY_NOT_FOUND",
+            `Spec revision "${input.specRevision}" not found for feature "${feature.featureId}".`,
+            {
+              projectId: project.id,
               featureId: feature.featureId,
-              reviewGateMode: feature.reviewGateMode,
-              revision,
-              ...(input.allowedScopePrefixes !== undefined
-                ? { allowedScopePrefixes: input.allowedScopePrefixes }
-                : {}),
-              ...(input.deniedScopePrefixes !== undefined
-                ? { deniedScopePrefixes: input.deniedScopePrefixes }
-                : {})
-            })
-          : null;
+              featureRecordId: feature.id,
+              specRevision: input.specRevision
+            }
+          );
+        }
 
-      // 5. Inspect existing decisions / idempotency collisions on this revision.
-      const existingByKeyRes = await tx.query<{
-        id: string;
-        spec_revision_id: string;
-        spec_revision: string;
-        snapshot_hash: string;
-        decision: SpecApprovalDecision;
-        actor: string;
-        note: string | null;
-      }>(
-        `
+        const revision = await this.#repos.specRevisions.getSpecRevisionById(revId, tx);
+        if (revision === undefined) {
+          throw new WorkflowError(
+            "WF_ENTITY_NOT_FOUND",
+            `Spec revision "${input.specRevision}" (${revId}) disappeared during transaction.`,
+            { projectId: project.id, featureId: feature.featureId, specRevisionId: revId }
+          );
+        }
+        if (revision.projectId !== project.id || revision.featureRecordId !== feature.id) {
+          throw new WorkflowError(
+            "WF_SPEC_FEATURE_MISMATCH",
+            `Spec revision "${revision.specRevision}" does not belong to feature "${feature.featureId}".`,
+            {
+              projectId: project.id,
+              featureId: feature.featureId,
+              featureRecordId: feature.id,
+              specRevisionId: revision.id,
+              specRevision: revision.specRevision
+            }
+          );
+        }
+
+        // 3. Verify stored four-artifact integrity and exact snapshot hash.
+        const integrity = verifyPersistedSpecRevisionIntegrity(feature, revision, {
+          ...(input.allowedScopePrefixes !== undefined
+            ? { allowedScopePrefixes: input.allowedScopePrefixes }
+            : {}),
+          ...(input.deniedScopePrefixes !== undefined
+            ? { deniedScopePrefixes: input.deniedScopePrefixes }
+            : {})
+        });
+        if (!integrity.valid) {
+          throw new WorkflowError(
+            "WF_SPEC_ARTIFACT_INVALID",
+            `Cannot approve spec revision "${revision.specRevision}": persisted four-artifact bundle integrity failed: ${integrity.issues.slice(0, 6).join(" | ")}`,
+            {
+              projectId: project.id,
+              featureId: feature.featureId,
+              featureRecordId: feature.id,
+              specRevisionId: revision.id,
+              specRevision: revision.specRevision
+            }
+          );
+        }
+
+        if (revision.snapshotHash !== expectedSnapshotHash) {
+          throw new WorkflowError(
+            "WF_SPEC_HASH_MISMATCH",
+            `Snapshot hash mismatch for spec revision "${revision.specRevision}": caller supplied "${expectedSnapshotHash}", authoritative snapshot hash is "${revision.snapshotHash}".`,
+            {
+              projectId: project.id,
+              featureId: feature.featureId,
+              featureRecordId: feature.id,
+              specRevisionId: revision.id,
+              specRevision: revision.specRevision,
+              expectedSnapshotHash,
+              actualSnapshotHash: revision.snapshotHash
+            }
+          );
+        }
+
+        // Revalidate pre-tx filesystem verification matches the locked immutable revision snapshot.
+        const diskVerification =
+          input.diskArtifacts === undefined
+            ? null
+            : preTxDiskVerification !== null &&
+              preTxDiskVerification.specRevisionId === revision.id &&
+              preTxDiskVerification.snapshotHash === revision.snapshotHash
+              ? preTxDiskVerification.result
+              : (() => {
+                throw new WorkflowError(
+                  "WF_SPEC_HASH_MISMATCH",
+                  `Pre-transaction disk artifact verification did not match locked immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}).`,
+                  {
+                    projectId: project.id,
+                    featureId: feature.featureId,
+                    featureRecordId: feature.id,
+                    specRevisionId: revision.id,
+                    specRevision: revision.specRevision,
+                    expectedSnapshotHash,
+                    actualSnapshotHash: revision.snapshotHash
+                  }
+                );
+              })();
+
+        // Tier 4a: Lock existing spec_approvals rows in deterministic ID order BEFORE T5..T7.
+        await tx.query(
+          `
+        SELECT id
+        FROM spec_approvals
+        WHERE spec_revision_id = $1
+        ORDER BY id ASC
+        FOR SHARE
+        `,
+          [revision.id]
+        );
+
+        // Inspect existing decisions / idempotency collisions on this revision.
+        const existingByKeyRes = await tx.query<{
+          id: string;
+          spec_revision_id: string;
+          spec_revision: string;
+          snapshot_hash: string;
+          decision: SpecApprovalDecision;
+          actor: string;
+          note: string | null;
+        }>(
+          `
         SELECT id, spec_revision_id, spec_revision, snapshot_hash, decision, actor, note
         FROM spec_approvals
         WHERE idempotency_key = $1
         `,
-        [idempotencyKey]
-      );
-      const existingByKey = existingByKeyRes.rows[0];
-      if (existingByKey !== undefined) {
-        const exactReplay =
-          existingByKey.spec_revision_id === revision.id &&
-          existingByKey.spec_revision === revision.specRevision &&
-          existingByKey.snapshot_hash === revision.snapshotHash &&
-          existingByKey.decision === "approved" &&
-          existingByKey.actor === actor &&
-          (existingByKey.note ?? null) === normalizedNote;
-        if (exactReplay) {
-          if (feature.activeSpecRevisionId === null) {
+          [idempotencyKey]
+        );
+        const existingByKey = existingByKeyRes.rows[0];
+        if (existingByKey !== undefined) {
+          const exactReplay =
+            existingByKey.spec_revision_id === revision.id &&
+            existingByKey.spec_revision === revision.specRevision &&
+            existingByKey.snapshot_hash === revision.snapshotHash &&
+            existingByKey.decision === "approved" &&
+            existingByKey.actor === actor &&
+            (existingByKey.note ?? null) === normalizedNote;
+          if (exactReplay) {
+            if (feature.activeSpecRevisionId === null) {
+              throw new WorkflowError(
+                "WF_SPEC_CONFLICTING_DECISION",
+                `Historical approval for spec revision "${revision.specRevision}" cannot be replayed as active because feature "${feature.featureId}" has no active spec revision (activeSpecRevisionId is null).`,
+                {
+                  projectId: project.id,
+                  featureId: feature.featureId,
+                  featureRecordId: feature.id,
+                  specRevisionId: revision.id,
+                  specRevision: revision.specRevision,
+                  decision: "approved",
+                  existingDecision: "approved"
+                }
+              );
+            }
+            if (feature.activeSpecRevisionId !== revision.id) {
+              throw new WorkflowError(
+                "WF_SPEC_REVISION_SUPERSEDED",
+                `Historical approval for spec revision "${revision.specRevision}" has been superseded by active revision "${feature.activeSpecRevisionId}".`,
+                {
+                  projectId: project.id,
+                  featureId: feature.featureId,
+                  featureRecordId: feature.id,
+                  specRevisionId: revision.id,
+                  specRevision: revision.specRevision,
+                  activeSpecRevisionId: feature.activeSpecRevisionId
+                }
+              );
+            }
+            const decisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
+              revision.id,
+              tx
+            );
+            const replayRecord = decisions.find((d) => d.id === existingByKey.id)!;
+            return {
+              decision: "approved" as const,
+              governanceStatus: "approved_active" as const,
+              productionStarted: false as const,
+              productionEligible: true as const,
+              idempotentReplay: true,
+              project,
+              feature,
+              revision,
+              approval: replayRecord,
+              diskVerification,
+              invalidation: {
+                supersededSpecRevisionId: null,
+                supersededSpecRevision: null,
+                supersededSnapshotHash: null,
+                invalidatedTaskIds: [],
+                invalidatedTaskKeys: [],
+                preservedCompletedTaskIds: [],
+                invalidatedContextCacheEntries: 0,
+                invalidatedDependentScopes: []
+              },
+              auditEvent: null,
+              actorAuthBoundary: SPEC_ACTOR_AUTH_BOUNDARY
+            };
+          }
+          throw new WorkflowError(
+            "WF_SPEC_CONFLICTING_DECISION",
+            `Idempotency key "${idempotencyKey}" already belongs to a different spec governance decision.`,
+            {
+              projectId: project.id,
+              featureId: feature.featureId,
+              specRevisionId: revision.id,
+              specRevision: revision.specRevision,
+              decision: "approved",
+              existingDecision: existingByKey.decision
+            }
+          );
+        }
+
+        const existingDecisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
+          revision.id,
+          tx
+        );
+        if (existingDecisions.length > 0) {
+          const first = existingDecisions[0]!;
+          if (first.decision === "rejected") {
             throw new WorkflowError(
               "WF_SPEC_CONFLICTING_DECISION",
-              `Historical approval for spec revision "${revision.specRevision}" cannot be replayed as active because feature "${feature.featureId}" has no active spec revision (activeSpecRevisionId is null).`,
+              `Cannot approve spec revision "${revision.specRevision}": revision was already REJECTED by "${first.actor}" at ${first.decidedAt} (reason: ${first.note ?? "none"}). Create a new immutable draft revision to proceed.`,
               {
                 projectId: project.id,
                 featureId: feature.featureId,
@@ -1153,78 +1290,13 @@ export class SpecRevisionGovernanceService {
                 specRevisionId: revision.id,
                 specRevision: revision.specRevision,
                 decision: "approved",
-                existingDecision: "approved"
+                existingDecision: "rejected"
               }
             );
           }
-          if (feature.activeSpecRevisionId !== revision.id) {
-            throw new WorkflowError(
-              "WF_SPEC_REVISION_SUPERSEDED",
-              `Historical approval for spec revision "${revision.specRevision}" has been superseded by active revision "${feature.activeSpecRevisionId}".`,
-              {
-                projectId: project.id,
-                featureId: feature.featureId,
-                featureRecordId: feature.id,
-                specRevisionId: revision.id,
-                specRevision: revision.specRevision,
-                activeSpecRevisionId: feature.activeSpecRevisionId
-              }
-            );
-          }
-          const decisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
-            revision.id,
-            tx
-          );
-          const replayRecord = decisions.find((d) => d.id === existingByKey.id)!;
-          return {
-            decision: "approved" as const,
-            governanceStatus: "approved_active" as const,
-            productionStarted: false as const,
-            productionEligible: true as const,
-            idempotentReplay: true,
-            project,
-            feature,
-            revision,
-            approval: replayRecord,
-            diskVerification,
-            invalidation: {
-              supersededSpecRevisionId: null,
-              supersededSpecRevision: null,
-              supersededSnapshotHash: null,
-              invalidatedTaskIds: [],
-              invalidatedTaskKeys: [],
-              preservedCompletedTaskIds: [],
-              invalidatedContextCacheEntries: 0,
-              invalidatedDependentScopes: []
-            },
-            auditEvent: null,
-            actorAuthBoundary: SPEC_ACTOR_AUTH_BOUNDARY
-          };
-        }
-        throw new WorkflowError(
-          "WF_SPEC_CONFLICTING_DECISION",
-          `Idempotency key "${idempotencyKey}" already belongs to a different spec governance decision.`,
-          {
-            projectId: project.id,
-            featureId: feature.featureId,
-            specRevisionId: revision.id,
-            specRevision: revision.specRevision,
-            decision: "approved",
-            existingDecision: existingByKey.decision
-          }
-        );
-      }
-
-      const existingDecisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
-        revision.id,
-        tx
-      );
-      if (existingDecisions.length > 0) {
-        const first = existingDecisions[0]!;
-        if (first.decision === "rejected") {
           throw new WorkflowError(
-            "WF_SPEC_CONFLICTING_DECISION",
-            `Cannot approve spec revision "${revision.specRevision}": revision was already REJECTED by "${first.actor}" at ${first.decidedAt} (reason: ${first.note ?? "none"}). Create a new immutable draft revision to proceed.`,
+            "WF_SPEC_ALREADY_APPROVED",
+            `Spec revision "${revision.specRevision}" (${revision.snapshotHash}) was already APPROVED by "${first.actor}" at ${first.decidedAt}.`,
             {
               projectId: project.id,
               featureId: feature.featureId,
@@ -1232,179 +1304,186 @@ export class SpecRevisionGovernanceService {
               specRevisionId: revision.id,
               specRevision: revision.specRevision,
               decision: "approved",
-              existingDecision: "rejected"
+              existingDecision: "approved"
             }
           );
         }
-        throw new WorkflowError(
-          "WF_SPEC_ALREADY_APPROVED",
-          `Spec revision "${revision.specRevision}" (${revision.snapshotHash}) was already APPROVED by "${first.actor}" at ${first.decidedAt}.`,
+
+        // Tier 4a INSERT: Record immutable human approval strictly at Tier 4a (BEFORE T5..T7).
+        // If any Tier 5 active-task or Tier 7 holding-lease check fails below, PostgreSQL rolls back
+        // this uncommitted INSERT atomically (Phase 4 Architecture v1.0 Section 12.3).
+        const approval = await this.#repos.specRevisions.recordSpecApproval(
           {
             projectId: project.id,
-            featureId: feature.featureId,
             featureRecordId: feature.id,
             specRevisionId: revision.id,
-            specRevision: revision.specRevision,
+            expectedSpecRevision: revision.specRevision,
+            expectedSnapshotHash: revision.snapshotHash,
             decision: "approved",
-            existingDecision: "approved"
-          }
+            actor,
+            note: normalizedNote,
+            idempotencyKey,
+            manageFeatureState: false
+          },
+          tx
         );
-      }
 
-      // 6. Revision-switch reconciliation guard & dependent-task invalidation for superseded revisions.
-      const previousActiveRevisionId =
-        feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId !== revision.id
-          ? feature.activeSpecRevisionId
-          : null;
-      const previousActiveRevision =
-        previousActiveRevisionId !== null
-          ? await this.#repos.specRevisions.getSpecRevisionById(previousActiveRevisionId, tx)
-          : undefined;
+        // Revision-switch reconciliation guard & dependent-task invalidation for superseded revisions.
+        const previousActiveRevisionId =
+          feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId !== revision.id
+            ? feature.activeSpecRevisionId
+            : null;
+        const previousActiveRevision =
+          previousActiveRevisionId !== null
+            ? await this.#repos.specRevisions.getSpecRevisionById(previousActiveRevisionId, tx)
+            : undefined;
 
-      // Lock all tasks belonging to OTHER revisions of this feature in deterministic ID order.
-      const priorTaskRows = await tx.query<{
-        id: string;
-        task_key: string;
-        spec_revision_id: string;
-        current_state: TaskState;
-      }>(
-        `
+        // Tier 5: Lock all tasks belonging to OTHER revisions of this feature in deterministic ID order.
+        const priorTaskRows = await tx.query<{
+          id: string;
+          task_key: string;
+          spec_revision_id: string;
+          current_state: TaskState;
+        }>(
+          `
         SELECT id, task_key, spec_revision_id, current_state
         FROM tasks
         WHERE feature_record_id = $1 AND spec_revision_id <> $2
         ORDER BY id ASC
         FOR UPDATE
         `,
-        [feature.id, revision.id]
-      );
+          [feature.id, revision.id]
+        );
 
-      const inFlightPriorTasks = priorTaskRows.rows.filter(
-        (t) => t.current_state === "Running" || t.current_state === "Static Check"
-      );
+        const inFlightPriorTasks = priorTaskRows.rows.filter(
+          (t) => t.current_state === "Running" || t.current_state === "Static Check"
+        );
 
-      const priorTaskIds = priorTaskRows.rows.map((t) => t.id);
-      const holdingPriorLeasesRes =
-        priorTaskIds.length > 0
-          ? await tx.query<{ id: string; slot_id: string; task_id: string; status: string }>(
+        const priorTaskIds = priorTaskRows.rows.map((t) => t.id);
+
+        // Tier 6: Lock prior task_runs and task_attempts in deterministic ID order BEFORE Tier 7.
+        if (priorTaskIds.length > 0) {
+          await tx.query(
+            `
+          SELECT id
+          FROM task_runs
+          WHERE task_id = ANY($1::uuid[])
+          ORDER BY id ASC
+          FOR UPDATE
+          `,
+            [priorTaskIds]
+          );
+          await tx.query(
+            `
+          SELECT id
+          FROM task_attempts
+          WHERE task_id = ANY($1::uuid[])
+          ORDER BY id ASC
+          FOR UPDATE
+          `,
+            [priorTaskIds]
+          );
+        }
+
+        // Tier 7: Lock holding prior resource_leases in deterministic ID order (FOR SHARE).
+        const holdingPriorLeasesRes =
+          priorTaskIds.length > 0
+            ? await tx.query<{ id: string; slot_id: string; task_id: string; status: string }>(
               `
               SELECT id, slot_id, task_id, status
               FROM resource_leases
               WHERE project_id = $1
                 AND status IN ('active', 'recovery_blocked')
                 AND task_id = ANY($2::uuid[])
+              ORDER BY id ASC
               FOR SHARE
               `,
               [project.id, priorTaskIds]
             )
-          : { rows: [] as readonly { id: string; slot_id: string; task_id: string; status: string }[] };
+            : { rows: [] as readonly { id: string; slot_id: string; task_id: string; status: string }[] };
 
-      if (inFlightPriorTasks.length > 0 || holdingPriorLeasesRes.rows.length > 0) {
-        const taskSummary = inFlightPriorTasks
-          .map((t) => `${t.task_key}(${t.current_state})`)
-          .join(", ");
-        const leaseSummary = holdingPriorLeasesRes.rows
-          .map((l) => `${l.slot_id}:${l.status}(${l.id})`)
-          .join(", ");
-        throw new WorkflowError(
-          "WF_SPEC_ACTIVE_TASKS_BLOCKING_SWITCH",
-          `Cannot approve and activate spec revision "${revision.specRevision}" while prior revision has active in-flight tasks [${taskSummary || "none"}] or holding worktree/Unity leases [${leaseSummary || "none"}]. Finish or safely reconcile/block active work and release leases first; running Unity worktrees will not be mutated.`,
-          {
-            projectId: project.id,
-            featureId: feature.featureId,
-            featureRecordId: feature.id,
-            specRevisionId: revision.id,
-            specRevision: revision.specRevision,
-            ...(previousActiveRevisionId !== null
-              ? { activeSpecRevisionId: previousActiveRevisionId }
-              : {}),
-            blockingTaskIds: inFlightPriorTasks.map((t) => t.id),
-            blockingLeaseIds: holdingPriorLeasesRes.rows.map((l) => l.id)
-          }
-        );
-      }
-
-      const invalidatedTaskIds: string[] = [];
-      const invalidatedTaskKeys: string[] = [];
-      const preservedCompletedTaskIds: string[] = [];
-
-      for (const priorTask of priorTaskRows.rows) {
-        if (priorTask.current_state === "Completed") {
-          preservedCompletedTaskIds.push(priorTask.id);
-          continue;
+        if (inFlightPriorTasks.length > 0 || holdingPriorLeasesRes.rows.length > 0) {
+          const taskSummary = inFlightPriorTasks
+            .map((t) => `${t.task_key}(${t.current_state})`)
+            .join(", ");
+          const leaseSummary = holdingPriorLeasesRes.rows
+            .map((l) => `${l.slot_id}:${l.status}(${l.id})`)
+            .join(", ");
+          throw new WorkflowError(
+            "WF_SPEC_ACTIVE_TASKS_BLOCKING_SWITCH",
+            `Cannot approve and activate spec revision "${revision.specRevision}" while prior revision has active in-flight tasks [${taskSummary || "none"}] or holding worktree/Unity leases [${leaseSummary || "none"}]. Finish or safely reconcile/block active work and release leases first; running Unity worktrees will not be mutated.`,
+            {
+              projectId: project.id,
+              featureId: feature.featureId,
+              featureRecordId: feature.id,
+              specRevisionId: revision.id,
+              specRevision: revision.specRevision,
+              ...(previousActiveRevisionId !== null
+                ? { activeSpecRevisionId: previousActiveRevisionId }
+                : {}),
+              blockingTaskIds: inFlightPriorTasks.map((t) => t.id),
+              blockingLeaseIds: holdingPriorLeasesRes.rows.map((l) => l.id)
+            }
+          );
         }
-        if (
-          priorTask.current_state === "Ready" ||
-          priorTask.current_state === "Failed" ||
-          priorTask.current_state === "Human Review"
-        ) {
-          await tx.query(
-            `
+
+        const invalidatedTaskIds: string[] = [];
+        const invalidatedTaskKeys: string[] = [];
+        const preservedCompletedTaskIds: string[] = [];
+        const pendingInvalidationAudits: Array<{
+          readonly taskId: string;
+          readonly specRevisionId: string;
+          readonly previousState: TaskState;
+        }> = [];
+
+        // Updates on already-locked Tier 5 (tasks) and Tier 6 (task_runs, task_attempts) rows.
+        for (const priorTask of priorTaskRows.rows) {
+          if (priorTask.current_state === "Completed") {
+            preservedCompletedTaskIds.push(priorTask.id);
+            continue;
+          }
+          if (
+            priorTask.current_state === "Ready" ||
+            priorTask.current_state === "Failed" ||
+            priorTask.current_state === "Human Review"
+          ) {
+            await tx.query(
+              `
             UPDATE tasks
             SET current_state = 'Blocked', updated_at = NOW()
             WHERE id = $1
             `,
-            [priorTask.id]
-          );
-          await tx.query(
-            `
+              [priorTask.id]
+            );
+            await tx.query(
+              `
             UPDATE task_runs
             SET status = 'blocked', finished_at = COALESCE(finished_at, NOW()), updated_at = NOW()
             WHERE task_id = $1 AND status IN ('ready', 'failed', 'human_review')
             `,
-            [priorTask.id]
-          );
-          await tx.query(
-            `
+              [priorTask.id]
+            );
+            await tx.query(
+              `
             UPDATE task_attempts
             SET state = 'Blocked', finished_at = COALESCE(finished_at, NOW()), updated_at = NOW()
             WHERE task_id = $1 AND state = 'Ready'
             `,
-            [priorTask.id]
-          );
-          await this.#repos.telemetryLeases.appendAuditEvent(
-            {
-              projectId: project.id,
-              featureRecordId: feature.id,
-              specRevisionId: priorTask.spec_revision_id,
+              [priorTask.id]
+            );
+            pendingInvalidationAudits.push({
               taskId: priorTask.id,
-              eventType: "task.invalidated_by_spec_revision",
-              actor,
-              payload: {
-                previous_state: priorTask.current_state,
-                new_state: "Blocked",
-                superseded_spec_revision_id: priorTask.spec_revision_id,
-                superseded_by_spec_revision_id: revision.id,
-                superseded_by_spec_revision: revision.specRevision,
-                superseded_by_snapshot_hash: revision.snapshotHash
-              }
-            },
-            tx
-          );
-          invalidatedTaskIds.push(priorTask.id);
-          invalidatedTaskKeys.push(priorTask.task_key);
+              specRevisionId: priorTask.spec_revision_id,
+              previousState: priorTask.current_state
+            });
+            invalidatedTaskIds.push(priorTask.id);
+            invalidatedTaskKeys.push(priorTask.task_key);
+          }
         }
-      }
 
-      // 7. Record immutable human approval bound to exact (spec_revision_id, spec_revision, snapshot_hash).
-      const approval = await this.#repos.specRevisions.recordSpecApproval(
-        {
-          projectId: project.id,
-          featureRecordId: feature.id,
-          specRevisionId: revision.id,
-          expectedSpecRevision: revision.specRevision,
-          expectedSnapshotHash: revision.snapshotHash,
-          decision: "approved",
-          actor,
-          note: normalizedNote,
-          idempotencyKey,
-          manageFeatureState: false
-        },
-        tx
-      );
-
-      // 8. Activate this approved revision on the feature (atomic switch; preserves historical rows).
-      await tx.query(
-        `
+        // Activate this approved revision on the already-locked Tier 2 features row (atomic switch).
+        await tx.query(
+          `
         UPDATE features
         SET
           active_spec_revision_id = $1,
@@ -1412,75 +1491,100 @@ export class SpecRevisionGovernanceService {
           updated_at = NOW()
         WHERE id = $2
         `,
-        [revision.id, feature.id]
-      );
-      const updatedFeature = (await this.#repos.projects.getFeatureById(feature.id, tx)) ?? {
-        ...feature,
-        activeSpecRevisionId: revision.id,
-        status: "spec_approved" as const
-      };
+          [revision.id, feature.id]
+        );
+        const updatedFeature = (await this.#repos.projects.getFeatureById(feature.id, tx)) ?? {
+          ...feature,
+          activeSpecRevisionId: revision.id,
+          status: "spec_approved" as const
+        };
 
-      const invalidatedDependentScopes: readonly RevisionDependentCacheScope[] =
-        previousActiveRevisionId !== null || invalidatedTaskIds.length > 0
-          ? [...REVISION_DEPENDENT_CACHE_SCOPES]
-          : [];
+        // Tier 9: Append immutable invalidation & approval audit_events strictly last.
+        for (const entry of pendingInvalidationAudits) {
+          await this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: project.id,
+              featureRecordId: feature.id,
+              specRevisionId: entry.specRevisionId,
+              taskId: entry.taskId,
+              eventType: "task.invalidated_by_spec_revision",
+              actor,
+              payload: {
+                previous_state: entry.previousState,
+                new_state: "Blocked",
+                superseded_spec_revision_id: entry.specRevisionId,
+                superseded_by_spec_revision_id: revision.id,
+                superseded_by_spec_revision: revision.specRevision,
+                superseded_by_snapshot_hash: revision.snapshotHash
+              }
+            },
+            tx
+          );
+        }
 
-      const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
-        {
-          projectId: project.id,
-          featureRecordId: feature.id,
-          specRevisionId: revision.id,
-          eventType: "spec_revision.governance_approved",
-          actor,
-          payload: {
-            approval_id: approval.id,
-            feature_id: feature.featureId,
-            spec_revision: revision.specRevision,
-            snapshot_hash: revision.snapshotHash,
-            gdd_sha256: revision.gddSha256,
-            tech_spec_sha256: revision.techSpecSha256,
-            asset_manifest_sha256: revision.assetManifestSha256,
-            tasks_json_sha256: revision.tasksJsonSha256,
-            note: normalizedNote,
-            disk_verified: diskVerification !== null,
-            superseded_spec_revision_id: previousActiveRevisionId,
-            superseded_spec_revision: previousActiveRevision?.specRevision ?? null,
-            superseded_snapshot_hash: previousActiveRevision?.snapshotHash ?? null,
-            invalidated_task_ids: invalidatedTaskIds,
-            preserved_completed_task_ids: preservedCompletedTaskIds,
-            invalidated_dependent_scopes: invalidatedDependentScopes,
-            production_started: false,
-            actor_auth_boundary: SPEC_ACTOR_AUTH_BOUNDARY
-          }
-        },
-        tx
-      );
+        const invalidatedDependentScopes: readonly RevisionDependentCacheScope[] =
+          previousActiveRevisionId !== null || invalidatedTaskIds.length > 0
+            ? [...REVISION_DEPENDENT_CACHE_SCOPES]
+            : [];
 
-      return {
-        decision: "approved" as const,
-        governanceStatus: "approved_active" as const,
-        productionStarted: false as const,
-        productionEligible: true as const,
-        idempotentReplay: false,
-        project,
-        feature: updatedFeature,
-        revision,
-        approval,
-        diskVerification,
-        invalidation: {
-          supersededSpecRevisionId: previousActiveRevisionId,
-          supersededSpecRevision: previousActiveRevision?.specRevision ?? null,
-          supersededSnapshotHash: previousActiveRevision?.snapshotHash ?? null,
-          invalidatedTaskIds,
-          invalidatedTaskKeys,
-          preservedCompletedTaskIds,
-          invalidatedContextCacheEntries: 0,
-          invalidatedDependentScopes
-        },
-        auditEvent,
-        actorAuthBoundary: SPEC_ACTOR_AUTH_BOUNDARY
-      };
-    });
+        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+          {
+            projectId: project.id,
+            featureRecordId: feature.id,
+            specRevisionId: revision.id,
+            eventType: "spec_revision.governance_approved",
+            actor,
+            payload: {
+              approval_id: approval.id,
+              feature_id: feature.featureId,
+              spec_revision: revision.specRevision,
+              snapshot_hash: revision.snapshotHash,
+              gdd_sha256: revision.gddSha256,
+              tech_spec_sha256: revision.techSpecSha256,
+              asset_manifest_sha256: revision.assetManifestSha256,
+              tasks_json_sha256: revision.tasksJsonSha256,
+              note: normalizedNote,
+              disk_verified: diskVerification !== null,
+              superseded_spec_revision_id: previousActiveRevisionId,
+              superseded_spec_revision: previousActiveRevision?.specRevision ?? null,
+              superseded_snapshot_hash: previousActiveRevision?.snapshotHash ?? null,
+              invalidated_task_ids: invalidatedTaskIds,
+              preserved_completed_task_ids: preservedCompletedTaskIds,
+              invalidated_dependent_scopes: invalidatedDependentScopes,
+              production_started: false,
+              actor_auth_boundary: SPEC_ACTOR_AUTH_BOUNDARY
+            }
+          },
+          tx
+        );
+
+        return {
+          decision: "approved" as const,
+          governanceStatus: "approved_active" as const,
+          productionStarted: false as const,
+          productionEligible: true as const,
+          idempotentReplay: false,
+          project,
+          feature: updatedFeature,
+          revision,
+          approval,
+          diskVerification,
+          invalidation: {
+            supersededSpecRevisionId: previousActiveRevisionId,
+            supersededSpecRevision: previousActiveRevision?.specRevision ?? null,
+            supersededSnapshotHash: previousActiveRevision?.snapshotHash ?? null,
+            invalidatedTaskIds,
+            invalidatedTaskKeys,
+            preservedCompletedTaskIds,
+            invalidatedContextCacheEntries: 0,
+            invalidatedDependentScopes
+          },
+          auditEvent,
+          actorAuthBoundary: SPEC_ACTOR_AUTH_BOUNDARY
+        };
+      },
+      { operation: "approveSpecRevision", retryOnLockFailure: true }
+    );
 
     // 9. Invalidate in-process P0-09 context cache for superseded revision after DB commit.
     if (
@@ -1611,17 +1715,17 @@ export class SpecRevisionGovernanceService {
       const diskVerification =
         input.diskArtifacts !== undefined
           ? verifyDiskSpecArtifactsAgainstRevision({
-              paths: input.diskArtifacts,
-              featureId: feature.featureId,
-              reviewGateMode: feature.reviewGateMode,
-              revision,
-              ...(input.allowedScopePrefixes !== undefined
-                ? { allowedScopePrefixes: input.allowedScopePrefixes }
-                : {}),
-              ...(input.deniedScopePrefixes !== undefined
-                ? { deniedScopePrefixes: input.deniedScopePrefixes }
-                : {})
-            })
+            paths: input.diskArtifacts,
+            featureId: feature.featureId,
+            reviewGateMode: feature.reviewGateMode,
+            revision,
+            ...(input.allowedScopePrefixes !== undefined
+              ? { allowedScopePrefixes: input.allowedScopePrefixes }
+              : {}),
+            ...(input.deniedScopePrefixes !== undefined
+              ? { deniedScopePrefixes: input.deniedScopePrefixes }
+              : {})
+          })
           : null;
 
       // 2. Check idempotency key and existing decisions on this revision.

@@ -4,11 +4,12 @@ import {
   validateTasksDocument,
   type TaskHandler
 } from "@game-factory/contracts";
-import type {
-  FactoryRepositories,
-  LeaseResourceType,
-  TaskState,
-  TransactionalDatabase
+import {
+  runPureDbTransaction,
+  type FactoryRepositories,
+  type LeaseResourceType,
+  type TaskState,
+  type TransactionalDatabase
 } from "../repositories/index.js";
 import { WorkflowError } from "../workflow/errors.js";
 import { WorkflowEngine } from "../workflow/engine.js";
@@ -554,7 +555,9 @@ export class DagScheduler {
       } | null = null;
 
       for (const candidateTask of eligibleReadyTasks) {
-        const claimed = await this.#db.withTransaction(async (tx) => {
+        const claimed = await runPureDbTransaction(
+          this.#db,
+          async (tx) => {
           // Enforce mandatory atomic cross-project global concurrency admission via
           // pg_advisory_xact_lock regardless of caller options (FRR-006).
           await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
@@ -628,6 +631,12 @@ export class DagScheduler {
             return undefined;
           }
 
+          // Tier 6: Lock candidate task_attempts FOR SHARE before Tier 7 lease creation (P4-T02).
+          await tx.query(
+            "SELECT id FROM task_attempts WHERE task_id = $1 ORDER BY id ASC FOR SHARE",
+            [candidateTask.id]
+          );
+
           const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(
             candidateTask.id,
             tx
@@ -684,7 +693,9 @@ export class DagScheduler {
             attempt: latestAttempt,
             lease: acquired
           };
-        });
+          },
+          { operation: "scheduleNextTask", retryOnLockFailure: true }
+        );
 
         if (claimed === undefined) {
           if (globalCeilingBlocked !== null) {
@@ -773,41 +784,63 @@ export class DagScheduler {
   }
 
   /**
-   * Execution boundary helper: verifies lease fencing validity (FOR SHARE) and invokes
-   * P0-05 WorkflowEngine.startTaskAttempt (Ready -> Running) within ONE PostgreSQL
-   * transaction so lease expiry/recovery cannot race with task start. Releases the lease
-   * cleanly if the lease was valid but Ready -> Running was rejected due to stale task state.
+   * Execution boundary helper: invokes P0-05 WorkflowEngine.startTaskAttempt (Ready -> Running)
+   * and verifies lease fencing validity (Tier 7 `FOR SHARE` + `clock_timestamp()`) strictly in
+   * canonical ascending order `T2(S) -> T3(S) -> T4a(S) -> [T4b(S)] -> T5(U) -> T6(U) -> T7(S) -> T9(I)`
+   * within ONE PostgreSQL transaction (P4-T02). Releases the lease cleanly if Ready -> Running was
+   * rejected due to stale task/spec state while the lease remained valid.
    */
   public async startClaimedTask(input: StartClaimedTaskInput): Promise<StartClaimedTaskResult> {
-    let leaseVerified = false;
+    let leaseCheckFailed = false;
 
     try {
-      return await this.#db.withTransaction(async (tx) => {
-        const validLease = await this.#leaseManager.assertLeaseFencingValid(
-          input.claim.slot.lease,
-          tx
-        );
-        leaseVerified = true;
+      return await runPureDbTransaction(
+        this.#db,
+        async (tx) => {
+          let validLease: import("../repositories/index.js").ResourceLeaseRecord | undefined;
 
-        const started = await this.#workflow.startTaskAttempt(
-          {
-            taskId: input.claim.task.id,
-            attemptId: input.claim.attempt.id,
-            expectedSpecRevisionId: input.claim.task.specRevisionId,
-            expectedSpecRevision: input.claim.specRevision,
-            expectedSnapshotHash: input.claim.snapshotHash,
-            actor: input.actor,
-            beforeTaskRef: input.beforeTaskRef ?? null
-          },
-          tx
-        );
+          const started = await this.#workflow.startTaskAttempt(
+            {
+              taskId: input.claim.task.id,
+              attemptId: input.claim.attempt.id,
+              expectedSpecRevisionId: input.claim.task.specRevisionId,
+              expectedSpecRevision: input.claim.specRevision,
+              expectedSnapshotHash: input.claim.snapshotHash,
+              actor: input.actor,
+              beforeTaskRef: input.beforeTaskRef ?? null,
+              beforeAuditHook: async (hookTx) => {
+                try {
+                  validLease = await this.#leaseManager.assertLeaseFencingValid(
+                    input.claim.slot.lease,
+                    hookTx
+                  );
+                } catch (leaseError) {
+                  leaseCheckFailed = true;
+                  throw leaseError;
+                }
+              }
+            },
+            tx
+          );
 
-        return { ...started, lease: validLease };
-      });
+          if (validLease === undefined) {
+            throw new SchedulerError(
+              "SCH_LEASE_EXPIRED",
+              `Lease fencing validation did not produce an active lease for "${input.claim.slot.lease.leaseId}".`,
+              { leaseId: input.claim.slot.lease.leaseId, slotId: input.claim.slot.slotId }
+            );
+          }
+
+          return { ...started, lease: validLease };
+        },
+        { operation: "startClaimedTask", retryOnLockFailure: true }
+      );
     } catch (error) {
-      // Avoid leaving an orphaned active lease if Ready -> Running was rejected before execution.
-      if (leaseVerified) {
+      // Avoid leaving an orphaned active lease if Ready -> Running was rejected at T2..T6
+      // while the claimed lease itself was still active and clean.
+      if (!leaseCheckFailed) {
         try {
+          await this.#leaseManager.assertLeaseFencingValid(input.claim.slot.lease);
           await this.#leaseManager.releaseClaimedLease(input.claim.slot.lease, input.actor);
         } catch {
           // Preserve original start failure.

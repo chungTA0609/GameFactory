@@ -3,7 +3,18 @@ import { resolveConfiguredSecret } from "../config/loader.js";
 import { RedactedSecret, SecretStoreRegistry } from "../config/secrets.js";
 import type { FactoryConfig } from "../config/types.js";
 import { mapPostgresError, RepositoryError } from "./errors.js";
-import type { SqlExecutor, SqlQueryResult, TransactionalDatabase } from "./types.js";
+import {
+  executeWithBoundedDbLockRetry,
+  normalizeLockTimeoutMs,
+  normalizeMaxDbLockRetries
+} from "./lock-order.js";
+import type {
+  ReadOnlySnapshotOptions,
+  SqlExecutor,
+  SqlQueryResult,
+  TransactionalDatabase,
+  TransactionExecutionOptions
+} from "./types.js";
 
 export interface CreatePostgresDatabaseOptions {
   readonly secretStores?: SecretStoreRegistry;
@@ -99,7 +110,11 @@ export class PostgresDatabase implements TransactionalDatabase {
     }
   }
 
-  public async withTransaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+  async #runTransactionOnce<T>(
+    beginSql: string,
+    lockTimeoutMs: number,
+    fn: (tx: SqlExecutor) => Promise<T>
+  ): Promise<T> {
     let client: PoolClient;
     try {
       client = await this.#pool.connect();
@@ -110,8 +125,14 @@ export class PostgresDatabase implements TransactionalDatabase {
     let destroyClient = false;
     try {
       try {
-        await client.query("BEGIN");
+        await client.query(beginSql);
+        await client.query(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`);
       } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+        }
         destroyClient = true;
         throw mapPostgresError(
           error,
@@ -155,6 +176,52 @@ export class PostgresDatabase implements TransactionalDatabase {
     } finally {
       client.release(destroyClient);
     }
+  }
+
+  public async withTransaction<T>(
+    fn: (tx: SqlExecutor) => Promise<T>,
+    options: TransactionExecutionOptions = {}
+  ): Promise<T> {
+    const lockTimeoutMs = normalizeLockTimeoutMs(options.lockTimeoutMs);
+    const maxRetries =
+      options.retryOnLockFailure === true ? normalizeMaxDbLockRetries(options.maxRetries) : 0;
+
+    return executeWithBoundedDbLockRetry(
+      () => this.#runTransactionOnce("BEGIN", lockTimeoutMs, fn),
+      {
+        operation: "withTransaction",
+        maxRetries,
+        ...(options.onLockRetry !== undefined ? { onRetry: options.onLockRetry } : {})
+      }
+    );
+  }
+
+  /**
+   * Executes a strictly read-only snapshot transaction (`REPEATABLE READ READ ONLY`) for
+   * Model A computed feature completion and read-only governance snapshots (ADR P3H-001 F05).
+   * PostgreSQL enforces `READ ONLY` at the SQL boundary (`25006 read_only_sql_transaction`).
+   */
+  public async withReadOnlySnapshotTransaction<T>(
+    fn: (tx: SqlExecutor) => Promise<T>,
+    options: ReadOnlySnapshotOptions = {}
+  ): Promise<T> {
+    const lockTimeoutMs = normalizeLockTimeoutMs(options.lockTimeoutMs);
+    const maxRetries =
+      options.retryOnLockFailure === false ? 0 : normalizeMaxDbLockRetries(options.maxRetries);
+
+    return executeWithBoundedDbLockRetry(
+      () =>
+        this.#runTransactionOnce(
+          "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+          lockTimeoutMs,
+          fn
+        ),
+      {
+        operation: "withReadOnlySnapshotTransaction",
+        maxRetries,
+        ...(options.onLockRetry !== undefined ? { onRetry: options.onLockRetry } : {})
+      }
+    );
   }
 
   public async close(): Promise<void> {
