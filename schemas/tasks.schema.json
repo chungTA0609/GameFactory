@@ -13,8 +13,9 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "1.0",
-      "description": "Supported TASKS.json contract version."
+      "type": "string",
+      "enum": ["1.0", "1.1"],
+      "description": "Supported TASKS.json contract versions ('1.0' legacy; '1.1' unlocks optional Phase 4 multi-task fields)."
     },
     "feature_id": {
       "type": "string",
@@ -41,7 +42,78 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": "1.0"
+          }
+        },
+        "required": ["schema_version"]
+      },
+      "then": {
+        "properties": {
+          "tasks": {
+            "items": {
+              "not": {
+                "anyOf": [
+                  { "required": ["context_from"] },
+                  { "required": ["read_only_scope"] },
+                  { "required": ["asset_ids"] },
+                  { "required": ["scene_job_path"] },
+                  { "required": ["build_profile"] }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
+    "build_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "output_format", "build_mode"],
+      "properties": {
+        "target": {
+          "type": "string",
+          "enum": ["android", "ios"],
+          "description": "Target mobile build platform."
+        },
+        "output_format": {
+          "type": "string",
+          "enum": ["apk", "aab", "ipa"],
+          "description": "Build artifact format ('apk' or 'aab' for android; 'ipa' for ios)."
+        },
+        "build_mode": {
+          "type": "string",
+          "enum": ["development", "release_candidate"],
+          "description": "Internal Unity build mode for deterministic ci_build tasks."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "target": { "const": "android" } },
+            "required": ["target"]
+          },
+          "then": {
+            "properties": { "output_format": { "enum": ["apk", "aab"] } }
+          }
+        },
+        {
+          "if": {
+            "properties": { "target": { "const": "ios" } },
+            "required": ["target"]
+          },
+          "then": {
+            "properties": { "output_format": { "const": "ipa" } }
+          }
+        }
+      ]
+    },
     "task": {
       "type": "object",
       "additionalProperties": false,
@@ -164,6 +236,45 @@
         "requires_human_review": {
           "type": "boolean",
           "description": "Must not be false when milestone or end_of_feature is true."
+        },
+        "context_from": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_-]{1,63}$"
+          },
+          "description": "Phase 4 (schema_version 1.1): optional ancestor task IDs in the depends_on DAG closure whose outputs/signatures are injected read-only."
+        },
+        "read_only_scope": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 260
+          },
+          "description": "Phase 4 (schema_version 1.1): optional bounded repository-relative read-only paths (never .unity, .prefab, or .meta; ADR-08)."
+        },
+        "asset_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Z][A-Z0-9_-]{1,63}$"
+          },
+          "description": "Phase 4 (schema_version 1.1): optional ASSET_MANIFEST.json asset ID subset; allowed only for handler 'asset_script'."
+        },
+        "scene_job_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 260,
+          "description": "Phase 4 (schema_version 1.1): optional concrete repository-relative .json scene job descriptor path; allowed only for kind 'code_scene'."
+        },
+        "build_profile": {
+          "$ref": "#/$defs/build_profile",
+          "description": "Phase 4 (schema_version 1.1): optional per-task build profile; allowed only for build tasks with handler 'ci_build'."
         }
       }
     }

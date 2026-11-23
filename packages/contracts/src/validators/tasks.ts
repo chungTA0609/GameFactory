@@ -4,11 +4,18 @@ import {
   isPositiveInteger,
   REVIEW_GATE_MODES,
   RUNTIME_TASK_HANDLERS,
+  TASK_BUILD_PROFILE_MODES,
+  TASK_BUILD_PROFILE_OUTPUT_FORMATS,
+  TASK_BUILD_PROFILE_TARGETS,
   TASK_COMPLEXITIES,
   TASK_EDIT_KINDS,
   TASK_KINDS,
   type ReviewGateMode,
   type RuntimeTaskHandler,
+  type TaskBuildProfile,
+  type TaskBuildProfileMode,
+  type TaskBuildProfileOutputFormat,
+  type TaskBuildProfileTarget,
   type TaskComplexity,
   type TaskEditKind,
   type TaskKind
@@ -23,11 +30,17 @@ import {
   type ValidationResult
 } from "./errors.js";
 import { validateScopedPath } from "./path-scope.js";
-import { SUPPORTED_RUNTIME_SCHEMA_VERSION } from "./schemas.js";
+import {
+  SUPPORTED_TASKS_SCHEMA_VERSIONS,
+  TASKS_SCHEMA_VERSION_V1,
+  type TasksSchemaVersion
+} from "./schemas.js";
 import { validateImmutableSpecRevision } from "./spec-metadata.js";
 
 const FEATURE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const TASK_ID_PATTERN = /^[A-Z][A-Z0-9_-]{1,63}$/;
+const ASSET_ID_PATTERN = /^[A-Z][A-Z0-9_-]{1,63}$/;
+const SCENE_JOB_JSON_LEAF_PATTERN = /^[^.].*\.json$/i;
 
 const ALLOWED_ROOT_KEYS = new Set([
   "schema_version",
@@ -35,6 +48,14 @@ const ALLOWED_ROOT_KEYS = new Set([
   "spec_revision",
   "review_gate_mode",
   "tasks"
+]);
+
+const PHASE4_V1_1_TASK_KEYS = new Set([
+  "context_from",
+  "read_only_scope",
+  "asset_ids",
+  "scene_job_path",
+  "build_profile"
 ]);
 
 const ALLOWED_TASK_KEYS = new Set([
@@ -55,7 +76,14 @@ const ALLOWED_TASK_KEYS = new Set([
   "priority",
   "milestone",
   "end_of_feature",
-  "requires_human_review"
+  "requires_human_review",
+  ...PHASE4_V1_1_TASK_KEYS
+]);
+
+const ALLOWED_BUILD_PROFILE_KEYS = new Set([
+  "target",
+  "output_format",
+  "build_mode"
 ]);
 
 const BUILD_SCENE_CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
@@ -216,10 +244,15 @@ export interface RuntimeTaskItem {
   readonly milestone: boolean;
   readonly end_of_feature: boolean;
   readonly requires_human_review: boolean;
+  readonly context_from?: readonly string[];
+  readonly read_only_scope?: readonly string[];
+  readonly asset_ids?: readonly string[];
+  readonly scene_job_path?: string;
+  readonly build_profile?: TaskBuildProfile;
 }
 
 export interface RuntimeTasksDocument {
-  readonly schema_version: typeof SUPPORTED_RUNTIME_SCHEMA_VERSION;
+  readonly schema_version: TasksSchemaVersion;
   readonly feature_id: string;
   readonly spec_revision: string;
   readonly review_gate_mode?: ReviewGateMode;
@@ -245,6 +278,39 @@ export interface ValidateTasksOptions {
   readonly approvedSpecRevision?: string;
   /** When true, fails if approvedSpecRevision is not supplied or does not match spec_revision. */
   readonly requireApprovedSpecRevision?: boolean;
+  /** Optional ASSET_MANIFEST.json document (or asset ID projection) for cross-validating task asset_ids. */
+  readonly assetManifest?: { readonly assets: readonly { readonly id: string }[] };
+  /** Optional explicit asset ID allowlist from ASSET_MANIFEST.json for cross-validating task asset_ids. */
+  readonly knownAssetIds?: readonly string[];
+}
+
+function collectTransitiveAncestors(
+  startTaskId: string,
+  dependsOnByTaskId: ReadonlyMap<string, readonly string[]>
+): Set<string> {
+  const ancestors = new Set<string>();
+  const stack: string[] = [...(dependsOnByTaskId.get(startTaskId) ?? [])];
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current === startTaskId || ancestors.has(current)) {
+      continue;
+    }
+    if (!dependsOnByTaskId.has(current)) {
+      continue;
+    }
+    ancestors.add(current);
+    const parentDeps = dependsOnByTaskId.get(current);
+    if (parentDeps !== undefined) {
+      for (const parentDep of parentDeps) {
+        if (!ancestors.has(parentDep) && parentDep !== startTaskId) {
+          stack.push(parentDep);
+        }
+      }
+    }
+  }
+
+  return ancestors;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -425,18 +491,24 @@ export function validateTasksDocument(
   }
 
   const schemaVersion = input["schema_version"];
+  let parsedSchemaVersion: TasksSchemaVersion | undefined;
   if (schemaVersion === undefined) {
     diagnostics.push(
       createDiagnostic("CTR_MISSING_REQUIRED", "$.schema_version", 'Missing required "schema_version".')
     );
-  } else if (schemaVersion !== SUPPORTED_RUNTIME_SCHEMA_VERSION) {
+  } else if (
+    typeof schemaVersion !== "string" ||
+    !(SUPPORTED_TASKS_SCHEMA_VERSIONS as readonly string[]).includes(schemaVersion)
+  ) {
     diagnostics.push(
       createDiagnostic(
         "CTR_UNSUPPORTED_SCHEMA_VERSION",
         "$.schema_version",
-        `Unsupported schema_version ${JSON.stringify(schemaVersion)}; expected "${SUPPORTED_RUNTIME_SCHEMA_VERSION}".`
+        `Unsupported schema_version ${JSON.stringify(schemaVersion)}; expected ${SUPPORTED_TASKS_SCHEMA_VERSIONS.map((v) => `"${v}"`).join(" or ")}.`
       )
     );
+  } else {
+    parsedSchemaVersion = schemaVersion as TasksSchemaVersion;
   }
 
   const featureId = input["feature_id"];
@@ -541,6 +613,17 @@ export function validateTasksDocument(
 
   const parsedTasks: RuntimeTaskItem[] = [];
   const dagNodes: { id: string; dependsOn: readonly string[]; pathPrefix: string }[] = [];
+  const contextFromChecks: {
+    readonly taskId: string;
+    readonly pathPrefix: string;
+    readonly entries: readonly { readonly refId: string; readonly index: number }[];
+  }[] = [];
+  const manifestAssetIdSet =
+    options.assetManifest !== undefined
+      ? new Set(options.assetManifest.assets.map((asset) => asset.id))
+      : undefined;
+  const knownAssetIdSet =
+    options.knownAssetIds !== undefined ? new Set(options.knownAssetIds) : undefined;
 
   for (let i = 0; i < rawTasks.length; i++) {
     const rawTask = rawTasks[i];
@@ -560,6 +643,17 @@ export function validateTasksDocument(
             "CTR_UNKNOWN_KEY",
             `${pathPrefix}.${key}`,
             `Unknown task property "${key}".`
+          )
+        );
+      } else if (
+        parsedSchemaVersion === TASKS_SCHEMA_VERSION_V1 &&
+        PHASE4_V1_1_TASK_KEYS.has(key)
+      ) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_UNSUPPORTED_SCHEMA_VERSION",
+            `${pathPrefix}.${key}`,
+            `Task property "${key}" requires TASKS.json schema_version "1.1" (received "${TASKS_SCHEMA_VERSION_V1}").`
           )
         );
       }
@@ -942,6 +1036,379 @@ export function validateTasksDocument(
       }
     }
 
+    // Phase 4 v1.1 optional task fields (validated only when schema_version is not "1.0")
+    const allowPhase4Fields = parsedSchemaVersion !== TASKS_SCHEMA_VERSION_V1;
+
+    // optional context_from (Phase 4 v1.1: DAG ancestors in depends_on closure)
+    let contextFrom: string[] | undefined;
+    if (allowPhase4Fields && rawTask["context_from"] !== undefined) {
+      const rawContextFrom = rawTask["context_from"];
+      if (!Array.isArray(rawContextFrom)) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_TYPE",
+            `${pathPrefix}.context_from`,
+            "Task context_from must be an array of ancestor task IDs."
+          )
+        );
+      } else {
+        const seenContext = new Set<string>();
+        const validatedContext: string[] = [];
+        const indexedEntries: { readonly refId: string; readonly index: number }[] = [];
+        for (let j = 0; j < rawContextFrom.length; j++) {
+          const refId = rawContextFrom[j];
+          const refPath = `${pathPrefix}.context_from[${j}]`;
+          if (typeof refId !== "string" || !TASK_ID_PATTERN.test(refId)) {
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_INVALID_VALUE",
+                refPath,
+                `context_from task ID must match ${TASK_ID_PATTERN.source}.`
+              )
+            );
+          } else if (validId && refId === id) {
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_SELF_DEPENDENCY",
+                refPath,
+                `Task "${id}" cannot reference itself in context_from.`
+              )
+            );
+          } else if (seenContext.has(refId)) {
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_DUPLICATE_DEPENDENCY",
+                refPath,
+                `Duplicate context_from entry "${refId}" on task "${validId ? id : pathPrefix}".`
+              )
+            );
+          } else {
+            seenContext.add(refId);
+            validatedContext.push(refId);
+            indexedEntries.push({ refId, index: j });
+          }
+        }
+        if (validatedContext.length === rawContextFrom.length) {
+          contextFrom = validatedContext;
+        }
+        if (validId && indexedEntries.length > 0) {
+          contextFromChecks.push({
+            taskId: id as string,
+            pathPrefix,
+            entries: indexedEntries
+          });
+        }
+      }
+    }
+
+    // optional read_only_scope (Phase 4 v1.1: bounded repo-relative paths, ADR-08 enforced)
+    let readOnlyScope: string[] | undefined;
+    if (allowPhase4Fields && rawTask["read_only_scope"] !== undefined) {
+      const rawReadOnlyScope = rawTask["read_only_scope"];
+      if (!Array.isArray(rawReadOnlyScope)) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_TYPE",
+            `${pathPrefix}.read_only_scope`,
+            "Task read_only_scope must be an array of repository-relative paths."
+          )
+        );
+      } else {
+        const readOnlyScopeOptions = {
+          ...(options.allowedScopePrefixes !== undefined
+            ? { allowedScopePrefixes: options.allowedScopePrefixes }
+            : {}),
+          ...(options.deniedScopePrefixes !== undefined
+            ? { deniedScopePrefixes: options.deniedScopePrefixes }
+            : {}),
+          forbidUnityYamlTargets: true,
+          allowGlobWildcards: true
+        };
+        const seenReadOnly = new Set<string>();
+        const validatedReadOnly: string[] = [];
+        for (let j = 0; j < rawReadOnlyScope.length; j++) {
+          const entryPath = `${pathPrefix}.read_only_scope[${j}]`;
+          const res = validateScopedPath(rawReadOnlyScope[j], entryPath, readOnlyScopeOptions);
+          diagnostics.push(...res.diagnostics);
+          if (res.entry !== undefined) {
+            const dedupeKey = res.entry.normalized.toLowerCase();
+            if (seenReadOnly.has(dedupeKey)) {
+              diagnostics.push(
+                createDiagnostic(
+                  "CTR_INVALID_VALUE",
+                  entryPath,
+                  `Duplicate read_only_scope path "${res.entry.normalized}" is forbidden.`
+                )
+              );
+            } else {
+              seenReadOnly.add(dedupeKey);
+              validatedReadOnly.push(res.entry.normalized);
+            }
+          }
+        }
+        if (validatedReadOnly.length === rawReadOnlyScope.length) {
+          readOnlyScope = validatedReadOnly;
+        }
+      }
+    }
+
+    // optional asset_ids (Phase 4 v1.1: asset_script only; cross-checked against ASSET_MANIFEST.json)
+    let assetIds: string[] | undefined;
+    if (allowPhase4Fields && rawTask["asset_ids"] !== undefined) {
+      const rawAssetIds = rawTask["asset_ids"];
+      if (!Array.isArray(rawAssetIds)) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_TYPE",
+            `${pathPrefix}.asset_ids`,
+            "Task asset_ids must be a non-empty array of ASSET_MANIFEST.json asset IDs."
+          )
+        );
+      } else if (rawAssetIds.length === 0) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            `${pathPrefix}.asset_ids`,
+            "Task asset_ids must not be empty when explicitly specified."
+          )
+        );
+      } else if (
+        (validHandler && handlerRaw !== "asset_script") ||
+        (validKind && kindRaw !== "asset")
+      ) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            `${pathPrefix}.asset_ids`,
+            `Task asset_ids is only supported for asset tasks with handler "asset_script" (received kind "${String(kindRaw)}", handler "${String(handlerRaw)}").`
+          )
+        );
+      } else {
+        const seenAssets = new Set<string>();
+        const validatedAssets: string[] = [];
+        for (let j = 0; j < rawAssetIds.length; j++) {
+          const assetId = rawAssetIds[j];
+          const itemPath = `${pathPrefix}.asset_ids[${j}]`;
+          if (typeof assetId !== "string" || !ASSET_ID_PATTERN.test(assetId)) {
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_INVALID_VALUE",
+                itemPath,
+                `Asset ID must match ${ASSET_ID_PATTERN.source}.`
+              )
+            );
+          } else if (seenAssets.has(assetId)) {
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_DUPLICATE_ASSET_ID",
+                itemPath,
+                `Duplicate asset_id "${assetId}" in task asset_ids.`
+              )
+            );
+          } else {
+            seenAssets.add(assetId);
+            if (manifestAssetIdSet !== undefined && !manifestAssetIdSet.has(assetId)) {
+              diagnostics.push(
+                createDiagnostic(
+                  "CTR_UNKNOWN_ASSET_ID",
+                  itemPath,
+                  `Asset ID "${assetId}" does not exist in ASSET_MANIFEST.json.`
+                )
+              );
+            } else if (knownAssetIdSet !== undefined && !knownAssetIdSet.has(assetId)) {
+              diagnostics.push(
+                createDiagnostic(
+                  "CTR_UNKNOWN_ASSET_ID",
+                  itemPath,
+                  `Asset ID "${assetId}" is not declared in the known asset ID allowlist.`
+                )
+              );
+            } else {
+              validatedAssets.push(assetId);
+            }
+          }
+        }
+        if (validatedAssets.length === rawAssetIds.length) {
+          assetIds = validatedAssets;
+        }
+      }
+    }
+
+    // optional scene_job_path (Phase 4 v1.1: code_scene only; concrete repo-relative .json path)
+    let sceneJobPath: string | undefined;
+    if (allowPhase4Fields && rawTask["scene_job_path"] !== undefined) {
+      const rawSceneJobPath = rawTask["scene_job_path"];
+      const fieldPath = `${pathPrefix}.scene_job_path`;
+      if (typeof rawSceneJobPath !== "string") {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_TYPE",
+            fieldPath,
+            "Task scene_job_path must be a concrete repository-relative .json file path."
+          )
+        );
+      } else if (validKind && kindRaw !== "code_scene") {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            fieldPath,
+            `Task scene_job_path is only supported for kind "code_scene" (received kind "${String(kindRaw)}").`
+          )
+        );
+      } else if (rawSceneJobPath.endsWith("/") || rawSceneJobPath.endsWith("\\")) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            fieldPath,
+            `Task scene_job_path "${rawSceneJobPath}" must be a concrete .json file path, not a directory.`
+          )
+        );
+      } else {
+        const res = validateScopedPath(rawSceneJobPath, fieldPath, {
+          ...(options.allowedScopePrefixes !== undefined
+            ? { allowedScopePrefixes: options.allowedScopePrefixes }
+            : {}),
+          ...(options.deniedScopePrefixes !== undefined
+            ? { deniedScopePrefixes: options.deniedScopePrefixes }
+            : {}),
+          forbidUnityYamlTargets: true,
+          allowGlobWildcards: false
+        });
+        diagnostics.push(...res.diagnostics);
+        if (res.entry !== undefined) {
+          const segments = res.entry.normalized.split("/");
+          const leaf = segments[segments.length - 1] ?? "";
+          if (!SCENE_JOB_JSON_LEAF_PATTERN.test(leaf)) {
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_INVALID_VALUE",
+                fieldPath,
+                `Task scene_job_path "${rawSceneJobPath}" must be a concrete .json file path.`
+              )
+            );
+          } else {
+            sceneJobPath = res.entry.normalized;
+          }
+        }
+      }
+    }
+
+    // optional build_profile (Phase 4 v1.1: ci_build only; strict target/format pairing)
+    let buildProfile: TaskBuildProfile | undefined;
+    if (allowPhase4Fields && rawTask["build_profile"] !== undefined) {
+      const rawBuildProfile = rawTask["build_profile"];
+      const fieldPath = `${pathPrefix}.build_profile`;
+      if (!isPlainObject(rawBuildProfile)) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_TYPE",
+            fieldPath,
+            "Task build_profile must be an object with target, output_format, and build_mode."
+          )
+        );
+      } else if (
+        (validHandler && handlerRaw !== "ci_build") ||
+        (validKind && kindRaw !== "build")
+      ) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            fieldPath,
+            `Task build_profile is only supported for build tasks with handler "ci_build" (received kind "${String(kindRaw)}", handler "${String(handlerRaw)}").`
+          )
+        );
+      } else {
+        let profileValid = true;
+        for (const key of Object.keys(rawBuildProfile)) {
+          if (!ALLOWED_BUILD_PROFILE_KEYS.has(key)) {
+            profileValid = false;
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_UNKNOWN_KEY",
+                `${fieldPath}.${key}`,
+                `Unknown build_profile property "${key}".`
+              )
+            );
+          }
+        }
+
+        const targetRaw = rawBuildProfile["target"];
+        const validTarget =
+          typeof targetRaw === "string" &&
+          (TASK_BUILD_PROFILE_TARGETS as readonly string[]).includes(targetRaw);
+        if (!validTarget) {
+          profileValid = false;
+          diagnostics.push(
+            createDiagnostic(
+              targetRaw === undefined ? "CTR_MISSING_REQUIRED" : "CTR_INVALID_VALUE",
+              `${fieldPath}.target`,
+              `build_profile.target must be one of: ${TASK_BUILD_PROFILE_TARGETS.join(", ")}.`
+            )
+          );
+        }
+
+        const formatRaw = rawBuildProfile["output_format"];
+        const validFormat =
+          typeof formatRaw === "string" &&
+          (TASK_BUILD_PROFILE_OUTPUT_FORMATS as readonly string[]).includes(formatRaw);
+        if (!validFormat) {
+          profileValid = false;
+          diagnostics.push(
+            createDiagnostic(
+              formatRaw === undefined ? "CTR_MISSING_REQUIRED" : "CTR_INVALID_VALUE",
+              `${fieldPath}.output_format`,
+              `build_profile.output_format must be one of: ${TASK_BUILD_PROFILE_OUTPUT_FORMATS.join(", ")}.`
+            )
+          );
+        }
+
+        const modeRaw = rawBuildProfile["build_mode"];
+        const validMode =
+          typeof modeRaw === "string" &&
+          (TASK_BUILD_PROFILE_MODES as readonly string[]).includes(modeRaw);
+        if (!validMode) {
+          profileValid = false;
+          diagnostics.push(
+            createDiagnostic(
+              modeRaw === undefined ? "CTR_MISSING_REQUIRED" : "CTR_INVALID_VALUE",
+              `${fieldPath}.build_mode`,
+              `build_profile.build_mode must be one of: ${TASK_BUILD_PROFILE_MODES.join(", ")}.`
+            )
+          );
+        }
+
+        if (validTarget && validFormat) {
+          if (targetRaw === "android" && formatRaw === "ipa") {
+            profileValid = false;
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_INVALID_VALUE",
+                `${fieldPath}.output_format`,
+                'build_profile target "android" only supports output_format "apk" or "aab" (received "ipa").'
+              )
+            );
+          } else if (targetRaw === "ios" && formatRaw !== "ipa") {
+            profileValid = false;
+            diagnostics.push(
+              createDiagnostic(
+                "CTR_INVALID_VALUE",
+                `${fieldPath}.output_format`,
+                `build_profile target "ios" only supports output_format "ipa" (received "${formatRaw}").`
+              )
+            );
+          }
+        }
+
+        if (profileValid && validTarget && validFormat && validMode) {
+          buildProfile = {
+            target: targetRaw as TaskBuildProfileTarget,
+            output_format: formatRaw as TaskBuildProfileOutputFormat,
+            build_mode: modeRaw as TaskBuildProfileMode
+          };
+        }
+      }
+    }
+
     if (validId) {
       dagNodes.push({ id: id as string, dependsOn, pathPrefix });
     }
@@ -965,7 +1432,12 @@ export function validateTasksDocument(
         ...(priority !== undefined ? { priority } : {}),
         milestone,
         end_of_feature: endOfFeature,
-        requires_human_review: requiresHumanReview
+        requires_human_review: requiresHumanReview,
+        ...(contextFrom !== undefined ? { context_from: contextFrom } : {}),
+        ...(readOnlyScope !== undefined ? { read_only_scope: readOnlyScope } : {}),
+        ...(assetIds !== undefined ? { asset_ids: assetIds } : {}),
+        ...(sceneJobPath !== undefined ? { scene_job_path: sceneJobPath } : {}),
+        ...(buildProfile !== undefined ? { build_profile: buildProfile } : {})
       });
     }
   }
@@ -973,6 +1445,39 @@ export function validateTasksDocument(
   // DAG validation (duplicates, missing refs, self-deps, cycles)
   const dagResult = validateDependencyGraph(dagNodes, "CTR_DUPLICATE_TASK_ID");
   diagnostics.push(...dagResult.diagnostics);
+
+  // Phase 4 v1.1 context_from ancestor validation (transitive depends_on closure)
+  if (contextFromChecks.length > 0) {
+    const dependsOnByTaskId = new Map<string, readonly string[]>();
+    for (const node of dagNodes) {
+      if (!dependsOnByTaskId.has(node.id)) {
+        dependsOnByTaskId.set(node.id, node.dependsOn);
+      }
+    }
+    for (const check of contextFromChecks) {
+      const ancestors = collectTransitiveAncestors(check.taskId, dependsOnByTaskId);
+      for (const entry of check.entries) {
+        const refPath = `${check.pathPrefix}.context_from[${entry.index}]`;
+        if (!dependsOnByTaskId.has(entry.refId)) {
+          diagnostics.push(
+            createDiagnostic(
+              "CTR_MISSING_DEPENDENCY",
+              refPath,
+              `Task "${check.taskId}" context_from references nonexistent task "${entry.refId}".`
+            )
+          );
+        } else if (!ancestors.has(entry.refId)) {
+          diagnostics.push(
+            createDiagnostic(
+              "CTR_CONTEXT_FROM_NOT_ANCESTOR",
+              refPath,
+              `Task "${check.taskId}" context_from "${entry.refId}" is not an ancestor in its depends_on DAG closure.`
+            )
+          );
+        }
+      }
+    }
+  }
 
   // Review gate milestone checks
   const milestoneTaskIds = parsedTasks
@@ -1010,7 +1515,7 @@ export function validateTasksDocument(
 
   return okResult({
     document: {
-      schema_version: SUPPORTED_RUNTIME_SCHEMA_VERSION,
+      schema_version: parsedSchemaVersion!,
       feature_id: featureId as string,
       spec_revision: specRevision as string,
       ...(docReviewGateMode !== undefined ? { review_gate_mode: docReviewGateMode } : {}),

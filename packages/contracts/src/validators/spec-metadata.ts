@@ -80,8 +80,16 @@ export interface ValidateSpecMetadataOptions {
 export interface FeatureSpecBundleInput {
   readonly gdd: SpecDocumentMetadata;
   readonly techSpec: SpecDocumentMetadata;
-  readonly assetManifest: { readonly feature_id: string; readonly spec_revision: string };
-  readonly tasks: { readonly feature_id: string; readonly spec_revision: string };
+  readonly assetManifest: {
+    readonly feature_id: string;
+    readonly spec_revision: string;
+    readonly assets?: readonly { readonly id: string }[];
+  };
+  readonly tasks: {
+    readonly feature_id: string;
+    readonly spec_revision: string;
+    readonly tasks?: readonly { readonly id: string; readonly asset_ids?: readonly string[] }[];
+  };
 }
 
 export interface FeatureSpecBundleSummary {
@@ -512,6 +520,28 @@ export function validateFeatureSpecBundleConsistency(
           `${member.name}.spec_revision "${member.spec_revision}" does not match tasks.spec_revision "${specRevision}".`
         )
       );
+    }
+  }
+
+  if (bundle.tasks.tasks !== undefined && bundle.assetManifest.assets !== undefined) {
+    const manifestAssetIds = new Set(bundle.assetManifest.assets.map((asset) => asset.id));
+    for (let i = 0; i < bundle.tasks.tasks.length; i++) {
+      const task = bundle.tasks.tasks[i]!;
+      if (task.asset_ids === undefined) {
+        continue;
+      }
+      for (let j = 0; j < task.asset_ids.length; j++) {
+        const assetId = task.asset_ids[j]!;
+        if (!manifestAssetIds.has(assetId)) {
+          diagnostics.push(
+            createDiagnostic(
+              "CTR_UNKNOWN_ASSET_ID",
+              `tasks.tasks[${i}].asset_ids[${j}]`,
+              `Task "${task.id}" references asset_id "${assetId}" which does not exist in ASSET_MANIFEST.json.`
+            )
+          );
+        }
+      }
     }
   }
 

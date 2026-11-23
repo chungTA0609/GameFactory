@@ -5,6 +5,14 @@ import { ContractValidationError, createDiagnostic } from "./errors.js";
 
 export const SUPPORTED_RUNTIME_SCHEMA_VERSION = "1.0" as const;
 
+export const TASKS_SCHEMA_VERSION_V1 = "1.0" as const;
+export const TASKS_SCHEMA_VERSION_V1_1 = "1.1" as const;
+export const SUPPORTED_TASKS_SCHEMA_VERSIONS = [
+  TASKS_SCHEMA_VERSION_V1,
+  TASKS_SCHEMA_VERSION_V1_1
+] as const;
+export type TasksSchemaVersion = (typeof SUPPORTED_TASKS_SCHEMA_VERSIONS)[number];
+
 export type RuntimeSchemaName = "tasks" | "asset-manifest" | "spec-metadata";
 
 const SCHEMA_FILENAMES: Readonly<Record<RuntimeSchemaName, string>> = {

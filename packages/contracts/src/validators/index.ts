@@ -15,8 +15,12 @@ export {
   loadTasksSchema,
   resolveRuntimeSchemaPath,
   SUPPORTED_RUNTIME_SCHEMA_VERSION,
+  SUPPORTED_TASKS_SCHEMA_VERSIONS,
+  TASKS_SCHEMA_VERSION_V1,
+  TASKS_SCHEMA_VERSION_V1_1,
   type JsonSchemaDocument,
-  type RuntimeSchemaName
+  type RuntimeSchemaName,
+  type TasksSchemaVersion
 } from "./schemas.js";
 
 export {
