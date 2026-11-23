@@ -146,7 +146,7 @@ Source-verified execution behavior (`packages/core/src/workflow/engine.ts:1634-1
 
 1. **Project & Feature Ownership:** Verifies `feature` exists (`getFeatureById`), matches optional `expectedProjectId` (`WF_SPEC_FEATURE_MISMATCH`), verifies any loaded `spec_approvals` row belongs to `(feature.projectId, feature.id)`, and rejects any task in `listTasksBySpecRevision` belonging to another project or feature (`WF_SPEC_FEATURE_MISMATCH`).
 2. **Non-empty Task Set:** `tasks.length > 0` for the inspected `specRevisionId`.
-3. **Exact Immutable Spec Approval & Non-Supersession:** An immutable `spec_approvals` record with `decision === "approved"` belongs to `(feature.projectId, feature.id)` and matches `(specRevisionId, specRevision, snapshotHash)`, and the revision is not superseded by a different non-null `feature.activeSpecRevisionId` *(see Section 8 for exact `activeSpecRevisionId === null` runtime behavior and `F03` contract gap)*.
+3. **Exact Active Immutable Spec Approval & Non-Supersession:** An immutable `spec_approvals` record with `decision === "approved"` belongs to `(feature.projectId, feature.id)` and matches `(specRevisionId, specRevision, snapshotHash)`, **and** the inspected revision is the feature's explicitly active revision (`feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId === specRevisionId`). Null active revisions (`feature.activeSpecRevisionId === null`) and superseded revisions fail closed *(implemented and locally verified under `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`; not yet deployed; pending formal ADR approval — see Section 8 and Appendix B)*.
 4. **Milestone / End-of-Feature Gates (`isMilestone || isEndOfFeature`):** Every milestone or end-of-feature task must have `currentState === "Completed"` **and** an explicit `review_actions` record with `decision === "approve"` for `(featureRecordId, specRevisionId, task.id)`.
 5. **`review_gate_mode === "per_task"`:** Every task in the revision must have `currentState === "Completed"` **and** an explicit `review_actions` `decision === "approve"` record. (`per_task` does not require a milestone/end-of-feature task to exist if all tasks are individually approved.)
 6. **`review_gate_mode === "milestone_only"`:**
@@ -175,23 +175,26 @@ Source-verified execution behavior (`packages/core/src/workflow/engine.ts:1634-1
 
 ### Null Active Revision Semantics (`activeSpecRevisionId === null` — Finding `F03`)
 
-**Preferred Architectural Contract:** Completion eligibility should evaluate strictly against the currently active immutable specification revision (`feature.activeSpecRevisionId === specRevisionId`).
+**Required Architectural Invariant (Option 1 — Implemented & Locally Verified, Not Yet Deployed, Pending Formal ADR Approval):** Completion eligibility, specification approval assertions, and governance status classification evaluate strictly against the feature's explicitly active immutable specification revision:
 
-**Actual Verified Current Runtime Implementation (No Unsupported Guarantee Claimed):**
-All three current governance checks implement supersession with a null-tolerant guard:
-- `WorkflowEngine.checkFeatureCompletionEligibility` (`packages/core/src/workflow/engine.ts:1671-1673`): `const isSuperseded = feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId !== options.specRevisionId;`
-- `WorkflowEngine.assertSpecRevisionApproved` (`packages/core/src/workflow/engine.ts:234-237`): `if (feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId !== revision.id)`
-- `classifySpecRevisionGovernanceStatus` (`packages/core/src/workflow/spec-governance.ts:694-700`): treats an `approved` decision with `activeSpecRevisionId === null` as `"approved_active"`.
+```typescript
+feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId === specRevisionId
+```
 
-Under **supported** workflows (`factory spec approve` -> `SpecRevisionGovernanceService.approveSpecRevision`, default `SpecRevisionRepository.recordSpecApproval` with `manageFeatureState !== false`, and `migrations/0004_spec_revision_governance.sql` backfill), `features.active_spec_revision_id` is always set atomically when an approval is recorded. However, PostgreSQL has no constraint preventing an approved `spec_approvals` row from existing while `features.active_spec_revision_id IS NULL`, and the public repository API `recordSpecApproval(..., { manageFeatureState: false })` allows creating such a row without setting `active_spec_revision_id`.
+Approval does **not** substitute for activation; `feature.activeSpecRevisionId === null` fails closed without falling back to any latest, highest, or inferred revision.
 
-Therefore, in the **current unmodified runtime**:
-- **Case A** (`activeSpecRevisionId = null`, no `specApproval`, incomplete tasks): returns `eligibleForCompletion = false` (supported initial draft state).
-- **Case B** (`activeSpecRevisionId = null`, approved `specApproval` belonging to this feature/project, tasks completed & human-approved): returns **`eligibleForCompletion = true`** because `isSuperseded` evaluates to `false`. Unreachable through supported CLI / `SpecRevisionGovernanceService` flows, but reachable via legacy unbackfilled/inconsistent DB rows or direct `recordSpecApproval({ manageFeatureState: false })` misuse.
-- **Case C** (`activeSpecRevisionId = expected revision ID`, approved `specApproval`, tasks completed & human-approved): returns `eligibleForCompletion = true` (canonical supported completed state).
-- **Case D** (`activeSpecRevisionId = different revision ID`, approved `specApproval` for requested revision): returns `specApproved = false`, `eligibleForCompletion = false` (superseded revision blocked fail-closed).
+**Implemented Fail-Closed Enforcement (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`):**
+- `WorkflowEngine.checkFeatureCompletionEligibility()` (`packages/core/src/workflow/engine.ts`): passes `rawSpecApproval` only when `feature.activeSpecRevisionId === options.specRevisionId && approvalBelongsToFeature`. When `feature.activeSpecRevisionId === null` and an approved `spec_approvals` row exists for the feature (Case B), returns `specApproved: false`, `eligibleForCompletion: false`, `eligibleForRelease: false`, with a deterministic blocking reason stating that the feature has no active approved spec revision (`activeSpecRevisionId is null`). Initial drafts without approval (Case A) preserve the existing missing-approval draft message and are not misclassified as corrupted.
+- `WorkflowEngine.assertSpecRevisionApproved()` (`packages/core/src/workflow/engine.ts`): rejects approved-but-unactivated revisions (`feature.activeSpecRevisionId === null`) with `WorkflowError("WF_STALE_SPEC_REVISION", ...)` while preserving `WF_SPEC_APPROVAL_REQUIRED` for missing approvals and `WF_SPEC_REVISION_SUPERSEDED` for superseded revisions.
+- `classifySpecRevisionGovernanceStatus()` & `SpecRevisionGovernanceService.inspectSpecRevision()` (`packages/core/src/workflow/spec-governance.ts`): classifies an `approved` decision with `activeSpecRevisionId === null` as `"conflicting_blocked"` (never `"approved_active"`), ensuring `inspectSpecRevision()` returns `isActiveRevision: false`, `productionEligible: false`, and an explicit unactivated-revision `productionBlockers` entry. Idempotent replay in `approveSpecRevision()` likewise fails closed (`WF_SPEC_CONFLICTING_DECISION`) if `feature.activeSpecRevisionId === null`, while legitimate `approveSpecRevision()` transactions that call `recordSpecApproval(..., { manageFeatureState: false })` before updating `features.active_spec_revision_id` within the same transaction remain fully supported.
 
-**F03 Disposition:** Classified as **`F03_NULL_ACTIVE_REVISION_CONTRACT_GAP`** (`NEEDS_RUNTIME_DECISION`). Because tightening `activeSpecRevisionId === specRevisionId` is a runtime behavior change prohibited in this documentation-only ADR revision, a dedicated follow-up proposal (**`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`**, `PROPOSED — NOT IMPLEMENTED`) is documented in **Appendix B** for explicit human decision.
+Verified Case Matrix after `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`:
+- **Case A** (`activeSpecRevisionId = null`, no `specApproval`, incomplete tasks): returns `specApproved = false`, `eligibleForCompletion = false` (supported initial draft state; unchanged).
+- **Case B** (`activeSpecRevisionId = null`, approved `specApproval` belonging to this feature/project, tasks completed & human-approved): returns **`specApproved = false`, `eligibleForCompletion = false`, `eligibleForRelease = false`** with explicit unactivated-revision blocking reason; governance status is `"conflicting_blocked"` (`productionEligible = false`); `assertSpecRevisionApproved()` throws `WF_STALE_SPEC_REVISION`.
+- **Case C** (`activeSpecRevisionId = expected revision ID`, approved `specApproval`, tasks completed & human-approved): returns `specApproved = true`, `eligibleForCompletion = true` (canonical supported completed state; unchanged).
+- **Case D** (`activeSpecRevisionId = different revision ID`, approved `specApproval` for requested revision): returns `specApproved = false`, `eligibleForCompletion = false`, `eligibleForRelease = false` (superseded revision blocked fail-closed; unchanged).
+
+**F03 Status:** **Implemented and locally verified** via permanent deterministic Control Plane regression tests (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`, Appendix B). **Not yet deployed** to integration/production environments, and **pending formal human ADR approval** of ADR P3H-001 v1.1.
 
 ---
 
@@ -235,7 +238,7 @@ productionReleaseApproved = true
 ## 12. Security Considerations
 
 - **Project & Feature Ownership Hardening:** `CheckFeatureCompletionOptions` accepts optional `expectedProjectId`, and `checkFeatureCompletionEligibility()` enforces fail-closed project/feature ownership verification across the `features` row, `spec_approvals` row, and `tasks` rows (preventing a cross-feature `specRevisionId` from falsely reporting `specApproved: true` even when `feature.activeSpecRevisionId === null`).
-- **Null Active Revision Risk (`F03`):** Until `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` is decided, a corrupted/non-standard DB state with `features.active_spec_revision_id IS NULL` and an approved `spec_approvals` row for that same feature would still be treated as non-superseded.
+- **Null Active Revision Risk (`F03`):** Fail-closed enforcement requiring `feature.activeSpecRevisionId === specRevisionId` (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`) is **implemented and locally verified** (not yet deployed; pending formal ADR approval). Because PostgreSQL does not itself prohibit `features.active_spec_revision_id IS NULL` alongside an approved `spec_approvals` row (e.g., via custom `recordSpecApproval({ manageFeatureState: false })` callers or manual DB edits), operators must run the read-only preflight inspection query in Appendix B against existing databases before deployment.
 - **Identity Trust Boundary:** Local CLI spec approvals and task reviews operate under `trusted_local_cli_unauthenticated` (human actor syntax + anti-AI denylist, without cryptographic auth); production signing remains gated by verified CI/signed identity.
 - **Concurrency Boundary (`F05`):** Because `checkFeatureCompletionEligibility()` executes unlocked reads across independent statements by default, security-critical mutations must enforce their own transactional/fencing/hash/identity checks rather than trusting a prior read-only eligibility boolean.
 
@@ -266,7 +269,7 @@ Model B (adding `factory feature finalize`, an append-only `feature_finalization
 
 ## 15. Future Migration or Cleanup Options
 
-- **Option 1 (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` — Scoped Runtime Tightening):** If approved by the human owner (Appendix B), require `feature.activeSpecRevisionId === specRevisionId` (fail closed on `activeSpecRevisionId === null`) across completion eligibility, spec-approval assertions, and governance status classification.
+- **Option 1 (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` — Scoped Runtime Tightening):** Implemented and locally verified (Appendix B) to require `feature.activeSpecRevisionId === specRevisionId` fail-closed across completion eligibility, spec-approval assertions, and governance status classification. Requires formal human ADR approval and pre-deployment read-only existing-data preflight inspection before rollout.
 - **Option 2 (Future Schema Cleanup — Separate Compatibility Review):** If external consumers confirm no dependency on legacy `FeatureStatus` values (`in_progress`, `human_review`, `completed`), a future migration could narrow `features.status` after auditing all downstream queries.
 - **Option 3 (Future Model B Upgrade — Separate ADR Required):** If Phase 4+ introduces external billing, portfolio SLA reporting, or cross-feature release trains requiring an authoritative persisted feature-finalization timestamp (`completed_at`) and immutable `feature.finalized` event, a new ADR can introduce `feature_finalizations` cleanly on top of Model A without breaking existing task/review records.
 
@@ -281,7 +284,7 @@ Model A compliance is continuously verified by permanent deterministic Control P
 - Proof that `checkFeatureCompletionEligibility()` executes strictly read-only `SELECT` queries (zero SQL mutations) and `approveTaskInHumanReview()` completes only the task without mutating `features.status`.
 - Proof that `eligibleForCompletion: true` never implies or bypasses production release signing approval or verified approver identity.
 - CLI JSON contract backward compatibility (`featureStatus: "spec_approved"` + `eligibleForCompletion: true`) and unambiguous human-readable status presentation.
-- If `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` is later approved, dedicated regression tests for `activeSpecRevisionId === null` with an approved revision (Case B) must be added at implementation time.
+- Permanent F03 regression coverage (`packages/core/test/p3h001-f03-active-revision-contract.test.mjs`) verifying Cases A–D (including Case B: same-feature approved revision with `activeSpecRevisionId === null`), `WorkflowEngine.assertSpecRevisionApproved()`, `classifySpecRevisionGovernanceStatus()` + `SpecRevisionGovernanceService.inspectSpecRevision()`, supported `SpecRevisionGovernanceService.approveSpecRevision()` workflow compatibility with intermediate `manageFeatureState: false`, `per_task` / `milestone_only` preservation, and release-signing separation.
 
 ---
 
@@ -289,7 +292,7 @@ Model A compliance is continuously verified by permanent deterministic Control P
 
 1. **Legacy Enum Visibility:** External SQL queries inspecting `features.status` directly without consulting `eligibleForCompletion` may misinterpret `spec_approved` as incomplete until callers align with this contract.
 2. **No Authoritative Feature Completion Timestamp (`F04`):** Model A provides no persisted feature-finalization event or durable `completed_at`; consumers needing SLA/audit finalization timestamps must not substitute arbitrary task `review_actions.created_at` timestamps as an authoritative feature completion time.
-3. **Null Active Revision Contract Gap (`F03`):** Current runtime permits `eligibleForCompletion = true` if a non-standard/legacy DB row has `active_spec_revision_id IS NULL` alongside an approved `spec_approvals` row for that feature. Tracked in Appendix B (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`, `PROPOSED — NOT IMPLEMENTED`).
+3. **Null Active Revision Contract Gap (`F03`) — Pre-Deployment Audit & Rollout Gate:** Runtime fail-closed enforcement (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`) is implemented and locally verified, but **not yet deployed** and **pending formal ADR approval**. Existing databases and custom repository callers (`recordSpecApproval({ manageFeatureState: false })`) must be assessed via the read-only preflight inspection procedure in Appendix B before deployment; any anomalous rows discovered require a separately authorized data reconciliation process.
 4. **Non-Transactional Multi-Query Read Semantics (`F05`):** Default calls to `checkFeatureCompletionEligibility()` run four separate autocommit queries with zero locks; concurrent revision switches or task reviews can interleave between reads. Mutating callers must enforce independent transactional/lease/hash safeguards.
 5. **Pending Human ADR Approval:** This ADR (`v1.1`) remains `PROPOSED — Pending Human Review` until explicitly signed off by the Human System Owner.
 
@@ -300,7 +303,7 @@ Model A compliance is continuously verified by permanent deterministic Control P
 This ADR explicitly does **NOT**:
 
 - Amend Approved Architecture v1.0 or any approved ADR (`ADR-01` through `ADR-12`).
-- Implement `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` or modify any runtime TypeScript or SQL code.
+- Deploy `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` automatically or mark ADR P3H-001 v1.1 approved without explicit Human System Owner sign-off.
 - Introduce `factory feature finalize`, `feature_finalizations`, or `completed_at`.
 - Transition `features.status` to `in_progress`, `human_review`, or `completed`.
 - Modify existing PostgreSQL migrations (`0001`–`0008`) or drop `FeatureStatus` enum values.
@@ -315,41 +318,69 @@ This ADR explicitly does **NOT**:
 |---|---|---|---|---|---|
 | **F01** | Section 1 (Context) | Draft stated `"every production and review gate succeeded"`, conflating Phase 3 integration acceptance with production release signing, publishing, verified identity, and device QA. | Replaced with explicit scope boundary stating all Phase 3 integration acceptance and task-level human review gates passed while production release authorization, signing, publishing, and device QA remain separate and incomplete. Preserved `PHASE3_INTEGRATION_ACCEPTANCE_PASS` evidence verbatim. | No | `RESOLVED_DOCUMENTATION` |
 | **F02** | Section 5 (Canonical Lifecycle Terminology) | Draft stated `productionEligible` meant `"whether workers may execute tasks on the active approved revision without holding-lease conflicts"`. Source inspection (`spec-governance.ts:899-966`) proved `holdingLeases` is queried and returned separately and is **not** evaluated in `productionBlockers` or `productionEligible` (`integrity.valid && governanceStatus === "approved_active"` only). | Corrected Section 5 table to document exact implemented `productionEligible` semantics (snapshot integrity + `approved_active`), separately documented `holdingLeases`, and reiterated separation from release signing authorization. | No | `RESOLVED_DOCUMENTATION` |
-| **F03** | Sections 7, 8, 12, 17 | Draft claimed completion applies strictly to the active revision, whereas `engine.ts:1672` (`feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId !== options.specRevisionId`), `engine.ts:235`, and `spec-governance.ts:695` treat `activeSpecRevisionId === null` as non-superseded. Unreachable via supported CLI/`SpecRevisionGovernanceService` flows, but reachable via legacy/corrupted DB rows or `recordSpecApproval({ manageFeatureState: false })`. | Documented exact current runtime behavior across Cases A–D truthfully in Section 8 without claiming an unsupported active-revision guarantee; classified as `F03_NULL_ACTIVE_REVISION_CONTRACT_GAP`; authored separate scoped runtime proposal `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION` (`PROPOSED — NOT IMPLEMENTED`) in Appendix B. | Pending human decision (Proposal in Appendix B; not implemented here) | `NEEDS_RUNTIME_DECISION` |
+| **F03** | Sections 7, 8, 12, 17 | Draft claimed completion applies strictly to the active revision, whereas `engine.ts` (`checkFeatureCompletionEligibility`, `assertSpecRevisionApproved`) and `spec-governance.ts` (`classifySpecRevisionGovernanceStatus`, `approveSpecRevision` exactReplay) previously treated `activeSpecRevisionId === null` as non-superseded / `approved_active`. | Implemented and locally verified fail-closed Option 1 (`P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`) requiring `feature.activeSpecRevisionId === specRevisionId` across completion eligibility, approval assertions, governance classification/inspection, and idempotent approval replay, backed by permanent regression tests and a documented read-only existing-data preflight query in Appendix B. | Yes (implemented & locally verified; not yet deployed) | `IMPLEMENTED_LOCALLY_PENDING_ADR_APPROVAL` |
 | **F04** | Sections 6, 14 (Trade-Offs), 17 (Open Risks) | Draft stated completion time was `"derivable from latest review_actions.created_at"` / `"inferred from the terminal task's review_actions.created_at"`, overstating task timestamps as an authoritative feature completion timestamp. | Explicitly stated in Sections 6, 14, 15, and 17 that Model A provides **no** authoritative persisted feature completion timestamp; task review/audit timestamps are historical task evidence only and cannot substitute for a durable feature-finalization timestamp. | No | `RESOLVED_DOCUMENTATION` |
 | **F05** | Sections 6, 12, 14, 17 | Draft described eligibility as `"a point-in-time read-only derivation"` without clarifying transaction/snapshot semantics. Source inspection (`engine.ts:1634-1735`, `database.ts:87-140`, and all 4 callers) confirmed 4 sequential autocommit `SELECT` queries with zero locks (and `READ COMMITTED` even inside `withTransaction`). | Distinguished read-only execution from transactional snapshot consistency in Sections 6, 12, 14, and 17; documented exact 4-query autocommit / `READ COMMITTED` / zero-lock behavior and stated that mutating operations must independently enforce concurrency, revision, lease, and authorization safeguards. | No | `RESOLVED_DOCUMENTATION` |
 
 ---
 
-## Appendix B — Proposed Runtime Follow-Up: `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`
+## Appendix B — Runtime Follow-Up: `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`
 
-> **Proposal Status:** `PROPOSED — NOT IMPLEMENTED`  
-> **Classification:** `F03_NULL_ACTIVE_REVISION_CONTRACT_GAP`  
-> **Scope:** Separate future implementation task only if explicitly approved by the Human System Owner.
+> **Implementation Status:** `IMPLEMENTED — LOCALLY VERIFIED (NOT YET DEPLOYED; PENDING FORMAL ADR APPROVAL)`
+> **Selected Option:** `Option 1 — Require Exact Active Immutable Revision`
+> **Classification:** `F03_NULL_ACTIVE_REVISION_CONTRACT_GAP`
+> **Deployment & Governance Gate:** Formal ADR P3H-001 v1.1 approval by Human System Owner + pre-deployment read-only existing-data audit required prior to rollout.
 
-1. **Verified Root Cause:** Three control-plane checks (`packages/core/src/workflow/engine.ts:235-236`, `packages/core/src/workflow/engine.ts:1672-1673`, `packages/core/src/workflow/spec-governance.ts:695-696`) guard supersession with `activeSpecRevisionId !== null && activeSpecRevisionId !== specRevisionId`, causing `activeSpecRevisionId === null` to be treated as non-superseded / `"approved_active"` if a `spec_approvals` (`decision = 'approved'`) row exists for that feature without `features.active_spec_revision_id` populated.
-2. **Affected Source Functions:**
-   - `WorkflowEngine.checkFeatureCompletionEligibility` (`packages/core/src/workflow/engine.ts:1671-1734`)
-   - `WorkflowEngine.assertSpecRevisionApproved` (`packages/core/src/workflow/engine.ts:234-249`)
-   - `classifySpecRevisionGovernanceStatus` (`packages/core/src/workflow/spec-governance.ts:680-703`)
-3. **Proposed Invariant:** An immutable specification revision is considered active and completion-eligible **only** when `feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId === specRevisionId`. If `feature.activeSpecRevisionId === null` while an approved `spec_approvals` row exists for the feature, fail closed as unactivated / inconsistent state (`eligibleForCompletion = false`, `specApproved = false`).
-4. **Minimal Code Changes (Not Yet Implemented):**
-   - In `checkFeatureCompletionEligibility`: treat `feature.activeSpecRevisionId === null` as not active (fail closed with explicit blocking reason `"Feature has no active approved spec revision (activeSpecRevisionId is null)."` rather than accepting `rawSpecApproval`).
-   - In `assertSpecRevisionApproved`: fail closed with `WF_SPEC_APPROVAL_REQUIRED` (or `WF_STALE_SPEC_REVISION`) when `feature.activeSpecRevisionId !== revision.id` (removing the `!== null` exemption).
-   - In `classifySpecRevisionGovernanceStatus`: classify `approved` decision with `activeSpecRevisionId === null` as `"conflicting_blocked"` (or a dedicated non-active blocker) instead of `"approved_active"`.
-5. **Expected Behavior Before and After:**
-   - **Case A** (`active=null`, no approval): `false` -> `false` (unchanged).
-   - **Case B** (`active=null`, approved row exists for feature, tasks completed): `true` (before) -> **`false` fail-closed** (after).
-   - **Case C** (`active=revId`, approved row, tasks completed): `true` -> `true` (unchanged).
-   - **Case D** (`active=otherRevId`, approved row for `revId`): `false` -> `false` (unchanged).
+1. **Verified Root Cause:** Control-plane guards in `packages/core/src/workflow/engine.ts` (`checkFeatureCompletionEligibility`, `assertSpecRevisionApproved`) and `packages/core/src/workflow/spec-governance.ts` (`classifySpecRevisionGovernanceStatus`, `approveSpecRevision` exactReplay) previously guarded supersession with `activeSpecRevisionId !== null && activeSpecRevisionId !== specRevisionId`, causing `activeSpecRevisionId === null` to be treated as non-superseded / `"approved_active"` when an approved `spec_approvals` row existed without `features.active_spec_revision_id` populated.
+2. **Updated Source Functions:**
+   - `WorkflowEngine.checkFeatureCompletionEligibility()` (`packages/core/src/workflow/engine.ts`)
+   - `WorkflowEngine.assertSpecRevisionApproved()` (`packages/core/src/workflow/engine.ts`)
+   - `classifySpecRevisionGovernanceStatus()`, `SpecRevisionGovernanceService.inspectSpecRevision()`, and `SpecRevisionGovernanceService.approveSpecRevision()` exactReplay guard (`packages/core/src/workflow/spec-governance.ts`)
+3. **Enforced Invariant:** An immutable specification revision is considered active and completion-eligible **only** when `feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId === specRevisionId`. Approval does not substitute for activation; null active revisions fail closed without fallback.
+4. **Implemented Runtime Changes (Locally Verified):**
+   - `checkFeatureCompletionEligibility`: passes `rawSpecApproval` only when `feature.activeSpecRevisionId !== null && feature.activeSpecRevisionId === options.specRevisionId && approvalBelongsToFeature`. For Case B (`activeSpecRevisionId === null` with same-feature approval), returns `specApproved: false`, `eligibleForCompletion: false`, `eligibleForRelease: false`, and deterministic blocking reason `Feature "<featureId>" (<id>) has no active approved spec revision (activeSpecRevisionId is null); approved spec revision "<specRevision>" (<specRevisionId>) is not active.`. Preserves Case A draft messaging, Case C success, Case D supersession diagnostics, and read-only `SELECT`-only execution.
+   - `assertSpecRevisionApproved`: throws `WorkflowError("WF_STALE_SPEC_REVISION", ...)` when `feature.activeSpecRevisionId === null` despite an existing approval record, preserving `WF_SPEC_APPROVAL_REQUIRED` for missing approvals and `WF_SPEC_REVISION_SUPERSEDED` for superseded revisions.
+   - `classifySpecRevisionGovernanceStatus` & `inspectSpecRevision`: classifies approved decision with `activeSpecRevisionId === null` as `"conflicting_blocked"` (never `"approved_active"`), sets `isActiveRevision: false` and `productionEligible: false`, and records an explicit unactivated-revision `productionBlockers` entry.
+   - `approveSpecRevision` exactReplay: rejects replay as active with `WF_SPEC_CONFLICTING_DECISION` if `feature.activeSpecRevisionId === null`, while keeping normal `approveSpecRevision()` transactions (which invoke `recordSpecApproval(..., { manageFeatureState: false })` followed immediately by `UPDATE features SET active_spec_revision_id = $1, status = 'spec_approved'` within the same transaction) intact.
+5. **Verified Behavior Before and After:**
+   - **Case A** (`active=null`, no approval): `false` -> `false` (unchanged initial draft behavior).
+   - **Case B** (`active=null`, same-feature approved row, completed human-approved tasks): `true` (before) -> **`false` fail-closed** (after).
+   - **Case C** (`active=revId`, approved row, completed human-approved tasks): `true` -> `true` (unchanged canonical behavior).
+   - **Case D** (`active=otherRevId`, approved row for `revId`): `false` -> `false` (unchanged supersession fail-closed behavior).
 6. **Backward-Compatibility Impact:**
-   - **Zero impact** on any database that applied `migrations/0004_spec_revision_governance.sql` (which backfilled `active_spec_revision_id` for pre-existing approved features) and uses `factory spec approve` / `SpecRevisionGovernanceService.approveSpecRevision` or default `recordSpecApproval`.
-   - **Breaking only** for custom callers or tests that construct mock `FeatureRecord` rows with `activeSpecRevisionId: null` while expecting an approved revision to pass, or callers invoking `recordSpecApproval(..., { manageFeatureState: false })` without activating the revision.
-7. **Database Migration Requirements:** None required for the runtime guard itself; optionally, a future verification query or integrity constraint could audit that zero rows exist with `spec_approvals.decision = 'approved'` and `features.active_spec_revision_id IS NULL`.
-8. **Regression Tests Required (If Approved):**
-   - Unit/workflow test for Case B (`activeSpecRevisionId = null`, approved revision on same feature, completed human-approved tasks) asserting `eligibleForCompletion === false`, `specApproved === false`, and explicit blocking reason.
-   - Unit tests confirming Cases A, C, and D preserve exact expected behavior, plus `assertSpecRevisionApproved` and `classifySpecRevisionGovernanceStatus` fail-closed tests for `activeSpecRevisionId === null`.
-9. **Human Decision Required:** Human System Owner to choose between:
-   - **Option 1 (Approve `P3H-001-F03-RUNTIME-CONTRACT-CORRECTION`):** Authorize a small follow-up runtime PR tightening `activeSpecRevisionId === specRevisionId` fail-closed.
-   - **Option 2 (Accept Legacy Compatibility Exception):** Keep the current null-tolerant runtime check and formally accept Case B as a documented legacy compatibility caveat in ADR v1.1.
-10. **Risk of Leaving Current Behavior Unchanged:** Low in normal CLI operation (because `SpecRevisionGovernanceService.approveSpecRevision` atomically sets `active_spec_revision_id`), but leaves a latent fail-open gap if an abnormal/partial repository write (`manageFeatureState: false`) or manual DB repair ever clears `features.active_spec_revision_id` without revoking `spec_approvals` (potentially permitting two unactivated approved revisions to both appear `approved_active` / completion-eligible).
+   - **No behavior change is expected for features using supported specification approval workflows with valid active revision references. Existing databases and custom repository callers must be assessed for approved revisions that lack an active revision reference before deployment.**
+   - Custom callers or test fixtures that construct `FeatureRecord` rows with `activeSpecRevisionId: null` while expecting an approved revision to pass, or callers invoking `recordSpecApproval(..., { manageFeatureState: false })` without activating `features.active_spec_revision_id`, will now fail closed as intended.
+7. **Database Migration Requirements & Read-Only Existing-Data Preflight:**
+   - **No schema migration required** for the runtime guard (`migrations/0001`–`0008` remain unchanged).
+   - Before deploying this runtime correction to any existing PostgreSQL environment, operators must run the following **read-only** SQL preflight inspection (no credentials hardcoded; no automatic writes or backfills):
+
+```sql
+SELECT
+  p.project_key,
+  f.id AS feature_record_id,
+  f.feature_id,
+  f.status AS feature_status,
+  f.active_spec_revision_id,
+  sa.id AS spec_approval_id,
+  sa.spec_revision_id,
+  sa.spec_revision,
+  sa.snapshot_hash,
+  sa.actor,
+  sa.decided_at
+FROM features f
+JOIN projects p ON p.id = f.project_id
+JOIN spec_approvals sa
+  ON sa.feature_record_id = f.id
+  AND sa.project_id = f.project_id
+  AND sa.decision = 'approved'
+WHERE f.active_spec_revision_id IS NULL
+ORDER BY p.project_key ASC, f.feature_id ASC, sa.decided_at DESC, sa.id DESC;
+```
+
+   - Expected clean preflight result: `0 rows`. If any rows are returned, do **not** auto-backfill during runtime deployment; anomalous rows require a separately authorized, audited data reconciliation process before rollout.
+8. **Regression Tests Verified Locally:**
+   - Added permanent deterministic `node:test` suite `packages/core/test/p3h001-f03-active-revision-contract.test.mjs` covering Cases A–D (including Case B same-feature approval + `activeSpecRevisionId = null`), `assertSpecRevisionApproved()`, `classifySpecRevisionGovernanceStatus()` + `inspectSpecRevision()`, supported `approveSpecRevision()` (`manageFeatureState: false` transaction flow + idempotent replay), `per_task` / `milestone_only` preservation, and release-signing separation.
+9. **Remaining Human Decisions & Rollout Gates:**
+   - **Gate 1 (Architecture Governance):** Human System Owner review and formal sign-off on ADR P3H-001 v1.1 (currently `PROPOSED — Pending Human Review`).
+   - **Gate 2 (Pre-Deployment Preflight):** Execute the read-only SQL preflight query above against target PostgreSQL databases to confirm zero anomalous `active_spec_revision_id IS NULL` + approved `spec_approvals` rows prior to deployment.
+10. **Residual Risk After Implementation:** PostgreSQL still permits `features.active_spec_revision_id IS NULL` at the schema level (by design for initial unapproved draft features), so a direct SQL edit or misused `recordSpecApproval({ manageFeatureState: false })` call could still produce an inconsistent database row; however, the Control Plane runtime now fails closed on every such row rather than treating it as active or completion-eligible.
