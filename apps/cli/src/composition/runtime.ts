@@ -1862,7 +1862,10 @@ export function createProductionFactoryRuntime(
     commitChanges: shouldCommit,
     ownerPid: process.pid,
     ownerHostname: hostname(),
-    resolveAntigravityRequest: (context: DispatchPortContext) => {
+    resolveAntigravityRequest: async (context: DispatchPortContext) => {
+      if (context.claim.task.handler !== "antigravity") {
+        return undefined;
+      }
       const projectedScope = resolveScopedAllowlistForUnityProject(
         context.claim.task.scope,
         unityProjectRelativePath
@@ -1870,10 +1873,20 @@ export function createProductionFactoryRuntime(
       const concreteFiles = projectedScope.filter(
         (p) => !p.includes("*") && !p.endsWith("/")
       );
+      const specRevision = await repos.specRevisions.getSpecRevisionById(
+        context.claim.task.specRevisionId
+      );
+      const taskDef = specRevision?.tasksDocument.tasks.find(
+        (t) => t.id === context.claim.task.taskKey
+      );
+      const explicitEditKind =
+        taskDef?.edit_kind === "text" || taskDef?.edit_kind === "logic"
+          ? taskDef.edit_kind
+          : undefined;
       return {
         targetFiles: concreteFiles.length > 0 ? concreteFiles : projectedScope.slice(0, 1),
         operation: "edit" as const,
-        editKind: "logic" as const,
+        ...(explicitEditKind !== undefined ? { editKind: explicitEditKind } : {}),
         apply: options.dryRun !== true
       };
     },

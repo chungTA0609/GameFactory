@@ -204,7 +204,7 @@ export function validateAntigravityTaskPreconditions(input: {
         "AGY_POLICY_UNSUPPORTED_OPERATION",
         "BLOCKED",
         "guardrail_violation",
-        'Antigravity operation="edit" requires an explicit editKind ("text" or "logic"); refusing silent classification.'
+        'Antigravity operation="edit" requires an explicit editKind ("text" or "logic"); refusing silent classification. Set explicit "edit_kind": "text" or "logic" on the task in TASKS.json.'
       );
     }
     resolvedEditKind = taskInput.editKind;
@@ -395,7 +395,8 @@ export function validateProposedAntigravityDiff(input: {
       "AGY_MALFORMED_RESPONSE",
       "FAILED",
       "unknown_fatal",
-      "Antigravity edit returned an empty unified diff."
+      `Antigravity no-op edit rejected for "${targetFile.normalizedPath}" (editKind="${editKind}"): bridge returned an empty unified diff (old_text == new_text or no effective file change). No patch was applied.`,
+      { details: { filePath: targetFile.normalizedPath } }
     );
   }
 
@@ -543,6 +544,15 @@ export function validateProposedAntigravityDiff(input: {
   }
 
   const patchedContent = targetFile.originalUtf8Text.replace(oldBlock, newBlock);
+  if (oldBlock === newBlock || patchedContent === targetFile.originalUtf8Text) {
+    throw new AntigravityAdapterError(
+      "AGY_MALFORMED_RESPONSE",
+      "FAILED",
+      "unknown_fatal",
+      `Antigravity no-op edit rejected for "${targetFile.normalizedPath}" (editKind="${editKind}"): proposed patch leaves file content unchanged (old_text == new_text). No patch was applied.`,
+      { details: { filePath: targetFile.normalizedPath } }
+    );
+  }
   const patchedBytes = Buffer.byteLength(patchedContent, "utf8");
   if (patchedBytes > policy.maxWriteBytes) {
     throw new AntigravityAdapterError(

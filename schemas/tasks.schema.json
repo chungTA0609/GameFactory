@@ -80,6 +80,11 @@
           "type": "string",
           "enum": ["asset_script", "ci_build", "antigravity", "codex"]
         },
+        "edit_kind": {
+          "type": "string",
+          "enum": ["text", "logic"],
+          "description": "Explicit Antigravity small_local edit mode: 'text' for comment/copy/documentation-only edits or 'logic' for localized executable logic edits (<=5 changed logic lines)."
+        },
         "depends_on": {
           "type": "array",
           "uniqueItems": true,

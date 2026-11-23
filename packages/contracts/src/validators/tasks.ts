@@ -5,10 +5,12 @@ import {
   REVIEW_GATE_MODES,
   RUNTIME_TASK_HANDLERS,
   TASK_COMPLEXITIES,
+  TASK_EDIT_KINDS,
   TASK_KINDS,
   type ReviewGateMode,
   type RuntimeTaskHandler,
   type TaskComplexity,
+  type TaskEditKind,
   type TaskKind
 } from "../shared.js";
 import { validateDependencyGraph } from "./dag.js";
@@ -41,6 +43,7 @@ const ALLOWED_TASK_KEYS = new Set([
   "kind",
   "complexity",
   "handler",
+  "edit_kind",
   "depends_on",
   "scope",
   "max_tokens",
@@ -60,6 +63,7 @@ export interface RuntimeTaskItem {
   readonly kind: TaskKind;
   readonly complexity: TaskComplexity;
   readonly handler: RuntimeTaskHandler;
+  readonly edit_kind?: TaskEditKind;
   readonly depends_on: readonly string[];
   readonly scope: readonly string[];
   readonly max_tokens: number;
@@ -498,6 +502,34 @@ export function validateTasksDocument(
       );
     }
 
+    // optional explicit edit_kind (Antigravity small_local tasks)
+    let editKind: TaskEditKind | undefined;
+    if (rawTask["edit_kind"] !== undefined) {
+      const editKindRaw = rawTask["edit_kind"];
+      if (
+        typeof editKindRaw !== "string" ||
+        !(TASK_EDIT_KINDS as readonly string[]).includes(editKindRaw)
+      ) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            `${pathPrefix}.edit_kind`,
+            `Task edit_kind must be one of: ${TASK_EDIT_KINDS.join(", ")}.`
+          )
+        );
+      } else if (validHandler && handlerRaw !== "antigravity") {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            `${pathPrefix}.edit_kind`,
+            `Task edit_kind is only supported for handler "antigravity" (received handler "${String(handlerRaw)}").`
+          )
+        );
+      } else {
+        editKind = editKindRaw as TaskEditKind;
+      }
+    }
+
     // depends_on
     const dependsOnRaw = rawTask["depends_on"];
     const dependsOn: string[] = [];
@@ -721,6 +753,7 @@ export function validateTasksDocument(
         kind: kindRaw as TaskKind,
         complexity: complexityRaw as TaskComplexity,
         handler: handlerRaw as RuntimeTaskHandler,
+        ...(editKind !== undefined ? { edit_kind: editKind } : {}),
         depends_on: dependsOn,
         scope: normalizedScope,
         max_tokens: budgets.maxTokens,

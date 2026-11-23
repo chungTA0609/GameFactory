@@ -228,6 +228,16 @@ export function classifyAntigravityMcpError(
     );
   }
 
+  if (/\bno-op edit\b|identical old_text and new_text|empty unified diff/i.test(sanitized)) {
+    return new AntigravityAdapterError(
+      "AGY_MALFORMED_RESPONSE",
+      "FAILED",
+      "unknown_fatal",
+      `Antigravity no-op edit rejected: ${sanitized}`,
+      { details: context.details ?? {}, cause: error }
+    );
+  }
+
   if (/JSON-RPC|invalid json|parse/i.test(sanitized)) {
     return new AntigravityAdapterError(
       "AGY_PROTOCOL_ERROR",

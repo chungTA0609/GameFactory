@@ -20,7 +20,9 @@ export interface WorkerDispatchPortOptions {
   readonly knownSecrets?: readonly string[];
   readonly resolveAntigravityRequest?: (
     context: DispatchPortContext
-  ) => ExecuteClaimedCodeSceneTaskInput["antigravityRequest"];
+  ) =>
+    | ExecuteClaimedCodeSceneTaskInput["antigravityRequest"]
+    | Promise<ExecuteClaimedCodeSceneTaskInput["antigravityRequest"]>;
   readonly resolveUnityBuilderStep?: (
     context: DispatchPortContext
   ) => ExecuteClaimedCodeSceneTaskInput["unityBuilderStep"];
@@ -57,8 +59,13 @@ export function createCodeSceneWorkerDispatchPorts(
   readonly codexWorker: CodexWorkerDispatchPort;
   readonly antigravityWorker: AntigravityWorkerDispatchPort;
 } {
-  const buildInput = (context: DispatchPortContext): ExecuteClaimedCodeSceneTaskInput => {
-    const agyReq = options.resolveAntigravityRequest?.(context);
+  const buildInput = async (
+    context: DispatchPortContext
+  ): Promise<ExecuteClaimedCodeSceneTaskInput> => {
+    const agyReq =
+      options.resolveAntigravityRequest !== undefined
+        ? await options.resolveAntigravityRequest(context)
+        : undefined;
     const unityStep = options.resolveUnityBuilderStep?.(context);
     return {
       claim: context.claim,
@@ -92,13 +99,13 @@ export function createCodeSceneWorkerDispatchPorts(
   return {
     codexWorker: {
       async executeCoreComplexTask(context) {
-        const result = await worker.executeClaimedTask(buildInput(context));
+        const result = await worker.executeClaimedTask(await buildInput(context));
         return toDispatchedHandlerOutcome(result);
       }
     },
     antigravityWorker: {
       async executeSmallLocalTask(context) {
-        const result = await worker.executeClaimedTask(buildInput(context));
+        const result = await worker.executeClaimedTask(await buildInput(context));
         return toDispatchedHandlerOutcome(result);
       }
     }

@@ -35,6 +35,9 @@ export const TASK_COMPLEXITIES = [
 ] as const;
 export type TaskComplexity = (typeof TASK_COMPLEXITIES)[number];
 
+export const TASK_EDIT_KINDS = ["text", "logic"] as const;
+export type TaskEditKind = (typeof TASK_EDIT_KINDS)[number];
+
 export const ALLOWED_LLM_COMPILE_RETRIES = [1, 2] as const;
 
 export const APPROVED_COMPLEXITY_TO_HANDLER = {
