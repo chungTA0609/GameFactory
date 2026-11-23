@@ -92,7 +92,8 @@ export type DispatchedHandlerStatus =
 
 export interface DispatchedHandlerOutcome {
   readonly status: DispatchedHandlerStatus;
-  readonly finalTaskState: TaskState;
+  readonly finalTaskState: TaskState | null;
+  readonly finalTaskStateConfirmed?: boolean;
   readonly summary: string;
   readonly errorCode?: string | null;
   readonly commitSha?: string | null;
@@ -174,7 +175,15 @@ export interface DispatchBlockedResult {
   readonly reviewGateMode: ReviewGateMode;
   readonly routingDecision: RoutingDecisionRecord;
   readonly claim: ScheduledTaskClaim;
-  readonly finalTaskState: TaskState;
+  readonly finalTaskState: TaskState | null;
+  readonly finalTaskStateConfirmed?: boolean;
+  readonly leaseQuarantineConfirmed?: boolean;
+  readonly leaseDispositions?: readonly {
+    readonly leaseId: string;
+    readonly observedStatus: string;
+    readonly confirmedQuarantined: boolean;
+    readonly detail: string;
+  }[];
   readonly reason: string;
   readonly leaseReleased: boolean;
   readonly humanReviewCompleted: false;

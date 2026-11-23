@@ -146,7 +146,8 @@ export type StatelessWorkerOutcomeStatus =
 
 export interface StatelessWorkerRunResult {
   readonly status: StatelessWorkerOutcomeStatus;
-  readonly finalTaskState: TaskState;
+  readonly finalTaskState: TaskState | null;
+  readonly finalTaskStateConfirmed?: boolean;
   readonly summary: string;
   readonly errorCode: WorkerExecutorErrorCode | string | null;
   readonly metadata: StatelessWorkerRunMetadata;

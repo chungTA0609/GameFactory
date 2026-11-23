@@ -72,10 +72,15 @@ function pathsOverlapNormalized(a: string, b: string): boolean {
   return relBA.length > 0 && !relBA.startsWith("..") && !isAbsolute(relBA);
 }
 
-function tokenizeCommandLine(commandLine: string): readonly string[] {
+function tokenizeCommandLineStrict(commandLine: string): {
+  readonly reliable: boolean;
+  readonly tokens: readonly string[];
+  readonly reason?: string;
+} {
   const tokens: string[] = [];
   let current = "";
   let quote: '"' | "'" | null = null;
+  let sawTokenChar = false;
   for (let i = 0; i < commandLine.length; i += 1) {
     const ch = commandLine[i]!;
     if (quote !== null) {
@@ -88,64 +93,353 @@ function tokenizeCommandLine(commandLine: string): readonly string[] {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      sawTokenChar = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (sawTokenChar) {
         tokens.push(current);
         current = "";
+        sawTokenChar = false;
       }
       continue;
     }
     current += ch;
+    sawTokenChar = true;
   }
-  if (current.length > 0) {
+  if (quote !== null) {
+    return {
+      reliable: false,
+      tokens,
+      reason: `Unclosed ${quote} quote in Git command line.`
+    };
+  }
+  if (sawTokenChar) {
     tokens.push(current);
   }
-  return tokens;
+  return { reliable: true, tokens };
 }
 
 function isAbsoluteWindowsOrPosixPath(value: string): boolean {
   return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\") || value.startsWith("/");
 }
 
+export interface GitCommandAttributionAnalysis {
+  readonly parseReliable: boolean;
+  readonly reason?: string;
+  /** Final provable absolute working-tree path (null if cwd-dependent, relative, or bare --git-dir). */
+  readonly resolvedWorkTreePath: string | null;
+  /** All absolute paths touched/referenced via -C, --work-tree, -c core.worktree, or env overrides. */
+  readonly candidateWorkTreePaths: readonly string[];
+  /** Explicit absolute --git-dir / GIT_DIR paths (used for conflict detection, NEVER disjointness proof alone). */
+  readonly explicitGitDirPaths: readonly string[];
+  /** True when --git-dir or GIT_DIR was supplied without an unambiguous absolute working tree. */
+  readonly bareGitDirOnly: boolean;
+  /** True when any relative -C, relative --work-tree, -c core.worktree, or env override could not be resolved unambiguously. */
+  readonly hasUnresolvedTarget: boolean;
+}
+
+const GIT_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--list-cmds"
+]);
+
 /**
- * Extracts explicit absolute target directory paths specified via `-C <dir>`, `--work-tree=<dir>`,
- * or `--git-dir=<dir>` on a Git process command line. Relative paths cannot prove disjointness
- * without OS working-directory inspection, so only absolute paths are returned.
+ * Analyzes Git global command-line options (strictly before the subcommand) and optional process
+ * environment variables (`GIT_WORK_TREE`, `GIT_DIR`) with full fail-closed semantics (REAUDIT-F02-03):
+ * - Evaluates multiple `-C` options sequentially (relative `-C` resolves against prior absolute `-C`,
+ *   never silently dropped!).
+ * - Recognizes `--work-tree`, `-c core.worktree=...`, `--config-env=...`, and `GIT_WORK_TREE`.
+ * - Treats bare `--git-dir=<abs>` (without an unambiguous absolute working tree) as INSUFFICIENT
+ *   to prove worktree disjointness (while still detecting conflicts if it overlaps `targetPath`).
+ * - Fails closed on unclosed quotes or missing option values.
  */
-export function extractExplicitAbsoluteGitTargetPaths(commandLine: string): readonly string[] {
-  const tokens = tokenizeCommandLine(commandLine);
-  const targets: string[] = [];
+export function analyzeGitCommandWorktreeAttribution(
+  commandLine: string,
+  processEnv?: Readonly<Record<string, string | undefined>>
+): GitCommandAttributionAnalysis {
+  const tokenized = tokenizeCommandLineStrict(commandLine);
+  if (!tokenized.reliable) {
+    return {
+      parseReliable: false,
+      ...(tokenized.reason !== undefined ? { reason: tokenized.reason } : {}),
+      resolvedWorkTreePath: null,
+      candidateWorkTreePaths: [],
+      explicitGitDirPaths: [],
+      bareGitDirOnly: false,
+      hasUnresolvedTarget: true
+    };
+  }
+
+  const tokens = tokenized.tokens;
+  if (tokens.length === 0) {
+    return {
+      parseReliable: false,
+      reason: "Empty Git command line.",
+      resolvedWorkTreePath: null,
+      candidateWorkTreePaths: [],
+      explicitGitDirPaths: [],
+      bareGitDirOnly: false,
+      hasUnresolvedTarget: true
+    };
+  }
+
+  let effectiveCwd: string | null = null;
+  let sawUnresolvedRelativeC = false;
+  let explicitWorkTreeRaw: string | null = null;
+  let configCoreWorkTreeRaw: string | null = null;
+  let hasUnresolvedConfigEnvWorkTree = false;
+  const candidateWorkTreePaths: string[] = [];
+  const explicitGitDirPaths: string[] = [];
+  let sawAnyGitDir = false;
+
+  const applyDashC = (dirValue: string): void => {
+    if (dirValue.length === 0) {
+      sawUnresolvedRelativeC = true;
+      return;
+    }
+    if (isAbsoluteWindowsOrPosixPath(dirValue)) {
+      effectiveCwd = resolve(dirValue);
+      candidateWorkTreePaths.push(effectiveCwd);
+    } else if (effectiveCwd !== null) {
+      effectiveCwd = resolve(effectiveCwd, dirValue);
+      candidateWorkTreePaths.push(effectiveCwd);
+    } else {
+      sawUnresolvedRelativeC = true;
+      effectiveCwd = null;
+    }
+  };
+
+  const applyConfigPair = (pair: string): void => {
+    const eqIdx = pair.indexOf("=");
+    const key = (eqIdx >= 0 ? pair.slice(0, eqIdx) : pair).trim().toLowerCase();
+    const val = eqIdx >= 0 ? pair.slice(eqIdx + 1) : "";
+    if (key === "core.worktree") {
+      configCoreWorkTreeRaw = val;
+      if (isAbsoluteWindowsOrPosixPath(val)) {
+        candidateWorkTreePaths.push(resolve(val));
+      }
+    }
+  };
+
   for (let i = 1; i < tokens.length; i += 1) {
     const token = tokens[i]!;
     if (token === "--") {
       break;
     }
-    if (token === "-C" || token === "--work-tree" || token === "--git-dir") {
+    if (!token.startsWith("-")) {
+      // First non-option token is the Git subcommand; global worktree flags end here.
+      break;
+    }
+
+    if (token === "-C") {
       const next = tokens[i + 1];
-      if (next !== undefined && isAbsoluteWindowsOrPosixPath(next)) {
-        targets.push(next);
+      if (next === undefined) {
+        return {
+          parseReliable: false,
+          reason: "Trailing -C without directory argument.",
+          resolvedWorkTreePath: null,
+          candidateWorkTreePaths,
+          explicitGitDirPaths,
+          bareGitDirOnly: false,
+          hasUnresolvedTarget: true
+        };
+      }
+      applyDashC(next);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-C") && token.length > 2) {
+      applyDashC(token.slice(2));
+      continue;
+    }
+
+    if (token === "--work-tree") {
+      const next = tokens[i + 1];
+      if (next === undefined) {
+        return {
+          parseReliable: false,
+          reason: "Trailing --work-tree without directory argument.",
+          resolvedWorkTreePath: null,
+          candidateWorkTreePaths,
+          explicitGitDirPaths,
+          bareGitDirOnly: false,
+          hasUnresolvedTarget: true
+        };
+      }
+      explicitWorkTreeRaw = next;
+      if (isAbsoluteWindowsOrPosixPath(next)) {
+        candidateWorkTreePaths.push(resolve(next));
       }
       i += 1;
       continue;
     }
     if (token.startsWith("--work-tree=")) {
       const val = token.slice("--work-tree=".length);
+      explicitWorkTreeRaw = val;
       if (isAbsoluteWindowsOrPosixPath(val)) {
-        targets.push(val);
+        candidateWorkTreePaths.push(resolve(val));
       }
+      continue;
+    }
+
+    if (token === "--git-dir") {
+      const next = tokens[i + 1];
+      if (next === undefined) {
+        return {
+          parseReliable: false,
+          reason: "Trailing --git-dir without directory argument.",
+          resolvedWorkTreePath: null,
+          candidateWorkTreePaths,
+          explicitGitDirPaths,
+          bareGitDirOnly: false,
+          hasUnresolvedTarget: true
+        };
+      }
+      sawAnyGitDir = true;
+      if (isAbsoluteWindowsOrPosixPath(next)) {
+        explicitGitDirPaths.push(resolve(next));
+      }
+      i += 1;
       continue;
     }
     if (token.startsWith("--git-dir=")) {
       const val = token.slice("--git-dir=".length);
+      sawAnyGitDir = true;
       if (isAbsoluteWindowsOrPosixPath(val)) {
-        targets.push(val);
+        explicitGitDirPaths.push(resolve(val));
       }
       continue;
     }
+
+    if (token === "-c") {
+      const next = tokens[i + 1];
+      if (next === undefined) {
+        return {
+          parseReliable: false,
+          reason: "Trailing -c without config argument.",
+          resolvedWorkTreePath: null,
+          candidateWorkTreePaths,
+          explicitGitDirPaths,
+          bareGitDirOnly: false,
+          hasUnresolvedTarget: true
+        };
+      }
+      applyConfigPair(next);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-c") && token.length > 2) {
+      applyConfigPair(token.slice(2));
+      continue;
+    }
+
+    if (token === "--config-env") {
+      const next = tokens[i + 1];
+      if (next !== undefined && next.toLowerCase().startsWith("core.worktree=")) {
+        hasUnresolvedConfigEnvWorkTree = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--config-env=")) {
+      const val = token.slice("--config-env=".length).toLowerCase();
+      if (val.startsWith("core.worktree=")) {
+        hasUnresolvedConfigEnvWorkTree = true;
+      }
+      continue;
+    }
+
+    if (GIT_GLOBAL_VALUE_FLAGS.has(token)) {
+      i += 1;
+    }
   }
-  return targets;
+
+  // Evaluate optional process environment overrides (`GIT_WORK_TREE`, `GIT_DIR`).
+  const envWorkTreeRaw =
+    processEnv?.["GIT_WORK_TREE"] !== undefined && processEnv["GIT_WORK_TREE"].trim().length > 0
+      ? processEnv["GIT_WORK_TREE"].trim()
+      : null;
+  const envGitDirRaw =
+    processEnv?.["GIT_DIR"] !== undefined && processEnv["GIT_DIR"].trim().length > 0
+      ? processEnv["GIT_DIR"].trim()
+      : null;
+  if (envGitDirRaw !== null) {
+    sawAnyGitDir = true;
+    if (isAbsoluteWindowsOrPosixPath(envGitDirRaw)) {
+      explicitGitDirPaths.push(resolve(envGitDirRaw));
+    }
+  }
+
+  // Resolve effective worktree precedence: --work-tree > GIT_WORK_TREE > -c core.worktree > -C.
+  let hasUnresolvedTarget = sawUnresolvedRelativeC || hasUnresolvedConfigEnvWorkTree;
+  let resolvedWorkTreePath: string | null = null;
+
+  const resolveWorkTreeOverride = (raw: string): string | null => {
+    if (raw.trim().length === 0) {
+      hasUnresolvedTarget = true;
+      return null;
+    }
+    if (isAbsoluteWindowsOrPosixPath(raw)) {
+      const abs = resolve(raw);
+      candidateWorkTreePaths.push(abs);
+      return abs;
+    }
+    if (effectiveCwd !== null && !sawUnresolvedRelativeC) {
+      const abs = resolve(effectiveCwd, raw);
+      candidateWorkTreePaths.push(abs);
+      return abs;
+    }
+    hasUnresolvedTarget = true;
+    return null;
+  };
+
+  if (explicitWorkTreeRaw !== null) {
+    resolvedWorkTreePath = resolveWorkTreeOverride(explicitWorkTreeRaw);
+  } else if (envWorkTreeRaw !== null) {
+    resolvedWorkTreePath = resolveWorkTreeOverride(envWorkTreeRaw);
+  } else if (configCoreWorkTreeRaw !== null) {
+    resolvedWorkTreePath = resolveWorkTreeOverride(configCoreWorkTreeRaw);
+  } else if (effectiveCwd !== null && !sawUnresolvedRelativeC) {
+    resolvedWorkTreePath = effectiveCwd;
+  }
+
+  // Bare --git-dir / GIT_DIR without an explicit resolved working tree CANNOT prove disjointness!
+  const bareGitDirOnly = sawAnyGitDir && resolvedWorkTreePath === null;
+  if (bareGitDirOnly || resolvedWorkTreePath === null) {
+    hasUnresolvedTarget = true;
+  }
+
+  return {
+    parseReliable: true,
+    resolvedWorkTreePath: hasUnresolvedTarget ? null : resolvedWorkTreePath,
+    candidateWorkTreePaths: [...new Set(candidateWorkTreePaths)],
+    explicitGitDirPaths: [...new Set(explicitGitDirPaths)],
+    bareGitDirOnly,
+    hasUnresolvedTarget
+  };
+}
+
+/**
+ * Extracts provably resolved absolute Git working-tree path(s) from a Git command line.
+ * Bare `--git-dir` paths and unresolved relative `-C` / `--work-tree` paths are NOT returned
+ * as provably disjoint worktree targets (REAUDIT-F02-03).
+ */
+export function extractExplicitAbsoluteGitTargetPaths(
+  commandLine: string,
+  processEnv?: Readonly<Record<string, string | undefined>>
+): readonly string[] {
+  const analysis = analyzeGitCommandWorktreeAttribution(commandLine, processEnv);
+  if (!analysis.parseReliable || analysis.hasUnresolvedTarget || analysis.resolvedWorkTreePath === null) {
+    return [];
+  }
+  return [analysis.resolvedWorkTreePath];
 }
 
 export interface WindowsGitProcessDetectorDeps {
@@ -237,9 +531,14 @@ export class WindowsGitProcessDetector implements GitProcessDetector {
       for (const proc of processes) {
         const cmdLine = proc.commandLine ?? "";
         const cmdNormalized = cmdLine.replaceAll("/", "\\").toLowerCase();
-        const explicitAbsTargets = extractExplicitAbsoluteGitTargetPaths(cmdLine);
+        const procEnv = (proc as { readonly env?: Readonly<Record<string, string | undefined>> }).env;
+        const analysis = analyzeGitCommandWorktreeAttribution(cmdLine, procEnv);
 
-        const overlapsViaExplicitArg = explicitAbsTargets.some((explicitPath) =>
+        const allMentionedAbsPaths = [
+          ...analysis.candidateWorkTreePaths,
+          ...analysis.explicitGitDirPaths
+        ];
+        const overlapsViaExplicitArg = allMentionedAbsPaths.some((explicitPath) =>
           pathsOverlapNormalized(explicitPath, targetPath)
         );
         const matchesTargetSubstring =
@@ -250,14 +549,23 @@ export class WindowsGitProcessDetector implements GitProcessDetector {
           continue;
         }
 
-        // Only consider a running git.exe positively unrelated if it carries an explicit absolute
-        // -C / --work-tree / --git-dir path that is strictly disjoint from targetPath!
-        if (explicitAbsTargets.length > 0) {
+        // Only consider a running git.exe positively unrelated if:
+        // 1. Global option parsing succeeded with zero syntax/quote errors,
+        // 2. There are ZERO unresolved relative `-C` / `--work-tree` / `-c core.worktree` / env overrides,
+        // 3. It has a provably resolved absolute working-tree path (NEVER bare `--git-dir` alone!), AND
+        // 4. Both the resolved working-tree path and any explicit `--git-dir` are strictly disjoint from targetPath.
+        if (
+          analysis.parseReliable &&
+          !analysis.hasUnresolvedTarget &&
+          !analysis.bareGitDirOnly &&
+          analysis.resolvedWorkTreePath !== null &&
+          !pathsOverlapNormalized(analysis.resolvedWorkTreePath, targetPath)
+        ) {
           continue;
         }
 
-        // Command line lacks explicit absolute worktree attribution (e.g. `cwd`-scoped git without `-C`
-        // or empty command line): CANNOT prove it is unrelated to targetPath -> fail closed!
+        // Association cannot be disproved reliably (e.g. bare `--git-dir`, unresolved relative `-C`,
+        // `-c core.worktree` relative, unclosed quotes, or cwd-scoped git without `-C`) -> fail closed!
         unattributableProcesses.push(proc);
       }
 

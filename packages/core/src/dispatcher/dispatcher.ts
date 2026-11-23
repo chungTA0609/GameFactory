@@ -203,15 +203,34 @@ export class RuleBasedTaskDispatcher {
         // Never allow secondary audit failure to trigger lease release.
       }
 
-      const currentTask = await this.#deps.repos.tasks.getTaskById(claim.task.id);
+      let observedTaskState: TaskState | null = null;
+      let finalTaskStateConfirmed = false;
+      try {
+        const currentTask = await this.#deps.repos.tasks.getTaskById(claim.task.id);
+        if (currentTask !== undefined) {
+          observedTaskState = currentTask.currentState;
+          finalTaskStateConfirmed = true;
+        }
+      } catch {
+        // DB unavailable after port error (REAUDIT-F03-03): report honest unknown state instead of
+        // throwing unhandled or fabricating stale `claim.task.currentState` as durable truth!
+        observedTaskState = null;
+        finalTaskStateConfirmed = false;
+      }
+
       return {
         status: "blocked",
         llmTokensUsedForRouting: 0,
         reviewGateMode: claim.reviewGateMode,
         routingDecision: rawDecision,
         claim,
-        finalTaskState: currentTask?.currentState ?? claim.task.currentState,
-        reason: `Dispatched handler port for "${claim.task.taskKey}" threw an unhandled error: ${sanitizedMessage}`,
+        finalTaskState: observedTaskState,
+        finalTaskStateConfirmed,
+        leaseQuarantineConfirmed: quarantine.allConfirmed,
+        leaseDispositions: quarantine.dispositions,
+        reason: quarantine.allConfirmed
+          ? `Dispatched handler port for "${claim.task.taskKey}" threw an unhandled error: ${sanitizedMessage}`
+          : `Dispatched handler port for "${claim.task.taskKey}" threw an unhandled error: ${sanitizedMessage} | Protected lease quarantine unconfirmed.`,
         leaseReleased: false,
         humanReviewCompleted: false
       };

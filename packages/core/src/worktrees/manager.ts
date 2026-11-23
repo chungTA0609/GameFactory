@@ -894,20 +894,28 @@ export class FixedWorktreeManager {
       );
     });
 
+    // Read persisted task record to bind specRevisionId into Control-Plane lockfile provenance.
+    const preparedTaskRecord = await this.#repos.tasks.getTaskById(input.slot.lease.taskId);
+
     // Write external slot lockfile ONLY after before_task_ref DB persistence commits.
-    // Records clean pre-task baseline provenance for F01 lossless scoped rollback.
+    // Records authoritative Control-Plane clean pre-task baseline provenance for F01 lossless rollback.
     this.#writeLockFile({
       slotId: this.slotId,
       leaseId: validLease.id,
       holderId: validLease.holderId,
       fencingToken: validLease.fencingToken,
+      projectId: input.slot.projectId,
+      featureRecordId: input.slot.featureRecordId,
+      ...(preparedTaskRecord !== undefined ? { specRevisionId: preparedTaskRecord.specRevisionId } : {}),
       taskId: input.slot.lease.taskId,
       attemptId: input.slot.lease.attemptId,
+      beforeTaskRef,
       ownerPid: input.ownerPid ?? process.pid,
       ownerHostname: input.ownerHostname ?? hostname(),
       writtenAt: new Date().toISOString(),
       preTaskCleanVerified: true,
       preTaskUntrackedPaths: [],
+      recordedTaskOwnedPaths: [],
       preparedAtMs: Date.now()
     });
 
@@ -920,6 +928,74 @@ export class FixedWorktreeManager {
       beforeTaskRef,
       lease: validLease
     };
+  }
+
+  /**
+   * Records repository-relative file paths positively created/owned by the currently active,
+   * lease-fenced task attempt onto the Control-Plane slot lockfile (REAUDIT-F01-01).
+   * Only Control-Plane-recorded paths (or exact-file persisted `task.scope` entries) authorize
+   * automated deletion of untracked files inside wildcard directory scopes during rollback.
+   */
+  public async recordVerifiedTaskOwnedPaths(input: {
+    readonly slot: PrepareTaskWorktreeInput["slot"];
+    readonly paths: readonly string[];
+  }): Promise<readonly string[]> {
+    if (input.slot.slotId !== this.slotId) {
+      throw new WorktreeError(
+        "WT_INVALID_SLOT",
+        `Bound slot "${input.slot.slotId}" does not match manager slot "${this.slotId}".`,
+        { slotId: input.slot.slotId, taskId: input.slot.lease.taskId, attemptId: input.slot.lease.attemptId }
+      );
+    }
+
+    const validLease = await this.#leaseGuard.assertLeaseFencingValid(input.slot.lease);
+    const existingLock = this.#readLockFile();
+    if (
+      existingLock === null ||
+      existingLock.slotId !== this.slotId ||
+      existingLock.leaseId !== validLease.id ||
+      existingLock.holderId !== validLease.holderId ||
+      existingLock.fencingToken !== validLease.fencingToken ||
+      existingLock.taskId !== input.slot.lease.taskId ||
+      existingLock.attemptId !== input.slot.lease.attemptId ||
+      existingLock.preTaskCleanVerified !== true
+    ) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
+        `Cannot record task-owned paths for slot "${this.slotId}": Control-Plane slot lockfile is missing or does not match active fenced lease.`,
+        {
+          slotId: this.slotId,
+          worktreePath: this.worktreePath,
+          taskId: input.slot.lease.taskId,
+          attemptId: input.slot.lease.attemptId
+        }
+      );
+    }
+
+    const merged = new Map<string, string>();
+    const toKey = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+    for (const existing of existingLock.recordedTaskOwnedPaths ?? []) {
+      const norm = normalizeRepoRelativePath(existing);
+      merged.set(toKey(norm), norm);
+    }
+    for (const rawPath of input.paths) {
+      const norm = normalizeRepoRelativePath(rawPath);
+      if (isExcludedCacheOrSecretPath(norm)) {
+        throw new WorktreeError(
+          "WT_EXCLUDED_CACHE_PATH",
+          `Refusing to record protected/excluded path "${norm}" as task-owned rollback target.`,
+          { slotId: this.slotId, taskId: input.slot.lease.taskId, blockedPaths: [norm] }
+        );
+      }
+      merged.set(toKey(norm), norm);
+    }
+
+    const updatedPaths = [...merged.values()].sort();
+    this.#writeLockFile({
+      ...existingLock,
+      recordedTaskOwnedPaths: updatedPaths
+    });
+    return updatedPaths;
   }
 
   async #inspectHeadCommitForAttempt(params: {
@@ -1494,8 +1570,20 @@ export class FixedWorktreeManager {
     // Verify beforeTaskRef resolves to a valid commit in this worktree.
     await this.#gitOrThrow(["rev-parse", "--verify", `${beforeTaskRef}^{commit}`], this.worktreePath);
 
-    // Load persisted task scope (if available) and enforce strict F01 scope + provenance validation.
+    // Load persisted task scope (authoritative ceiling) and verify exact task/project/feature/spec identity.
     const taskRecord = await this.#repos.tasks.getTaskById(input.taskId);
+    if (
+      taskRecord === undefined ||
+      taskRecord.projectId !== input.projectId ||
+      taskRecord.featureRecordId !== input.featureRecordId ||
+      taskRecord.specRevisionId !== input.specRevisionId
+    ) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PRECONDITION_FAILED",
+        `Task "${input.taskId}" not found or does not match project/feature/specRevision identity for offline rollback.`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
     const slotLockFile = this.#readLockFile();
     const inventory = await validateRollbackInventoryScopeAndProvenance({
       git: this.#git,
@@ -1504,10 +1592,15 @@ export class FixedWorktreeManager {
       beforeTaskRef,
       taskId: input.taskId,
       attemptId: input.attemptId,
-      taskScope: taskRecord?.scope,
+      taskScope: taskRecord.scope,
       unityProjectRelativePath: this.#config.unityProjectRelativePath,
       ...(input.taskProvenance !== undefined ? { taskProvenance: input.taskProvenance } : {}),
-      slotLockFile
+      slotLockFile,
+      controlPlaneBinding: {
+        projectId: input.projectId,
+        featureRecordId: input.featureRecordId,
+        specRevisionId: input.specRevisionId
+      }
     });
 
     // Durably preserve & SHA-256 verify external diff + full untracked contents + manifest BEFORE any mutation!
@@ -2059,7 +2152,7 @@ export class FixedWorktreeManager {
       await this.#assertNoActiveGitProcesses("rollbackFailedTaskUnderFencedLease");
       await this.#gitOrThrow(["rev-parse", "--verify", `${beforeTaskRef}^{commit}`], this.worktreePath);
 
-      // Phase A.4 — Enforce strict F01 scope & ownership provenance on ALL tracked & untracked changes!
+      // Phase A.4 — Enforce strict F01 + REAUDIT-F01-01 scope & Control-Plane provenance on ALL tracked & untracked changes!
       const slotLockFile = this.#readLockFile();
       const inventory = await validateRollbackInventoryScopeAndProvenance({
         git: this.#git,
@@ -2071,7 +2164,15 @@ export class FixedWorktreeManager {
         taskScope: taskRecord.scope,
         unityProjectRelativePath: this.#config.unityProjectRelativePath,
         ...(input.taskProvenance !== undefined ? { taskProvenance: input.taskProvenance } : {}),
-        slotLockFile
+        slotLockFile,
+        controlPlaneBinding: {
+          projectId: input.slot.projectId,
+          featureRecordId: input.slot.featureRecordId,
+          specRevisionId: input.specRevisionId,
+          leaseId: input.slot.lease.leaseId,
+          holderId: input.slot.lease.holderId,
+          fencingToken: input.slot.lease.fencingToken
+        }
       });
 
       // Phase A.5 — Durably capture & SHA-256 verify external `.recovery-diffs/` lossless bundle BEFORE any mutation!

@@ -84,10 +84,12 @@ export {
 } from "./process-guard.js";
 
 export {
+  analyzeGitCommandWorktreeAttribution,
   extractExplicitAbsoluteGitTargetPaths,
   WindowsGitProcessDetector,
   WorktreeCheckoutInspector,
   worktreePathsEqual,
+  type GitCommandAttributionAnalysis,
   type WindowsGitProcessDetectorDeps
 } from "./checkout-inspector.js";
 
@@ -101,6 +103,13 @@ export {
   SupervisedGitProcessRunner,
   terminateOwnedProcessTree
 } from "./supervised-git-runner.js";
+
+export {
+  executeInWindowsJobObject,
+  WIN32_JOB_HOST_PS_SCRIPT,
+  type WindowsJobObjectExecInput,
+  type WindowsJobObjectExecResult
+} from "./win32-job-host.js";
 
 export {
   enumerateUntrackedRollbackCandidates,

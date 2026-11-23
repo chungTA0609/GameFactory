@@ -3,6 +3,11 @@ import { promisify } from "node:util";
 import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import { redactSecretsFromText } from "../config/secrets.js";
 import { WorktreeError } from "./errors.js";
+import {
+  executeInWindowsJobObject,
+  type WindowsJobObjectExecInput,
+  type WindowsJobObjectExecResult
+} from "./win32-job-host.js";
 import type {
   GitCommandRunner,
   GitExecResult,
@@ -43,29 +48,37 @@ function normalizeImageName(name: string | null | undefined): string | null {
 }
 
 /**
- * Compares two OS process identities to detect PID reuse before termination.
- * Returns `false` if creation timestamps diverge beyond tolerance or image names disagree.
+ * Strict fail-closed OS process identity comparison (REAUDIT-F02-01).
+ * Returns `true` ONLY when BOTH identities are present, PIDs match, BOTH OS `creationTimeMs`
+ * values are finite and within tolerance, AND BOTH normalized `imageName` values are non-empty
+ * and equal. Missing/null/partial identity ALWAYS fails closed (`false`)!
  */
 export function processIdentitiesMatch(
   expected: ProcessIdentity | null | undefined,
   actual: ProcessIdentity | null | undefined
 ): boolean {
   if (expected === null || expected === undefined || actual === null || actual === undefined) {
-    return true;
+    return false;
   }
-  if (expected.pid !== actual.pid) {
+  if (!Number.isInteger(expected.pid) || expected.pid <= 0 || expected.pid !== actual.pid) {
     return false;
   }
   if (
-    expected.creationTimeMs !== null &&
-    actual.creationTimeMs !== null &&
+    expected.creationTimeMs === null ||
+    actual.creationTimeMs === null ||
+    !Number.isFinite(expected.creationTimeMs) ||
+    !Number.isFinite(actual.creationTimeMs)
+  ) {
+    return false;
+  }
+  if (
     Math.abs(expected.creationTimeMs - actual.creationTimeMs) > PROCESS_CREATION_TIME_TOLERANCE_MS
   ) {
     return false;
   }
   const expName = normalizeImageName(expected.imageName);
   const actName = normalizeImageName(actual.imageName);
-  if (expName !== null && actName !== null && expName !== actName) {
+  if (expName === null || actName === null || expName !== actName) {
     return false;
   }
   return true;
@@ -213,7 +226,8 @@ export async function readLocalProcessIdentity(
       pid,
       parentPid: Number.isInteger(parsedPpid) ? parsedPpid : null,
       imageName,
-      creationTimeMs: Date.now()
+      // Never synthesize Node Date.now() as verified OS creation time (REAUDIT-F02-01).
+      creationTimeMs: null
     };
   } catch {
     return null;
@@ -489,10 +503,27 @@ export async function terminateOwnedProcessTree(
   }
 
   if (platform === "win32") {
+    // Fail closed if caller cannot supply verified OS identity (REAUDIT-F02-01):
+    // NEVER issue PID-targeted taskkill without verified (creationTimeMs + imageName)!
+    if (
+      expectedIdentity === null ||
+      expectedIdentity === undefined ||
+      expectedIdentity.creationTimeMs === null ||
+      !Number.isFinite(expectedIdentity.creationTimeMs) ||
+      normalizeImageName(expectedIdentity.imageName) === null
+    ) {
+      return {
+        requested: false,
+        ok: false,
+        identityMismatch: true,
+        detail: `Refusing PID-targeted Windows termination for PID ${pid}: missing verified OS process identity (creationTimeMs + imageName).`
+      };
+    }
+
     // 1. Inspect current process tree & validate root PID identity BEFORE issuing any kill!
     const snapshot = await inspectLocalProcessTree(
       pid,
-      expectedIdentity ?? null,
+      expectedIdentity,
       observedOwnedPids ?? new Map(),
       "win32",
       sourceEnv
@@ -603,7 +634,10 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
   readonly #gitExecutable: string;
   readonly #platform: NodeJS.Platform;
   readonly #sourceEnv: Readonly<Record<string, string | undefined>> | undefined;
-  readonly #usesCustomSpawn: boolean;
+  readonly #useWindowsJobObject: boolean;
+  readonly #executeInJobObject: (
+    input: WindowsJobObjectExecInput
+  ) => Promise<WindowsJobObjectExecResult>;
   readonly #usesCustomSinglePidProbeOnly: boolean;
   readonly #spawnProcess: (
     command: string,
@@ -638,9 +672,17 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
     this.#gitExecutable = deps.gitExecutable ?? "git";
     this.#platform = deps.platform ?? process.platform;
     this.#sourceEnv = deps.sourceEnv;
-    this.#usesCustomSpawn = deps.spawnProcess !== undefined;
     this.#usesCustomSinglePidProbeOnly =
       deps.isPidAlive !== undefined && deps.inspectProcessTree === undefined;
+    this.#useWindowsJobObject =
+      deps.executeInJobObject !== undefined ||
+      (this.#platform === "win32" &&
+        deps.spawnProcess === undefined &&
+        deps.terminateProcessTree === undefined &&
+        deps.isPidAlive === undefined &&
+        deps.inspectProcessTree === undefined &&
+        deps.readProcessIdentity === undefined);
+    this.#executeInJobObject = deps.executeInJobObject ?? executeInWindowsJobObject;
 
     this.#spawnProcess =
       deps.spawnProcess ??
@@ -697,16 +739,10 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
               this.#sourceEnv
             ));
 
+    // NEVER synthesize Node Date.now() as verified OS process identity (REAUDIT-F02-01).
     this.#readProcessIdentity =
       deps.readProcessIdentity ??
-      (this.#usesCustomSpawn || this.#usesCustomSinglePidProbeOnly
-        ? async (pid) => ({
-            pid,
-            parentPid: process.pid,
-            imageName: isGitBinaryExecutable(this.#gitExecutable) ? "git.exe" : this.#gitExecutable,
-            creationTimeMs: Date.now()
-          })
-        : (pid) => readLocalProcessIdentity(pid, this.#platform, this.#sourceEnv));
+      ((pid) => readLocalProcessIdentity(pid, this.#platform, this.#sourceEnv));
 
     this.#sleep = deps.sleep ?? defaultSleep;
   }
@@ -840,6 +876,170 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
       platform: this.#platform
     });
 
+    // Primary Windows path (REAUDIT-F02-02): execute strictly inside a Win32 Kernel Job Object
+    // (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, no breakaway, CREATE_SUSPENDED + AssignProcessToJobObject
+    // before ResumeThread). Fails closed if containment cannot be established or ANY descendant survives!
+    if (this.#useWindowsJobObject) {
+      const effectiveArgs =
+        isGitBinaryExecutable(this.#gitExecutable) && input.args[0] !== "-C"
+          ? ["-C", input.cwd, ...input.args]
+          : [...input.args];
+      const jobRes = await this.#executeInJobObject({
+        executable: this.#gitExecutable,
+        args: effectiveArgs,
+        cwd: input.cwd,
+        env: sanitizedEnv,
+        timeoutMs,
+        killVerifyTimeoutMs,
+        leaseCheckIntervalMs,
+        ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
+        ...(input.verifyLeaseStillValid !== undefined
+          ? { verifyLeaseStillValid: input.verifyLeaseStillValid }
+          : {}),
+        ...(input.onProcessSpawned !== undefined
+          ? { onProcessSpawned: input.onProcessSpawned }
+          : {}),
+        ...(this.#sourceEnv !== undefined ? { sourceEnv: this.#sourceEnv } : {})
+      });
+
+      if (!jobRes.ok || !jobRes.kernelContainmentUsed) {
+        return {
+          outcome: "spawn_error",
+          exitCode: jobRes.exitCode,
+          signal: null,
+          stdout: jobRes.stdout,
+          stderr: jobRes.stderr,
+          childPid: jobRes.childPid,
+          processIdentity: jobRes.processIdentity,
+          survivingDescendantPids: jobRes.survivingDescendantPids,
+          identityMismatchDetected: false,
+          kernelContainmentUsed: jobRes.kernelContainmentUsed,
+          terminationRequested: jobRes.terminationRequested,
+          pidExitConfirmed: false,
+          uncertain: true,
+          durationMs: jobRes.durationMs,
+          reason: `Windows Kernel Job Object containment failed (${jobRes.stage || "unknown"}): ${jobRes.errorMessage || "unable to guarantee process containment"}`
+        };
+      }
+
+      if (jobRes.interruptReason !== null) {
+        if (!jobRes.jobEmptyConfirmed) {
+          return {
+            outcome: "pid_still_alive",
+            exitCode: jobRes.exitCode,
+            signal: null,
+            stdout: jobRes.stdout,
+            stderr: jobRes.stderr,
+            childPid: jobRes.childPid,
+            processIdentity: jobRes.processIdentity,
+            survivingDescendantPids: jobRes.survivingDescendantPids,
+            identityMismatchDetected: false,
+            kernelContainmentUsed: true,
+            terminationRequested: true,
+            pidExitConfirmed: false,
+            uncertain: true,
+            durationMs: jobRes.durationMs,
+            reason: `${jobRes.interruptDetail}; Windows Job Object did not confirm empty process list after TerminateJobObject.`
+          };
+        }
+        return {
+          outcome: jobRes.interruptReason,
+          exitCode: jobRes.exitCode,
+          signal: null,
+          stdout: jobRes.stdout,
+          stderr: jobRes.stderr,
+          childPid: jobRes.childPid,
+          processIdentity: jobRes.processIdentity,
+          survivingDescendantPids: [],
+          identityMismatchDetected: false,
+          kernelContainmentUsed: true,
+          terminationRequested: true,
+          pidExitConfirmed: true,
+          uncertain: true,
+          durationMs: jobRes.durationMs,
+          reason: `${jobRes.interruptDetail}; Windows Job Object terminated and verified zero remaining processes.`
+        };
+      }
+
+      if (jobRes.descendantsSurvivedParentExit) {
+        return {
+          outcome: "pid_still_alive",
+          exitCode: jobRes.exitCode,
+          signal: null,
+          stdout: jobRes.stdout,
+          stderr: jobRes.stderr,
+          childPid: jobRes.childPid,
+          processIdentity: jobRes.processIdentity,
+          survivingDescendantPids: jobRes.survivingDescendantPids,
+          identityMismatchDetected: false,
+          kernelContainmentUsed: true,
+          terminationRequested: true,
+          pidExitConfirmed: false,
+          uncertain: true,
+          durationMs: jobRes.durationMs,
+          reason: `Descendant process(es) (${jobRes.survivingDescendantPids.join(", ")}) survived parent exit inside Windows Job Object; TerminateJobObject invoked and rollback fails closed.`
+        };
+      }
+
+      if (!jobRes.jobEmptyConfirmed) {
+        return {
+          outcome: "pid_state_unknown",
+          exitCode: jobRes.exitCode,
+          signal: null,
+          stdout: jobRes.stdout,
+          stderr: jobRes.stderr,
+          childPid: jobRes.childPid,
+          processIdentity: jobRes.processIdentity,
+          survivingDescendantPids: jobRes.survivingDescendantPids,
+          identityMismatchDetected: false,
+          kernelContainmentUsed: true,
+          terminationRequested: jobRes.terminationRequested,
+          pidExitConfirmed: false,
+          uncertain: true,
+          durationMs: jobRes.durationMs,
+          reason: `Unable to confirm empty Windows Job Object process list after exit (${jobRes.errorMessage || "query failed"}).`
+        };
+      }
+
+      if (jobRes.exitCode === 0) {
+        return {
+          outcome: "completed",
+          exitCode: 0,
+          signal: null,
+          stdout: jobRes.stdout,
+          stderr: jobRes.stderr,
+          childPid: jobRes.childPid,
+          processIdentity: jobRes.processIdentity,
+          survivingDescendantPids: [],
+          identityMismatchDetected: false,
+          kernelContainmentUsed: true,
+          terminationRequested: false,
+          pidExitConfirmed: true,
+          uncertain: false,
+          durationMs: jobRes.durationMs,
+          reason: `git ${input.args.join(" ")} completed cleanly (exit 0) inside Windows Kernel Job Object with verified empty process list.`
+        };
+      }
+
+      return {
+        outcome: "nonzero_exit",
+        exitCode: jobRes.exitCode,
+        signal: null,
+        stdout: jobRes.stdout,
+        stderr: jobRes.stderr,
+        childPid: jobRes.childPid,
+        processIdentity: jobRes.processIdentity,
+        survivingDescendantPids: [],
+        identityMismatchDetected: false,
+        kernelContainmentUsed: true,
+        terminationRequested: false,
+        pidExitConfirmed: true,
+        uncertain: false,
+        durationMs: jobRes.durationMs,
+        reason: `git ${input.args.join(" ")} exited with code ${String(jobRes.exitCode)} inside Windows Kernel Job Object: ${redactSecretsFromText(jobRes.stderr.trim() || jobRes.stdout.trim())}`
+      };
+    }
+
     let child: ChildProcess;
     try {
       child = this.#spawnProcess(this.#gitExecutable, input.args, {
@@ -867,23 +1067,11 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
 
     const childPid = typeof child.pid === "number" && child.pid > 0 ? child.pid : null;
     const observedOwnedPids = new Map<number, ProcessIdentity>();
-    let rootIdentity: ProcessIdentity | null =
-      childPid !== null
-        ? {
-            pid: childPid,
-            parentPid: process.pid,
-            imageName: isGitBinaryExecutable(this.#gitExecutable)
-              ? this.#platform === "win32"
-                ? "git.exe"
-                : "git"
-              : null,
-            creationTimeMs: startedAtMs
-          }
-        : null;
+    // NEVER synthesize Node startedAtMs/Date.now() as verified OS process identity (REAUDIT-F02-01)!
+    let rootIdentity: ProcessIdentity | null = null;
 
     let identityReadPromise: Promise<void> = Promise.resolve();
     if (childPid !== null) {
-      observedOwnedPids.set(childPid, rootIdentity!);
       identityReadPromise = this.#readProcessIdentity(childPid)
         .then((id) => {
           if (id !== null) {
@@ -892,7 +1080,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
           }
         })
         .catch(() => {
-          // Keep spawn-timestamp baseline identity if process exited before read completed.
+          rootIdentity = null;
         });
       try {
         input.onProcessSpawned?.(childPid);

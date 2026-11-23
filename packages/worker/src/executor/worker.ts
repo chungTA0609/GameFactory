@@ -186,12 +186,16 @@ export class StatelessCodeSceneWorker {
 
     const makeResult = (params: {
       readonly status: StatelessWorkerRunResult["status"];
-      readonly finalTaskState: TaskState;
+      readonly finalTaskState: TaskState | null;
+      readonly finalTaskStateConfirmed?: boolean;
       readonly summary: string;
       readonly errorCode: WorkerExecutorErrorCode | string | null;
     }): StatelessWorkerRunResult => ({
       status: params.status,
       finalTaskState: params.finalTaskState,
+      ...(params.finalTaskStateConfirmed !== undefined
+        ? { finalTaskStateConfirmed: params.finalTaskStateConfirmed }
+        : {}),
       summary: params.summary,
       errorCode: params.errorCode,
       metadata: buildMetadata(),
@@ -408,6 +412,16 @@ export class StatelessCodeSceneWorker {
         beforeTaskRef !== null &&
         typeof this.#deps.worktreeManager.rollbackFailedTaskUnderFencedLease === "function"
       ) {
+        // REAUDIT-F03-01: keep uncommitted Phase C resolution strictly isolated inside this local
+        // holder so outer `retryResolution` and `activeTaskState` are NEVER mutated until Phase C
+        // commits (`rollbackOutcome.status === "rolled_back_clean"`).
+        const phaseCState: {
+          pendingInTx: HandleFailedAttemptResult | null;
+          committedFallback: HandleFailedAttemptResult | null;
+        } = {
+          pendingInTx: null,
+          committedFallback: null
+        };
         let rollbackOutcome;
         try {
           rollbackOutcome = await this.#deps.worktreeManager.rollbackFailedTaskUnderFencedLease({
@@ -483,7 +497,8 @@ export class StatelessCodeSceneWorker {
                   },
                   tx
                 );
-                retryResolution = {
+                // Stage ONLY in local uncommitted holder; do NOT touch outer retryResolution/activeTaskState!
+                phaseCState.pendingInTx = {
                   ...inTxResolved,
                   workflowResult: {
                     decision: inTxResolved.workflowResult.decision,
@@ -506,7 +521,6 @@ export class StatelessCodeSceneWorker {
                     }
                   }
                 };
-                activeTaskState = inTxResolved.workflowResult.task.currentState;
                 return {
                   finalTaskState: inTxResolved.workflowResult.task.currentState,
                   canRetry: inTxResolved.workflowResult.decision.canRetry,
@@ -514,7 +528,9 @@ export class StatelessCodeSceneWorker {
                 };
               }
 
+              // Standalone committed non-tx resolution (used when rollback failed before Phase C).
               const resolved = await runResolution(rollbackClean, rollbackReason);
+              phaseCState.committedFallback = resolved;
               return {
                 finalTaskState: resolved.workflowResult.task.currentState,
                 canRetry: resolved.workflowResult.decision.canRetry
@@ -522,18 +538,39 @@ export class StatelessCodeSceneWorker {
             }
           });
         } catch (rollbackError) {
+          // Discard any uncommitted Phase C resolution!
+          phaseCState.pendingInTx = null;
           const rollbackMsg = sanitizeErrorText(rollbackError, input.knownSecrets);
           await blockLeasesForRecovery(`Fenced rollback threw error: ${rollbackMsg}`);
-          if (retryResolution === null) {
+          let observedFinalState: TaskState | null = null;
+          let observedStateConfirmed = false;
+          if (phaseCState.committedFallback === null) {
             try {
-              await runResolution(false, rollbackMsg);
+              const resolvedBlocked = await runResolution(false, rollbackMsg);
+              phaseCState.committedFallback = resolvedBlocked;
+              observedFinalState = resolvedBlocked.workflowResult.task.currentState;
+              observedStateConfirmed = true;
             } catch {
-              // Preserve fail-closed blocked outcome even if secondary DB resolution fails.
+              retryResolution = null;
+              try {
+                const dbTask = await this.#deps.repos.tasks.getTaskById(task.id);
+                if (dbTask !== undefined) {
+                  observedFinalState = dbTask.currentState;
+                  observedStateConfirmed = true;
+                }
+              } catch {
+                observedFinalState = null;
+                observedStateConfirmed = false;
+              }
             }
+          } else {
+            observedFinalState = phaseCState.committedFallback.workflowResult.task.currentState;
+            observedStateConfirmed = true;
           }
           return makeResult({
             status: "BLOCKED",
-            finalTaskState: activeTaskState,
+            finalTaskState: observedFinalState,
+            finalTaskStateConfirmed: observedStateConfirmed,
             summary: `${sanitizedReason} -> Rollback failed (${rollbackMsg}); lease retained as recovery_blocked.`,
             errorCode: params.errorCode
           });
@@ -543,11 +580,19 @@ export class StatelessCodeSceneWorker {
         if (rollbackOutcome.status === "rolled_back_clean") {
           leaseReleased = rollbackOutcome.leasesReleased;
           leaseRetainedForRecovery = false;
-          const resolvedTaskState: TaskState =
-            retryResolution?.workflowResult.task.currentState ??
+          // Phase C committed cleanly: promote pending in-tx resolution!
+          if (phaseCState.pendingInTx !== null) {
+            retryResolution = phaseCState.pendingInTx;
+          } else if (phaseCState.committedFallback !== null) {
+            retryResolution = phaseCState.committedFallback;
+          }
+          const resolvedTaskState: TaskState | null =
             rollbackOutcome.finalTaskState ??
+            retryResolution?.workflowResult.task.currentState ??
             activeTaskState;
-          activeTaskState = resolvedTaskState;
+          if (resolvedTaskState !== null) {
+            activeTaskState = resolvedTaskState;
+          }
           const canRetry =
             retryResolution !== null &&
             retryResolution.workflowResult.decision.canRetry &&
@@ -555,18 +600,26 @@ export class StatelessCodeSceneWorker {
           return makeResult({
             status: canRetry ? "RETRY_SCHEDULED" : "BLOCKED",
             finalTaskState: resolvedTaskState,
+            finalTaskStateConfirmed: resolvedTaskState !== null,
             summary: `${sanitizedReason} -> ${retryResolution?.workflowResult.decision.reason ?? rollbackOutcome.reason}`,
             errorCode: params.errorCode
           });
         }
 
         // Uncertain or unconfirmed rollback (`recovery_blocked` or `recovery_unconfirmed`):
-        // NEVER release leases and NEVER schedule retry!
+        // NEVER release leases, NEVER schedule retry, and NEVER leak uncommitted Phase C `Ready` state!
+        phaseCState.pendingInTx = null;
+        retryResolution = phaseCState.committedFallback;
         leaseReleased = false;
         leaseRetainedForRecovery = true;
+        const truthfulFinalState: TaskState | null = rollbackOutcome.finalTaskState;
+        if (truthfulFinalState !== null) {
+          activeTaskState = truthfulFinalState;
+        }
         return makeResult({
           status: "BLOCKED",
-          finalTaskState: rollbackOutcome.finalTaskState ?? activeTaskState,
+          finalTaskState: truthfulFinalState,
+          finalTaskStateConfirmed: truthfulFinalState !== null,
           summary: `${sanitizedReason} -> Rollback ${rollbackOutcome.status} (${rollbackOutcome.reason}); protected lease(s) not released.`,
           errorCode: rollbackOutcome.errorCode ?? params.errorCode
         });

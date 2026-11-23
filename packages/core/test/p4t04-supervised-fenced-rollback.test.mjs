@@ -110,7 +110,10 @@ function createFakeChild(pid = 424242) {
   return child;
 }
 
-function createMockRollbackRuntime({ initialTaskState = "Failed" } = {}) {
+function createMockRollbackRuntime({
+  initialTaskState = "Failed",
+  taskScope = ["Assets/Scripts/Player.cs"]
+} = {}) {
   let leases = [];
   let auditEvents = [];
   let nextLeaseSeq = 1;
@@ -126,7 +129,10 @@ function createMockRollbackRuntime({ initialTaskState = "Failed" } = {}) {
       const snapAudits = auditEvents.map((e) => ({ ...e }));
       try {
         return await fn({
-          async query() {
+          async query(sql) {
+            if (/^UPDATE task_(runs|attempts)\b/i.test(sql.trim())) {
+              return { rowCount: 1, rows: [{ id: "updated-row" }] };
+            }
             return { rowCount: 0, rows: [] };
           }
         });
@@ -153,7 +159,7 @@ function createMockRollbackRuntime({ initialTaskState = "Failed" } = {}) {
           kind: "code_scene",
           complexity: "core_complex",
           handler: "codex",
-          scope: ["Assets/Scripts/Player.cs"],
+          scope: [...taskScope],
           acceptance: ["Compiles"],
           outputs: null,
           maxTokens: 4000,
@@ -510,7 +516,10 @@ test("P4-T04 (A2): SupervisedGitProcessRunner AbortSignal, mid-Git lease expiry,
 test("P4-T04 (B1): Clean fenced rollback blocks competing scheduler during cleanup, preserves Library/ + external evidence, resolves task before releasing leases, and duplicate recovery is idempotent (Scenarios 10, 11, 18, 24, 25)", async () => {
   const sandbox = createIsolatedGitSandbox();
   try {
-    const rt = createMockRollbackRuntime({ initialTaskState: "Failed" });
+    const rt = createMockRollbackRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/Player.cs", "Assets/Scripts/TempBroken.cs"]
+    });
     const leaseManager = new ResourceLeaseManager(rt.db, rt.repos, { defaultGlobalMaxConcurrency: 1 });
     const manager = new FixedWorktreeManager(
       { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
@@ -526,10 +535,6 @@ test("P4-T04 (B1): Clean fenced rollback blocks competing scheduler during clean
         gitProcessDetector: IDLE_GIT_DETECTOR
       }
     );
-
-    // Dirty tracked + untracked files in isolated slot-1
-    writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// broken edit\n", "utf8");
-    writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "TempBroken.cs"), "// untracked\n", "utf8");
 
     const slotLease = await leaseManager.acquireSlotLease({
       projectId: PROJECT_ID,
@@ -561,6 +566,18 @@ test("P4-T04 (B1): Clean fenced rollback blocks competing scheduler during clean
       branchLease: toResourceLeaseToken(branchLease)
     };
 
+    // Establish authentic Control-Plane pre-task baseline lockfile before dirtying the slot.
+    await manager.prepareTaskOnFeatureBranch({
+      slot: slotBinding,
+      featureId: "market-stall",
+      taskRunId: "run-1",
+      actor: "worker"
+    });
+
+    // Dirty tracked + exact-scope untracked files in isolated slot-1
+    writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// broken edit\n", "utf8");
+    writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "TempBroken.cs"), "// untracked\n", "utf8");
+
     let competingErrorCode = null;
     let leaseStillActiveAtResolve = false;
 
@@ -575,10 +592,6 @@ test("P4-T04 (B1): Clean fenced rollback blocks competing scheduler during clean
       beforeTaskRef: sandbox.beforeRef,
       actor: "worker",
       confirmNoUserChanges: true,
-      taskProvenance: {
-        authorizedScope: ["Assets/Scripts/**"],
-        cleanBeforeTaskStart: true
-      },
       hooks: {
         async beforeReset() {
           // Scenario 11: Competing scheduler attempting to claim slot-1 during cleanup gets SCH_SLOT_CONFLICT (slots_busy)!
@@ -774,9 +787,11 @@ test("P4-T04 (B2): Lease expiry BEFORE cleanup, DURING git reset --hard, and BET
 
     // Scenario 14: Lease expires BETWEEN `git reset` and `git clean` -> `git clean` MUST NOT launch!
     {
-      writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// dirty before clean\n", "utf8");
-      writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Untracked.cs"), "// untracked\n", "utf8");
-      const rt = createMockRollbackRuntime({ initialTaskState: "Failed" });
+      runGit(sandbox.slot1Path, ["reset", "--hard", sandbox.beforeRef]);
+      const rt = createMockRollbackRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/Player.cs", "Assets/Scripts/Untracked.cs"]
+      });
       const leaseManager = new ResourceLeaseManager(rt.db, rt.repos);
       const manager = new FixedWorktreeManager(
         { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
@@ -785,15 +800,26 @@ test("P4-T04 (B2): Lease expiry BEFORE cleanup, DURING git reset --hard, and BET
       const slotLease = await leaseManager.acquireSlotLease({
         projectId: PROJECT_ID, slotId: "slot-1", holderId: "w3", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w3"
       });
+      const slotBinding3 = {
+        projectId: PROJECT_ID,
+        featureRecordId: FEATURE_ID,
+        gitBranch: "feat/market-stall",
+        slotId: "slot-1",
+        lease: toLeaseClaimToken(slotLease)
+      };
+      await manager.prepareTaskOnFeatureBranch({
+        slot: slotBinding3,
+        featureId: "market-stall",
+        taskRunId: "run-1",
+        actor: "w3"
+      });
+      writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// dirty before clean\n", "utf8");
+      writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Untracked.cs"), "// untracked\n", "utf8");
       const res = await manager.rollbackFailedTaskUnderFencedLease({
-        slot: { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/market-stall", slotId: "slot-1", lease: toLeaseClaimToken(slotLease) },
+        slot: slotBinding3,
         specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
         taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
         actor: "w3", confirmNoUserChanges: true,
-        taskProvenance: {
-          authorizedScope: ["Assets/Scripts/**"],
-          cleanBeforeTaskStart: true
-        },
         hooks: {
           async betweenResetAndClean() {
             rt.expireLease(slotLease.id);

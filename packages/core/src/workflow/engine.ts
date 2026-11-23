@@ -133,6 +133,242 @@ export class WorkflowEngine {
   }
 
   /**
+   * Single-pass canonical governance lock + immutable spec approval evaluation (REAUDIT-F03-02).
+   * Acquires `FOR SHARE` row locks strictly ONCE in ascending order:
+   * `T2 (features) -> T3 (spec_revisions) -> T4a (spec_approvals) [-> T4b]`,
+   * then evaluates all approval/rejection/supersession invariants without EVER re-locking T2..T4a!
+   */
+  async #lockAndEvaluateSpecRevisionApproval(
+    specRevisionId: string,
+    expectedSpecRevision: string,
+    expectedSnapshotHash: string,
+    executor: SqlExecutor,
+    options?: {
+      readonly expectedProjectId?: string;
+      readonly expectedFeatureRecordId?: string;
+      readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+    }
+  ): Promise<
+    | { readonly approved: true; readonly approval: SpecApprovalRecord }
+    | { readonly approved: false; readonly error: WorkflowError }
+  > {
+    let inputValidationError: WorkflowError | null = null;
+    try {
+      assertImmutableRevisionValue(expectedSpecRevision, specRevisionId);
+    } catch (err) {
+      inputValidationError =
+        err instanceof WorkflowError
+          ? err
+          : new WorkflowError(
+              "WF_STALE_SPEC_REVISION",
+              err instanceof Error ? err.message : String(err),
+              { specRevisionId, specRevision: expectedSpecRevision }
+            );
+    }
+
+    const normalizedHash = expectedSnapshotHash.trim();
+    if (inputValidationError === null && !/^[a-f0-9]{64}$/.test(normalizedHash)) {
+      inputValidationError = new WorkflowError(
+        "WF_SPEC_HASH_MISMATCH",
+        `Invalid snapshot hash "${expectedSnapshotHash}"; expected 64-character lowercase SHA-256 hex digest.`,
+        { specRevisionId, specRevision: expectedSpecRevision, expectedSnapshotHash }
+      );
+    }
+
+    // Lock governance hierarchy ONCE strictly in T2 -> T3 -> T4a [-> T4b] ascending order.
+    await executor.query(
+      `
+      SELECT f.id
+      FROM features f
+      JOIN spec_revisions sr ON sr.feature_record_id = f.id
+      WHERE sr.id = $1
+      FOR SHARE OF f
+      `,
+      [specRevisionId]
+    );
+
+    await executor.query("SELECT id FROM spec_revisions WHERE id = $1 FOR SHARE", [specRevisionId]);
+
+    const revision = await this.#repos.specRevisions.getSpecRevisionById(specRevisionId, executor);
+
+    await executor.query(
+      "SELECT id FROM spec_approvals WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
+      [specRevisionId]
+    );
+
+    if (options?.tier4bLockHook !== undefined && revision !== undefined) {
+      await options.tier4bLockHook(executor, {
+        projectId: revision.projectId,
+        featureRecordId: revision.featureRecordId,
+        specRevisionId,
+        lockMode: "FOR SHARE"
+      });
+    }
+
+    if (inputValidationError !== null) {
+      return { approved: false, error: inputValidationError };
+    }
+
+    if (revision === undefined) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_ENTITY_NOT_FOUND",
+          `Spec revision "${specRevisionId}" does not exist.`,
+          { specRevisionId }
+        )
+      };
+    }
+
+    if (
+      (options?.expectedProjectId !== undefined &&
+        revision.projectId !== options.expectedProjectId) ||
+      (options?.expectedFeatureRecordId !== undefined &&
+        revision.featureRecordId !== options.expectedFeatureRecordId)
+    ) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_SPEC_FEATURE_MISMATCH",
+          `Spec revision "${revision.specRevision}" (${revision.id}) does not belong to requested project/feature.`,
+          {
+            ...(options?.expectedProjectId !== undefined
+              ? { projectId: options.expectedProjectId }
+              : {}),
+            ...(options?.expectedFeatureRecordId !== undefined
+              ? { featureRecordId: options.expectedFeatureRecordId }
+              : {}),
+            specRevisionId,
+            specRevision: revision.specRevision
+          }
+        )
+      };
+    }
+
+    const feature = await this.#repos.projects.getFeatureById(revision.featureRecordId, executor);
+    if (feature === undefined || feature.projectId !== revision.projectId) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_ENTITY_NOT_FOUND",
+          `Owning feature "${revision.featureRecordId}" for spec revision "${specRevisionId}" does not exist.`,
+          { featureRecordId: revision.featureRecordId, specRevisionId }
+        )
+      };
+    }
+
+    if (revision.specRevision !== expectedSpecRevision) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_STALE_SPEC_REVISION",
+          `Spec revision mismatch: expected "${expectedSpecRevision}", found "${revision.specRevision}".`,
+          { specRevisionId, specRevision: revision.specRevision }
+        )
+      };
+    }
+
+    if (revision.snapshotHash !== normalizedHash) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_SPEC_HASH_MISMATCH",
+          `Spec revision snapshot hash mismatch for "${revision.specRevision}": expected "${normalizedHash}", authoritative hash is "${revision.snapshotHash}".`,
+          {
+            specRevisionId,
+            specRevision: revision.specRevision,
+            expectedSnapshotHash: normalizedHash,
+            actualSnapshotHash: revision.snapshotHash
+          }
+        )
+      };
+    }
+
+    const decisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
+      specRevisionId,
+      executor
+    );
+
+    const rejected = decisions.find((d) => d.decision === "rejected");
+    if (rejected !== undefined) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_SPEC_REVISION_REJECTED",
+          `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) was REJECTED by "${rejected.actor}" (${rejected.note ?? "no reason"}); production is blocked.`,
+          {
+            projectId: revision.projectId,
+            featureRecordId: revision.featureRecordId,
+            specRevisionId,
+            specRevision: revision.specRevision,
+            existingDecision: "rejected"
+          }
+        )
+      };
+    }
+
+    const approval = decisions.find((d) => d.decision === "approved");
+    if (
+      approval === undefined ||
+      approval.decision !== "approved" ||
+      approval.projectId !== revision.projectId ||
+      approval.featureRecordId !== revision.featureRecordId ||
+      approval.specRevision !== revision.specRevision ||
+      approval.snapshotHash !== revision.snapshotHash
+    ) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_SPEC_APPROVAL_REQUIRED",
+          `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) has not been approved by a human; production cannot start.`,
+          {
+            projectId: revision.projectId,
+            featureRecordId: revision.featureRecordId,
+            specRevisionId,
+            specRevision: revision.specRevision
+          }
+        )
+      };
+    }
+
+    if (feature.activeSpecRevisionId === null) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_STALE_SPEC_REVISION",
+          `Spec revision "${revision.specRevision}" (${revision.id}) has an approval record, but feature "${feature.featureId}" (${feature.id}) has no active spec revision (activeSpecRevisionId is null); unactivated revisions cannot execute.`,
+          {
+            projectId: revision.projectId,
+            featureId: feature.featureId,
+            featureRecordId: revision.featureRecordId,
+            specRevisionId,
+            specRevision: revision.specRevision
+          }
+        )
+      };
+    }
+
+    if (feature.activeSpecRevisionId !== revision.id) {
+      return {
+        approved: false,
+        error: new WorkflowError(
+          "WF_SPEC_REVISION_SUPERSEDED",
+          `Spec revision "${revision.specRevision}" (${revision.id}) has been superseded by active approved revision "${feature.activeSpecRevisionId}"; tasks on superseded revisions cannot execute.`,
+          {
+            projectId: revision.projectId,
+            featureRecordId: revision.featureRecordId,
+            specRevisionId,
+            specRevision: revision.specRevision,
+            activeSpecRevisionId: feature.activeSpecRevisionId
+          }
+        )
+      };
+    }
+
+    return { approved: true, approval };
+  }
+
+  /**
    * Independent human spec-approval guard: verifies that the exact immutable
    * (spec_revision_id, spec_revision, snapshot_hash) has a valid human 'approved'
    * record in spec_approvals, has NO 'rejected' record, belongs to the expected
@@ -153,175 +389,17 @@ export class WorkflowEngine {
       readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
     }
   ): Promise<SpecApprovalRecord> {
-    assertImmutableRevisionValue(expectedSpecRevision, specRevisionId);
-
-    const normalizedHash = expectedSnapshotHash.trim();
-    if (!/^[a-f0-9]{64}$/.test(normalizedHash)) {
-      throw new WorkflowError(
-        "WF_SPEC_HASH_MISMATCH",
-        `Invalid snapshot hash "${expectedSnapshotHash}"; expected 64-character lowercase SHA-256 hex digest.`,
-        { specRevisionId, specRevision: expectedSpecRevision, expectedSnapshotHash }
-      );
-    }
-
-    // Lock owning feature row FIRST (`FOR SHARE`), matching `features -> spec_revisions -> spec_approvals -> tasks`
-    // lock order used by SpecRevisionGovernanceService to guarantee deadlock-free concurrency.
-    await executor.query(
-      `
-      SELECT f.id
-      FROM features f
-      JOIN spec_revisions sr ON sr.feature_record_id = f.id
-      WHERE sr.id = $1
-      FOR SHARE OF f
-      `,
-      [specRevisionId]
-    );
-
-    await executor.query("SELECT id FROM spec_revisions WHERE id = $1 FOR SHARE", [specRevisionId]);
-
-    const revision = await this.#repos.specRevisions.getSpecRevisionById(specRevisionId, executor);
-    if (revision === undefined) {
-      throw new WorkflowError(
-        "WF_ENTITY_NOT_FOUND",
-        `Spec revision "${specRevisionId}" does not exist.`,
-        { specRevisionId }
-      );
-    }
-
-    if (
-      (options?.expectedProjectId !== undefined &&
-        revision.projectId !== options.expectedProjectId) ||
-      (options?.expectedFeatureRecordId !== undefined &&
-        revision.featureRecordId !== options.expectedFeatureRecordId)
-    ) {
-      throw new WorkflowError(
-        "WF_SPEC_FEATURE_MISMATCH",
-        `Spec revision "${revision.specRevision}" (${revision.id}) does not belong to requested project/feature.`,
-        {
-          ...(options?.expectedProjectId !== undefined
-            ? { projectId: options.expectedProjectId }
-            : {}),
-          ...(options?.expectedFeatureRecordId !== undefined
-            ? { featureRecordId: options.expectedFeatureRecordId }
-            : {}),
-          specRevisionId,
-          specRevision: revision.specRevision
-        }
-      );
-    }
-
-    const feature = await this.#repos.projects.getFeatureById(revision.featureRecordId, executor);
-    if (feature === undefined || feature.projectId !== revision.projectId) {
-      throw new WorkflowError(
-        "WF_ENTITY_NOT_FOUND",
-        `Owning feature "${revision.featureRecordId}" for spec revision "${specRevisionId}" does not exist.`,
-        { featureRecordId: revision.featureRecordId, specRevisionId }
-      );
-    }
-
-    if (revision.specRevision !== expectedSpecRevision) {
-      throw new WorkflowError(
-        "WF_STALE_SPEC_REVISION",
-        `Spec revision mismatch: expected "${expectedSpecRevision}", found "${revision.specRevision}".`,
-        { specRevisionId, specRevision: revision.specRevision }
-      );
-    }
-
-    if (revision.snapshotHash !== normalizedHash) {
-      throw new WorkflowError(
-        "WF_SPEC_HASH_MISMATCH",
-        `Spec revision snapshot hash mismatch for "${revision.specRevision}": expected "${normalizedHash}", authoritative hash is "${revision.snapshotHash}".`,
-        {
-          specRevisionId,
-          specRevision: revision.specRevision,
-          expectedSnapshotHash: normalizedHash,
-          actualSnapshotHash: revision.snapshotHash
-        }
-      );
-    }
-
-    await executor.query(
-      "SELECT id FROM spec_approvals WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
-      [specRevisionId]
-    );
-    if (options?.tier4bLockHook !== undefined) {
-      await options.tier4bLockHook(executor, {
-        projectId: revision.projectId,
-        featureRecordId: revision.featureRecordId,
-        specRevisionId,
-        lockMode: "FOR SHARE"
-      });
-    }
-    const decisions = await this.#repos.specRevisions.listSpecDecisionsByRevision(
+    const evaluation = await this.#lockAndEvaluateSpecRevisionApproval(
       specRevisionId,
-      executor
+      expectedSpecRevision,
+      expectedSnapshotHash,
+      executor,
+      options
     );
-
-    const rejected = decisions.find((d) => d.decision === "rejected");
-    if (rejected !== undefined) {
-      throw new WorkflowError(
-        "WF_SPEC_REVISION_REJECTED",
-        `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) was REJECTED by "${rejected.actor}" (${rejected.note ?? "no reason"}); production is blocked.`,
-        {
-          projectId: revision.projectId,
-          featureRecordId: revision.featureRecordId,
-          specRevisionId,
-          specRevision: revision.specRevision,
-          existingDecision: "rejected"
-        }
-      );
+    if (!evaluation.approved) {
+      throw evaluation.error;
     }
-
-    const approval = decisions.find((d) => d.decision === "approved");
-    if (
-      approval === undefined ||
-      approval.decision !== "approved" ||
-      approval.projectId !== revision.projectId ||
-      approval.featureRecordId !== revision.featureRecordId ||
-      approval.specRevision !== revision.specRevision ||
-      approval.snapshotHash !== revision.snapshotHash
-    ) {
-      throw new WorkflowError(
-        "WF_SPEC_APPROVAL_REQUIRED",
-        `Immutable spec revision "${revision.specRevision}" (${revision.snapshotHash}) has not been approved by a human; production cannot start.`,
-        {
-          projectId: revision.projectId,
-          featureRecordId: revision.featureRecordId,
-          specRevisionId,
-          specRevision: revision.specRevision
-        }
-      );
-    }
-
-    if (feature.activeSpecRevisionId === null) {
-      throw new WorkflowError(
-        "WF_STALE_SPEC_REVISION",
-        `Spec revision "${revision.specRevision}" (${revision.id}) has an approval record, but feature "${feature.featureId}" (${feature.id}) has no active spec revision (activeSpecRevisionId is null); unactivated revisions cannot execute.`,
-        {
-          projectId: revision.projectId,
-          featureId: feature.featureId,
-          featureRecordId: revision.featureRecordId,
-          specRevisionId,
-          specRevision: revision.specRevision
-        }
-      );
-    }
-
-    if (feature.activeSpecRevisionId !== revision.id) {
-      throw new WorkflowError(
-        "WF_SPEC_REVISION_SUPERSEDED",
-        `Spec revision "${revision.specRevision}" (${revision.id}) has been superseded by active approved revision "${feature.activeSpecRevisionId}"; tasks on superseded revisions cannot execute.`,
-        {
-          projectId: revision.projectId,
-          featureRecordId: revision.featureRecordId,
-          specRevisionId,
-          specRevision: revision.specRevision,
-          activeSpecRevisionId: feature.activeSpecRevisionId
-        }
-      );
-    }
-
-    return approval;
+    return evaluation.approval;
   }
 
   async #lockTask(
@@ -1242,21 +1320,16 @@ export class WorkflowEngine {
     input: ResolveFailedTaskInput,
     tx: SqlExecutor
   ): Promise<ResolveFailedTaskInTxResult> {
-    // Canonical Tier 2 -> Tier 3 -> Tier 4a [-> Tier 4b] BEFORE Tier 5 tasks (P4-T02 / F03).
-    // Pre-validate spec approval strictly at Tier 2..4b so we NEVER re-lock T2..T4a after T5!
-    let specApprovalError: unknown = null;
-    try {
-      await this.assertSpecRevisionApproved(
-        input.expectedSpecRevisionId,
-        input.expectedSpecRevision,
-        input.expectedSnapshotHash,
-        tx,
-        input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : undefined
-      );
-    } catch (approvalErr) {
-      specApprovalError = approvalErr;
-      await this.#lockGovernanceRowsForShare(input.expectedSpecRevisionId, tx);
-    }
+    // Single-pass canonical Tier 2 -> Tier 3 -> Tier 4a [-> Tier 4b] BEFORE Tier 5 tasks (REAUDIT-F03-02).
+    // Evaluates spec approval without EVER re-locking T2/T3 after T4a!
+    const approvalEvaluation = await this.#lockAndEvaluateSpecRevisionApproval(
+      input.expectedSpecRevisionId,
+      input.expectedSpecRevision,
+      input.expectedSnapshotHash,
+      tx,
+      input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : undefined
+    );
+    const specApprovalError: unknown = approvalEvaluation.approved ? null : approvalEvaluation.error;
 
     // Tier 5: lock task FOR UPDATE.
     const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);

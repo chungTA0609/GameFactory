@@ -28,10 +28,14 @@ import {
   WindowsGitProcessDetector,
   WorkflowEngine,
   WorktreeError,
+  analyzeGitCommandWorktreeAttribution,
+  executeInWindowsJobObject,
   extractExplicitAbsoluteGitTargetPaths,
   formatFeatureBranchLeaseKey,
+  probeLocalPidLiveness,
   processIdentitiesMatch,
   restoreRecoveryEvidenceBundle,
+  terminateOwnedProcessTree,
   toLeaseClaimToken,
   toResourceLeaseToken
 } from "../dist/index.js";
@@ -139,6 +143,8 @@ function createFakeChild(pid = 424242) {
 function createTransactionalSafetyRuntime({
   initialTaskState = "Failed",
   taskScope = ["Assets/Scripts/**"],
+  activeSpecRevisionId = REV1_ID,
+  specDecision = "approved",
   failAuditEventType = null,
   failSecondReleaseLeaseId = null,
   failMarkRecoveryBlocked = false,
@@ -248,6 +254,12 @@ function createTransactionalSafetyRuntime({
     }
     recordSql(sql, inTx);
     const s = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    if (s.startsWith("update task_runs set before_task_ref")) {
+      return { rowCount: 1, rows: [{ id: RUN1_ID }] };
+    }
+    if (s.startsWith("update task_attempts set before_task_ref")) {
+      return { rowCount: 1, rows: [{ id: ATTEMPT1_ID }] };
+    }
     if (s.startsWith("update tasks set current_state = 'ready'")) {
       taskState = "Ready";
       return { rowCount: 1, rows: [{ id: TASK1_ID }] };
@@ -266,7 +278,7 @@ function createTransactionalSafetyRuntime({
           {
             id: FEATURE_ID,
             project_id: PROJECT_ID,
-            active_spec_revision_id: REV1_ID
+            active_spec_revision_id: activeSpecRevisionId
           }
         ]
       };
@@ -326,7 +338,7 @@ function createTransactionalSafetyRuntime({
           projectId: PROJECT_ID,
           featureId: "safety-repair",
           title: "Safety Repair",
-          activeSpecRevisionId: REV1_ID,
+          activeSpecRevisionId,
           reviewGateMode: "per_task",
           createdAt: "2026-11-23T10:00:00.000Z",
           updatedAt: "2026-11-23T10:00:00.000Z"
@@ -363,9 +375,9 @@ function createTransactionalSafetyRuntime({
             specRevisionId: REV1_ID,
             specRevision: "rev-0001",
             snapshotHash: SNAP_HASH,
-            decision: "approved",
+            decision: specDecision,
             actor: "human-owner",
-            note: "Approved",
+            note: specDecision === "rejected" ? "Rejected by human owner" : "Approved",
             decidedAt: "2026-11-23T10:00:00.000Z"
           }
         ];
@@ -628,26 +640,43 @@ test("F01 (A1-A2-A9-A10): Lossless recovery bundle archives & byte-for-byte rest
     );
 
     // 1. Fenced rollback with text file (spaces + Unicode) and nested binary file
+    // Establish authentic Control-Plane pre-task baseline lockfile + recorded task-owned paths!
     const textRel = "Assets/Scripts/Nested Dir/Player 日本語 [draft].cs";
     const binRel = "Assets/Scripts/Nested Dir/Deep/payload.bin";
     const textBytes = Buffer.from("// UTF-8 日本語 text with CRLF\r\npublic class Draft {}\r\n", "utf8");
     const binBytes = Buffer.from([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x42, 0x00, 0xde, 0xad, 0xbe, 0xef]);
 
+    const lease = await leaseManager.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-f01", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-f01"
+    });
+    const slotBinding = {
+      projectId: PROJECT_ID,
+      featureRecordId: FEATURE_ID,
+      gitBranch: "feat/safety-repair",
+      slotId: "slot-1",
+      lease: toLeaseClaimToken(lease)
+    };
+    await manager.prepareTaskOnFeatureBranch({
+      slot: slotBinding,
+      featureId: "safety-repair",
+      taskRunId: RUN1_ID,
+      actor: "w-f01"
+    });
+
     mkdirSync(join(sandbox.slot1Path, "Assets", "Scripts", "Nested Dir", "Deep"), { recursive: true });
     writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// edited tracked\n", "utf8");
     writeFileSync(join(sandbox.slot1Path, textRel), textBytes);
     writeFileSync(join(sandbox.slot1Path, binRel), binBytes);
-
-    const lease = await leaseManager.acquireSlotLease({
-      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-f01", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-f01"
+    await manager.recordVerifiedTaskOwnedPaths({
+      slot: slotBinding,
+      paths: [textRel, binRel]
     });
 
     const fencedRes = await manager.rollbackFailedTaskUnderFencedLease({
-      slot: { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) },
+      slot: slotBinding,
       specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
       taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
-      actor: "w-f01", confirmNoUserChanges: true,
-      taskProvenance: { authorizedScope: ["Assets/Scripts/**"], cleanBeforeTaskStart: true }
+      actor: "w-f01", confirmNoUserChanges: true
     });
 
     assert.equal(fencedRes.status, "rolled_back_clean");
@@ -680,17 +709,38 @@ test("F01 (A1-A2-A9-A10): Lossless recovery bundle archives & byte-for-byte rest
     );
     assert.equal(readFileSync(join(restoreDir, textRel), "utf8"), "operator-edited-version");
 
-    // 2. Offline rollback follows the EXACT same lossless scoped contract!
+    // 2. Offline rollback follows the EXACT same lossless scoped contract with authentic Control-Plane lockfile!
     const offlineBinRel = "Assets/Scripts/Offline/blob.bin";
     const offlineBinBytes = Buffer.from([0x10, 0x00, 0xaa, 0xbb, 0xcc, 0xff]);
+    const leaseOff = await leaseManager.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-off", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-off"
+    });
+    const offSlot = {
+      projectId: PROJECT_ID,
+      featureRecordId: FEATURE_ID,
+      gitBranch: "feat/safety-repair",
+      slotId: "slot-1",
+      lease: toLeaseClaimToken(leaseOff)
+    };
+    await manager.prepareTaskOnFeatureBranch({
+      slot: offSlot,
+      featureId: "safety-repair",
+      taskRunId: RUN1_ID,
+      actor: "w-off"
+    });
     mkdirSync(join(sandbox.slot1Path, "Assets", "Scripts", "Offline"), { recursive: true });
     writeFileSync(join(sandbox.slot1Path, offlineBinRel), offlineBinBytes);
+    await manager.recordVerifiedTaskOwnedPaths({
+      slot: offSlot,
+      paths: [offlineBinRel]
+    });
+    // Release lease so offline operator rollback runs unleased while retaining pre-task Control-Plane lockfile.
+    await leaseManager.releaseClaimedLease(toLeaseClaimToken(leaseOff), "w-off");
 
     const offlineRes = await manager.rollbackFailedTaskToBeforeRef({
       projectId: PROJECT_ID, featureRecordId: FEATURE_ID, specRevisionId: REV1_ID,
       taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
-      actor: "human-op", confirmNoUserChanges: true,
-      taskProvenance: { authorizedScope: ["Assets/Scripts/**"], cleanBeforeTaskStart: true }
+      actor: "human-op", confirmNoUserChanges: true
     });
     assert.equal(offlineRes.archivedUntrackedCount, 1);
     assert.equal(offlineRes.unityLibraryPreserved, true);
@@ -840,8 +890,10 @@ test("F01 (A6-A7-A8): Archive checksum mismatch, archive write failure, and pre-
     // 1. Archive checksum mismatch (A6)
     {
       const targetFile = join(sandbox.slot1Path, "Assets", "Scripts", "NewTaskFile.cs");
-      writeFileSync(targetFile, "// task content\n", "utf8");
-      const rt = createTransactionalSafetyRuntime({ initialTaskState: "Failed" });
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/NewTaskFile.cs"]
+      });
       const lm = new ResourceLeaseManager(rt.db, rt.repos);
       const mgr = new FixedWorktreeManager(
         { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
@@ -850,12 +902,14 @@ test("F01 (A6-A7-A8): Archive checksum mismatch, archive write failure, and pre-
       const lease = await lm.acquireSlotLease({
         projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-chk", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-chk"
       });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-chk" });
+      writeFileSync(targetFile, "// task content\n", "utf8");
       const res = await mgr.rollbackFailedTaskUnderFencedLease({
-        slot: { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) },
+        slot,
         specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
         taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
         actor: "w-chk", confirmNoUserChanges: true,
-        taskProvenance: { authorizedScope: ["Assets/Scripts/**"], cleanBeforeTaskStart: true },
         hooks: {
           async beforeEvidenceVerify({ archivedUntrackedFiles }) {
             // Corrupt archived untracked bytes before verification!
@@ -867,6 +921,7 @@ test("F01 (A6-A7-A8): Archive checksum mismatch, archive write failure, and pre-
       assert.equal(res.errorCode, "WT_RECOVERY_EVIDENCE_FAILED");
       assert.equal(res.leasesReleased, false);
       assert.equal(existsSync(targetFile), true, "Untracked file MUST NOT be deleted when archive checksum fails");
+      rmSync(targetFile);
     }
 
     // 2. Archive write failure (A7): recoveryDiffsDir points to an existing regular file so mkdir/write fails!
@@ -874,8 +929,10 @@ test("F01 (A6-A7-A8): Archive checksum mismatch, archive write failure, and pre-
       const blockingFile = join(sandbox.root, "not-a-directory-blocker");
       writeFileSync(blockingFile, "block-mkdir", "utf8");
       const targetFile = join(sandbox.slot1Path, "Assets", "Scripts", "NewTaskFile.cs");
-      writeFileSync(targetFile, "// survive write failure\n", "utf8");
-      const rt = createTransactionalSafetyRuntime({ initialTaskState: "Failed" });
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/NewTaskFile.cs"]
+      });
       const lm = new ResourceLeaseManager(rt.db, rt.repos);
       const mgr = new FixedWorktreeManager(
         {
@@ -890,24 +947,29 @@ test("F01 (A6-A7-A8): Archive checksum mismatch, archive write failure, and pre-
       const lease = await lm.acquireSlotLease({
         projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-wf", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-wf"
       });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-wf" });
+      writeFileSync(targetFile, "// survive write failure\n", "utf8");
       const res = await mgr.rollbackFailedTaskUnderFencedLease({
-        slot: { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) },
+        slot,
         specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
         taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
-        actor: "w-wf", confirmNoUserChanges: true,
-        taskProvenance: { authorizedScope: ["Assets/Scripts/**"], cleanBeforeTaskStart: true }
+        actor: "w-wf", confirmNoUserChanges: true
       });
       assert.equal(res.status, "recovery_blocked");
       assert.equal(res.leasesReleased, false);
       assert.equal(readFileSync(targetFile, "utf8"), "// survive write failure\n");
+      rmSync(targetFile);
     }
 
     // 3. Inventory drift between archive capture and deletion (A8): new file appears before deletion!
     {
       const targetFile = join(sandbox.slot1Path, "Assets", "Scripts", "NewTaskFile.cs");
       const surpriseFile = join(sandbox.slot1Path, "Assets", "Scripts", "SurpriseLateFile.cs");
-      writeFileSync(targetFile, "// archived content\n", "utf8");
-      const rt = createTransactionalSafetyRuntime({ initialTaskState: "Failed" });
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/NewTaskFile.cs"]
+      });
       const lm = new ResourceLeaseManager(rt.db, rt.repos);
       const mgr = new FixedWorktreeManager(
         { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
@@ -916,12 +978,14 @@ test("F01 (A6-A7-A8): Archive checksum mismatch, archive write failure, and pre-
       const lease = await lm.acquireSlotLease({
         projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-drift", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-drift"
       });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-drift" });
+      writeFileSync(targetFile, "// archived content\n", "utf8");
       const res = await mgr.rollbackFailedTaskUnderFencedLease({
-        slot: { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) },
+        slot,
         specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
         taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
         actor: "w-drift", confirmNoUserChanges: true,
-        taskProvenance: { authorizedScope: ["Assets/Scripts/**"], cleanBeforeTaskStart: true },
         hooks: {
           async beforeUntrackedDelete() {
             writeFileSync(surpriseFile, "// appeared after archive!\n", "utf8");
@@ -1781,4 +1845,775 @@ test("F03 (C9): RuleBasedTaskDispatcher unhandled port exception does NOT premat
   assert.ok(portErrAudit);
   assert.equal(portErrAudit.payload.lease_released, false);
   assert.equal(portErrAudit.payload.lease_quarantine_confirmed, true);
+});
+
+// ============================================================================
+// PART D — P4-T04-SAFETY-REPAIR-002 NEGATIVE REGRESSION TESTS (ALL 9 FINDINGS)
+// ============================================================================
+
+test("REAUDIT-F01-01: Persisted task.scope is authoritative ceiling; caller provenance cannot widen scope, bypass Control-Plane lockfile, or delete concurrent operator files inside wildcards", async () => {
+  const sandbox = createIsolatedGitSandbox();
+  try {
+    // 1. Scope widening rejected: persisted task.scope=["Assets/Scripts/Player.cs"], caller attempts authorizedScope=["Assets/Scripts/**"]!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/Player.cs"]
+      });
+      const lm = new ResourceLeaseManager(rt.db, rt.repos);
+      const mgr = new FixedWorktreeManager(
+        { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+        { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+      );
+      const lease = await lm.acquireSlotLease({
+        projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-widen", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-widen"
+      });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-widen" });
+
+      const extraFile = join(sandbox.slot1Path, "Assets", "Scripts", "OperatorExtra.cs");
+      writeFileSync(extraFile, "// outside persisted task.scope\n", "utf8");
+      const res = await mgr.rollbackFailedTaskUnderFencedLease({
+        slot,
+        specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+        taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+        actor: "w-widen", confirmNoUserChanges: true,
+        taskProvenance: {
+          authorizedScope: ["Assets/Scripts/**"],
+          cleanBeforeTaskStart: true,
+          knownTaskOwnedPaths: ["Assets/Scripts/OperatorExtra.cs"]
+        }
+      });
+      assert.equal(res.status, "recovery_blocked");
+      assert.equal(res.errorCode, "WT_ROLLBACK_SCOPE_VIOLATION");
+      assert.equal(res.leasesReleased, false);
+      assert.equal(readFileSync(extraFile, "utf8"), "// outside persisted task.scope\n", "Scope widening MUST NOT delete file!");
+      rmSync(extraFile);
+    }
+
+    // 2. Empty persisted task.scope refused even when caller supplies authorizedScope!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: []
+      });
+      const lm = new ResourceLeaseManager(rt.db, rt.repos);
+      const mgr = new FixedWorktreeManager(
+        { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+        { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+      );
+      const lease = await lm.acquireSlotLease({
+        projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-empty", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-empty"
+      });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-empty" });
+      writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// modified\n", "utf8");
+      const res = await mgr.rollbackFailedTaskUnderFencedLease({
+        slot,
+        specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+        taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+        actor: "w-empty", confirmNoUserChanges: true,
+        taskProvenance: { authorizedScope: ["Assets/Scripts/**"], cleanBeforeTaskStart: true }
+      });
+      assert.equal(res.status, "recovery_blocked");
+      assert.equal(res.errorCode, "WT_ROLLBACK_SCOPE_VIOLATION");
+      runGit(sandbox.slot1Path, ["checkout", "--", "Assets/Scripts/Player.cs"]);
+    }
+
+    // 3. Caller narrowing (intersection) is honored: persisted=["Assets/Scripts/**"], caller=["Assets/Scripts/Player.cs"] -> blocks Other.cs!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/**"]
+      });
+      const lm = new ResourceLeaseManager(rt.db, rt.repos);
+      const mgr = new FixedWorktreeManager(
+        { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+        { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+      );
+      const lease = await lm.acquireSlotLease({
+        projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-narrow", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-narrow"
+      });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-narrow" });
+      const otherInWildcard = join(sandbox.slot1Path, "Assets", "Scripts", "NarrowBlocked.cs");
+      writeFileSync(otherInWildcard, "// narrow\n", "utf8");
+      await mgr.recordVerifiedTaskOwnedPaths({ slot, paths: ["Assets/Scripts/NarrowBlocked.cs"] });
+      const res = await mgr.rollbackFailedTaskUnderFencedLease({
+        slot,
+        specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+        taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+        actor: "w-narrow", confirmNoUserChanges: true,
+        taskProvenance: { authorizedScope: ["Assets/Scripts/Player.cs"] }
+      });
+      assert.equal(res.status, "recovery_blocked");
+      assert.equal(res.errorCode, "WT_ROLLBACK_SCOPE_VIOLATION");
+      assert.equal(existsSync(otherInWildcard), true);
+      rmSync(otherInWildcard);
+    }
+
+    // 4. Unverified caller provenance WITHOUT Control-Plane lockfile refused (even with cleanBeforeTaskStart + knownTaskOwnedPaths)!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/NoLockFile.cs"]
+      });
+      const lm = new ResourceLeaseManager(rt.db, rt.repos);
+      const mgr = new FixedWorktreeManager(
+        { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+        { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+      );
+      // Ensure NO lockfile exists!
+      const lockPath = join(sandbox.worktreesRoot, ".locks", "slot-1.lock.json");
+      if (existsSync(lockPath)) rmSync(lockPath);
+      const f = join(sandbox.slot1Path, "Assets", "Scripts", "NoLockFile.cs");
+      writeFileSync(f, "// no lockfile\n", "utf8");
+      const lease = await lm.acquireSlotLease({
+        projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-nolock", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-nolock"
+      });
+      const res = await mgr.rollbackFailedTaskUnderFencedLease({
+        slot: { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) },
+        specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+        taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+        actor: "w-nolock", confirmNoUserChanges: true,
+        taskProvenance: {
+          cleanBeforeTaskStart: true,
+          knownTaskOwnedPaths: ["Assets/Scripts/NoLockFile.cs"],
+          taskStartedAtMs: Date.now() - 5_000
+        }
+      });
+      assert.equal(res.status, "recovery_blocked");
+      assert.equal(res.errorCode, "WT_ROLLBACK_PROVENANCE_UNCERTAIN");
+      assert.equal(readFileSync(f, "utf8"), "// no lockfile\n");
+      rmSync(f);
+    }
+
+    // 5. Concurrent operator-created untracked file inside wildcard directory (`Assets/Scripts/**`) AFTER prepareTaskOnFeatureBranch
+    //    (fresh mtime!) when NOT in Control-Plane recordedTaskOwnedPaths -> REFUSED & preserved!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        taskScope: ["Assets/Scripts/**"]
+      });
+      const lm = new ResourceLeaseManager(rt.db, rt.repos);
+      const mgr = new FixedWorktreeManager(
+        { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+        { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+      );
+      const lease = await lm.acquireSlotLease({
+        projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-conc", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-conc"
+      });
+      const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+      await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-conc" });
+      const concurrentOperatorFile = join(sandbox.slot1Path, "Assets", "Scripts", "ConcurrentHumanNote.cs");
+      writeFileSync(concurrentOperatorFile, "// human created concurrently inside wildcard scope\n", "utf8");
+
+      const res = await mgr.rollbackFailedTaskUnderFencedLease({
+        slot,
+        specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+        taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+        actor: "w-conc", confirmNoUserChanges: true,
+        // Even if caller claims knownTaskOwnedPaths, it is NOT trusted without Control-Plane lockfile recording!
+        taskProvenance: {
+          cleanBeforeTaskStart: true,
+          knownTaskOwnedPaths: ["Assets/Scripts/ConcurrentHumanNote.cs"]
+        }
+      });
+      assert.equal(res.status, "recovery_blocked");
+      assert.equal(res.errorCode, "WT_ROLLBACK_PROVENANCE_UNCERTAIN");
+      assert.equal(
+        readFileSync(concurrentOperatorFile, "utf8"),
+        "// human created concurrently inside wildcard scope\n",
+        "Concurrent operator file inside wildcard scope MUST be preserved!"
+      );
+      rmSync(concurrentOperatorFile);
+    }
+  } finally {
+    sandbox.cleanup();
+  }
+});
+
+test("REAUDIT-F01-02 & F01-03: Restore bundle enforces strict archive confinement, rejects Windows junctions/broken symlinks BEFORE any mkdir, and deletion fails closed on TOCTOU tamper", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "gf-p4t04-restore-sec-"));
+  const sandbox = createIsolatedGitSandbox();
+  try {
+    // Create a genuine valid recovery bundle first via fenced rollback
+    const rt = createTransactionalSafetyRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/Nested/Target.cs"]
+    });
+    const lm = new ResourceLeaseManager(rt.db, rt.repos);
+    const mgr = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+    );
+    const lease = await lm.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-sec", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-sec"
+    });
+    const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+    await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-sec" });
+    mkdirSync(join(sandbox.slot1Path, "Assets", "Scripts", "Nested"), { recursive: true });
+    writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Nested", "Target.cs"), "// valid archived bytes\n", "utf8");
+    const rb = await mgr.rollbackFailedTaskUnderFencedLease({
+      slot,
+      specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+      taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+      actor: "w-sec", confirmNoUserChanges: true
+    });
+    assert.equal(rb.status, "rolled_back_clean");
+    const manifestObj = JSON.parse(readFileSync(rb.preservedManifestPath, "utf8"));
+
+    // 1. Tampered manifest pointing archiveFilePath to an external host file -> REFUSED (no arbitrary file read!)
+    const externalSecret = join(scratch, "host-secret.txt");
+    writeFileSync(externalSecret, "TOP-SECRET-HOST-FILE", "utf8");
+    const secretSha = sha256Buffer(Buffer.from("TOP-SECRET-HOST-FILE", "utf8"));
+    const tamperedManifest1Path = join(scratch, "tampered-ext.manifest.json");
+    const tamperedManifest1 = {
+      ...manifestObj,
+      archivedUntrackedFiles: [
+        {
+          ...manifestObj.archivedUntrackedFiles[0],
+          archiveFilePath: externalSecret,
+          sha256: secretSha,
+          byteLength: "TOP-SECRET-HOST-FILE".length
+        }
+      ]
+    };
+    writeFileSync(tamperedManifest1Path, JSON.stringify(tamperedManifest1, null, 2), "utf8");
+    const restoreOut1 = join(scratch, "restore-1");
+    mkdirSync(restoreOut1, { recursive: true });
+    await assert.rejects(
+      () => restoreRecoveryEvidenceBundle({ manifestPath: tamperedManifest1Path, targetWorktreePath: restoreOut1 }),
+      (err) => err instanceof WorktreeError && err.code === "WT_RECOVERY_EVIDENCE_FAILED"
+    );
+    assert.equal(existsSync(join(restoreOut1, "Assets", "Scripts", "Nested", "Target.cs")), false);
+
+    // 2. Tampered archiveFileName with traversal (`../host-secret.txt`) -> REFUSED!
+    const tamperedManifest2Path = join(scratch, "tampered-trav.manifest.json");
+    writeFileSync(
+      tamperedManifest2Path,
+      JSON.stringify({
+        ...manifestObj,
+        archivedUntrackedFiles: [
+          { ...manifestObj.archivedUntrackedFiles[0], archiveFileName: "../host-secret.txt" }
+        ]
+      }),
+      "utf8"
+    );
+    await assert.rejects(
+      () => restoreRecoveryEvidenceBundle({ manifestPath: tamperedManifest2Path, targetWorktreePath: restoreOut1 }),
+      (err) => err instanceof WorktreeError && err.code === "WT_RECOVERY_EVIDENCE_FAILED"
+    );
+
+    // 3. Intermediate directory is a Windows JUNCTION pointing OUTSIDE targetWorktreePath ->
+    //    REFUSED BEFORE any mkdirSync so ZERO directories or files are created outside targetWorktreePath!
+    const outsideVictimDir = join(scratch, "outside-victim");
+    mkdirSync(outsideVictimDir, { recursive: true });
+    const restoreJunctionRoot = join(scratch, "restore-junction");
+    mkdirSync(join(restoreJunctionRoot, "Assets"), { recursive: true });
+    symlinkSync(outsideVictimDir, join(restoreJunctionRoot, "Assets", "Scripts"), "junction");
+    await assert.rejects(
+      () => restoreRecoveryEvidenceBundle({ manifestPath: rb.preservedManifestPath, targetWorktreePath: restoreJunctionRoot }),
+      (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
+    );
+    assert.equal(
+      existsSync(join(outsideVictimDir, "Nested")),
+      false,
+      "MUST NOT create subdirectories outside targetWorktreePath through a junction!"
+    );
+
+    // 4. Target path is a broken/dangling symlink (existsSync === false, lstatSync.isSymbolicLink() === true!) ->
+    //    REFUSED without writing through symlink to external target!
+    const restoreSymlinkRoot = join(scratch, "restore-symlink");
+    mkdirSync(join(restoreSymlinkRoot, "Assets", "Scripts", "Nested"), { recursive: true });
+    const externalNonExistentTarget = join(scratch, "should-never-be-created.txt");
+    let symlinkCreated = false;
+    try {
+      symlinkSync(externalNonExistentTarget, join(restoreSymlinkRoot, "Assets", "Scripts", "Nested", "Target.cs"), "file");
+      symlinkCreated = true;
+    } catch {
+      // Fallback on Windows hosts without SeCreateSymbolicLinkPrivilege: use directory junction at final target path.
+      const dirOutside = join(scratch, "outside-final-target");
+      mkdirSync(dirOutside, { recursive: true });
+      symlinkSync(dirOutside, join(restoreSymlinkRoot, "Assets", "Scripts", "Nested", "Target.cs"), "junction");
+      symlinkCreated = true;
+    }
+    assert.equal(symlinkCreated, true);
+    await assert.rejects(
+      () => restoreRecoveryEvidenceBundle({ manifestPath: rb.preservedManifestPath, targetWorktreePath: restoreSymlinkRoot }),
+      (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
+    );
+    assert.equal(existsSync(externalNonExistentTarget), false, "MUST NEVER write through dangling symlink!");
+
+    // 5. REAUDIT-F01-03: Same-length content tamper between archive capture and unlink fails closed (file preserved)!
+    const rtTamper = createTransactionalSafetyRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/Toctou.cs"]
+    });
+    const lmTamper = new ResourceLeaseManager(rtTamper.db, rtTamper.repos);
+    const mgrTamper = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rtTamper.db, repos: rtTamper.repos, leaseManager: lmTamper, leaseGuard: lmTamper, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+    );
+    const leaseT = await lmTamper.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-toctou", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-toctou"
+    });
+    const slotT = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(leaseT) };
+    await mgrTamper.prepareTaskOnFeatureBranch({ slot: slotT, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-toctou" });
+    const toctouFile = join(sandbox.slot1Path, "Assets", "Scripts", "Toctou.cs");
+    writeFileSync(toctouFile, "AAAA-ORIGINAL", "utf8");
+    const resToctou = await mgrTamper.rollbackFailedTaskUnderFencedLease({
+      slot: slotT,
+      specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+      taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+      actor: "w-toctou", confirmNoUserChanges: true,
+      hooks: {
+        async beforeUntrackedDelete() {
+          // Overwrite with exact same byte length ("BBBB-TAMPERED") right before deletion!
+          writeFileSync(toctouFile, "BBBB-TAMPERED", "utf8");
+        }
+      }
+    });
+    assert.equal(resToctou.status, "recovery_blocked");
+    assert.equal(resToctou.errorCode, "WT_ROLLBACK_INVENTORY_DRIFT");
+    assert.equal(readFileSync(toctouFile, "utf8"), "BBBB-TAMPERED", "Modified file MUST NOT be unlinked!");
+    rmSync(toctouFile);
+  } finally {
+    sandbox.cleanup();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("REAUDIT-F02-01: Missing or partial process identity ALWAYS fails closed (never matches and never authorizes PID-targeted kill)", async () => {
+  const validId = {
+    pid: 12345,
+    parentPid: 100,
+    imageName: "git.exe",
+    creationTimeMs: 1_700_000_000_000
+  };
+  assert.equal(processIdentitiesMatch(null, validId), false);
+  assert.equal(processIdentitiesMatch(validId, null), false);
+  assert.equal(processIdentitiesMatch(undefined, validId), false);
+  assert.equal(processIdentitiesMatch(validId, undefined), false);
+  assert.equal(processIdentitiesMatch({ ...validId, creationTimeMs: null }, validId), false);
+  assert.equal(processIdentitiesMatch(validId, { ...validId, creationTimeMs: null }), false);
+  assert.equal(processIdentitiesMatch({ ...validId, imageName: null }, validId), false);
+  assert.equal(processIdentitiesMatch(validId, { ...validId, imageName: "" }), false);
+  assert.equal(processIdentitiesMatch(validId, { ...validId }), true);
+
+  // terminateOwnedProcessTree on win32 MUST refuse PID-targeted termination when expectedIdentity is null or partial!
+  const termNull = await terminateOwnedProcessTree(999999, "win32", undefined, null);
+  assert.equal(termNull.requested, false);
+  assert.equal(termNull.ok, false);
+  assert.equal(termNull.identityMismatch, true);
+
+  const termPartial = await terminateOwnedProcessTree(999999, "win32", undefined, {
+    pid: 999999,
+    parentPid: 1,
+    imageName: "git.exe",
+    creationTimeMs: null
+  });
+  assert.equal(termPartial.requested, false);
+  assert.equal(termPartial.ok, false);
+  assert.equal(termPartial.identityMismatch, true);
+});
+
+test("REAUDIT-F02-02 (Windows Kernel Job Object): 2-level non-Git grandchild after intermediate parent exit is caught & killed (never writes sentinel), timeout kills full tree, and Job assignment failure fails closed", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "gf-p4t04-job-"));
+  const createdPids = [];
+  try {
+    const nodeRunner = new SupervisedGitProcessRunner({
+      gitExecutable: process.execPath
+    });
+
+    // 1. REAL 2-level non-Git grandchild: P -> C -> G where C exits immediately, P exits cleanly (code 0),
+    //    and G attempts to write sentinelFile after 450ms!
+    //    Windows Kernel Job Object MUST catch G even after C exited, terminate Job Object, fail closed as pid_still_alive,
+    //    confirm G is dead, and ensure sentinelFile is NEVER written!
+    const gPidFile = join(scratch, "grandchild.pid");
+    const sentinelFile = join(scratch, "grandchild-escaped.txt");
+    const grandchildScript = `
+      setTimeout(() => {
+        require("node:fs").writeFileSync(${JSON.stringify(sentinelFile)}, "ESCAPED", "utf8");
+      }, 450);
+      setTimeout(() => {}, 30000);
+    `;
+    const childScript = `
+      const { spawn } = require("node:child_process");
+      const { writeFileSync } = require("node:fs");
+      const g = spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], {
+        stdio: "ignore",
+        detached: true,
+        windowsHide: true
+      });
+      writeFileSync(${JSON.stringify(gPidFile)}, String(g.pid), "utf8");
+      g.unref();
+      process.exit(0);
+    `;
+    const parentScript = `
+      const { spawnSync } = require("node:child_process");
+      spawnSync(process.execPath, ["-e", ${JSON.stringify(childScript)}], { stdio: "ignore", windowsHide: true });
+      setTimeout(() => process.exit(0), 60);
+    `;
+
+    const res2Level = await nodeRunner.execSupervised({
+      args: ["-e", parentScript],
+      cwd: scratch,
+      timeoutMs: 15_000,
+      killVerifyTimeoutMs: 5_000
+    });
+
+    let gPid = null;
+    if (existsSync(gPidFile)) {
+      gPid = Number.parseInt(readFileSync(gPidFile, "utf8").trim(), 10);
+      if (Number.isInteger(gPid) && gPid > 0) createdPids.push(gPid);
+    }
+
+    assert.equal(res2Level.kernelContainmentUsed, true, "Windows rollback runner MUST use Kernel Job Object");
+    assert.equal(res2Level.outcome, "pid_still_alive", "Surviving 2-level grandchild MUST fail closed as pid_still_alive");
+    assert.equal(res2Level.terminationRequested, true);
+    assert.equal(res2Level.pidExitConfirmed, false);
+    assert.equal(res2Level.uncertain, true);
+    assert.ok(gPid !== null && gPid > 0, "Grandchild PID must have been spawned");
+    assert.ok(res2Level.survivingDescendantPids?.includes(gPid), "Job Object must report exact surviving grandchild PID");
+
+    // Verify grandchild was actually killed by TerminateJobObject and NEVER writes sentinelFile!
+    assert.equal(await probeLocalPidLiveness(gPid), "exited", "TerminateJobObject MUST have killed 2-level grandchild");
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(existsSync(sentinelFile), false, "Killed grandchild MUST NEVER write sentinel file after containment!");
+
+    // 2. Job Object AssignProcessToJobObject failure fails CLOSED — child is terminated BEFORE ResumeThread and never runs!
+    const blockedSentinel = join(scratch, "assign-fail-ran.txt");
+    const assignFailRunner = new SupervisedGitProcessRunner({
+      gitExecutable: process.execPath,
+      executeInJobObject: (input) =>
+        executeInWindowsJobObject({
+          ...input,
+          simulateAssignFailure: true
+        })
+    });
+    const assignRes = await assignFailRunner.execSupervised({
+      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(blockedSentinel)}, "RAN")`],
+      cwd: scratch,
+      timeoutMs: 10_000
+    });
+    assert.equal(assignRes.outcome, "spawn_error");
+    assert.equal(assignRes.uncertain, true);
+    assert.equal(assignRes.pidExitConfirmed, false);
+    assert.equal(assignRes.kernelContainmentUsed, false);
+    assert.equal(existsSync(blockedSentinel), false, "Suspended process MUST NOT execute when AssignProcessToJobObject fails!");
+  } finally {
+    for (const pid of createdPids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already killed by Job Object.
+      }
+    }
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("REAUDIT-F02-03: WindowsGitProcessDetector fails closed on bare --git-dir, chained -C targeting slot, relative --work-tree, -c core.worktree, unclosed quotes, and env overrides", async () => {
+  const targetSlot = "D:\\worktrees\\slot-1";
+
+  // 1. Bare --git-dir=<abs-other> is NEVER sufficient to prove disjointness!
+  const bareGitDirDetector = new WindowsGitProcessDetector({
+    platform: "win32",
+    listGitProcesses: async () => [
+      { pid: 9101, name: "git.exe", commandLine: `"git.exe" --git-dir=D:\\other\\.git checkout -- .` }
+    ]
+  });
+  const bareProbe = await bareGitDirDetector.findActiveGitProcesses(targetSlot);
+  assert.equal(bareProbe.probeReliable, false, "Bare --git-dir without worktree MUST fail closed!");
+  assert.equal(bareProbe.activeProcesses.length, 1);
+
+  // 2. Chained `-C D:\worktrees\slot-2 -C ..\slot-1 status` resolves sequentially to targetSlot -> ACTIVE CONFLICT!
+  const chainedConflictDetector = new WindowsGitProcessDetector({
+    platform: "win32",
+    listGitProcesses: async () => [
+      { pid: 9102, name: "git.exe", commandLine: `"git.exe" -C D:\\worktrees\\slot-2 -C ..\\slot-1 status` }
+    ]
+  });
+  const chainedConflictProbe = await chainedConflictDetector.findActiveGitProcesses(targetSlot);
+  assert.equal(chainedConflictProbe.probeReliable, true);
+  assert.equal(chainedConflictProbe.activeProcesses.length, 1, "Chained -C targeting slot-1 MUST be detected as active conflict!");
+
+  // 3. Leading relative `-C ..\slot-1 -C D:\other` -> unresolved relative -C -> MUST FAIL CLOSED!
+  const leadingRelDetector = new WindowsGitProcessDetector({
+    platform: "win32",
+    listGitProcesses: async () => [
+      { pid: 9103, name: "git.exe", commandLine: `"git.exe" -C ..\\slot-1 -C D:\\other status` }
+    ]
+  });
+  const leadingRelProbe = await leadingRelDetector.findActiveGitProcesses(targetSlot);
+  assert.equal(leadingRelProbe.probeReliable, false);
+
+  // 4. `-c core.worktree=D:\worktrees\slot-1` with `-C D:\other` -> ACTIVE CONFLICT!
+  const cfgWorktreeDetector = new WindowsGitProcessDetector({
+    platform: "win32",
+    listGitProcesses: async () => [
+      { pid: 9104, name: "git.exe", commandLine: `"git.exe" -C D:\\other -c core.worktree=D:\\worktrees\\slot-1 status` }
+    ]
+  });
+  const cfgProbe = await cfgWorktreeDetector.findActiveGitProcesses(targetSlot);
+  assert.equal(cfgProbe.activeProcesses.length, 1);
+
+  // 5. Unclosed quote in command line -> MUST FAIL CLOSED!
+  const unclosedQuoteDetector = new WindowsGitProcessDetector({
+    platform: "win32",
+    listGitProcesses: async () => [
+      { pid: 9105, name: "git.exe", commandLine: `"git.exe" -C "D:\\other status` }
+    ]
+  });
+  const quoteProbe = await unclosedQuoteDetector.findActiveGitProcesses(targetSlot);
+  assert.equal(quoteProbe.probeReliable, false);
+
+  // 6. Relative `--work-tree=..\slot-1` without `-C` -> MUST FAIL CLOSED!
+  const relWorkTreeDetector = new WindowsGitProcessDetector({
+    platform: "win32",
+    listGitProcesses: async () => [
+      { pid: 9106, name: "git.exe", commandLine: `"git.exe" --git-dir=D:\\other\\.git --work-tree=..\\slot-1 checkout` }
+    ]
+  });
+  const relWtProbe = await relWorkTreeDetector.findActiveGitProcesses(targetSlot);
+  assert.equal(relWtProbe.probeReliable, false);
+
+  // 7. `GIT_WORK_TREE` env override targeting slot-1 -> detected; relative GIT_WORK_TREE -> fails closed!
+  const envConflictAnalysis = analyzeGitCommandWorktreeAttribution(
+    `"git.exe" -C D:\\other status`,
+    { GIT_WORK_TREE: targetSlot }
+  );
+  assert.equal(envConflictAnalysis.resolvedWorkTreePath?.toLowerCase(), targetSlot.toLowerCase());
+  const envRelAnalysis = analyzeGitCommandWorktreeAttribution(
+    `"git.exe" status`,
+    { GIT_WORK_TREE: ".\\sub" }
+  );
+  assert.equal(envRelAnalysis.hasUnresolvedTarget, true);
+  assert.equal(envRelAnalysis.resolvedWorkTreePath, null);
+});
+
+test("REAUDIT-F03-02: WorkflowEngine.resolveFailedTaskInTransaction has ZERO T4a->T2 lock-order inversion on superseded or rejected spec revisions", async () => {
+  for (const scenario of [
+    {
+      name: "superseded",
+      activeSpecRevisionId: "33333333-3333-4333-8333-333333333399",
+      specDecision: "approved",
+      expectedRetryErrorCode: "WF_SPEC_REVISION_SUPERSEDED"
+    },
+    {
+      name: "rejected",
+      activeSpecRevisionId: REV1_ID,
+      specDecision: "rejected",
+      expectedRetryErrorCode: "WF_SPEC_REVISION_REJECTED"
+    }
+  ]) {
+    // 1. Non-recoverable resolution (`Failed -> Blocked`) succeeds on superseded/rejected spec with ZERO T4a->T2 inversion!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        activeSpecRevisionId: scenario.activeSpecRevisionId,
+        specDecision: scenario.specDecision
+      });
+      const workflow = new WorkflowEngine(rt.db, rt.repos);
+      rt.clearSqlTrace();
+
+      const resolved = await rt.db.withTransaction(async (tx) =>
+        workflow.resolveFailedTaskInTransaction(
+          {
+            taskId: TASK1_ID,
+            failedAttemptId: ATTEMPT1_ID,
+            expectedSpecRevisionId: REV1_ID,
+            expectedSpecRevision: "rev-0001",
+            expectedSnapshotHash: SNAP_HASH,
+            actor: "worker",
+            recoverable: false,
+            retryAttemptIdempotencyKey: `retry-${scenario.name}-block`,
+            beforeTaskRef: "b".repeat(40)
+          },
+          tx
+        )
+      );
+
+      assert.equal(resolved.task.currentState, "Blocked", `${scenario.name} non-recoverable MUST resolve task to Blocked`);
+      assert.equal(resolved.decision.canRetry, false);
+
+      const tiers = rt
+        .getSqlTrace()
+        .filter((e) => e.inTx && e.tier !== null)
+        .map((e) => ({ tier: e.tier, sql: e.sql }));
+      assert.ok(tiers.length >= 5, `Expected T2..T6 lock trace for ${scenario.name}`);
+      for (let i = 1; i < tiers.length; i += 1) {
+        assert.ok(
+          tiers[i].tier >= tiers[i - 1].tier,
+          `REAUDIT-F03-02 lock-order inversion in ${scenario.name} (block): tier ${tiers[i - 1].tier} (${tiers[i - 1].sql}) -> tier ${tiers[i].tier} (${tiers[i].sql})`
+        );
+      }
+    }
+
+    // 2. Recoverable retry attempt on superseded/rejected spec refuses retry AND still has ZERO T4a->T2 lock inversion!
+    {
+      const rt = createTransactionalSafetyRuntime({
+        initialTaskState: "Failed",
+        activeSpecRevisionId: scenario.activeSpecRevisionId,
+        specDecision: scenario.specDecision
+      });
+      const workflow = new WorkflowEngine(rt.db, rt.repos);
+      rt.clearSqlTrace();
+
+      await assert.rejects(
+        () =>
+          rt.db.withTransaction(async (tx) =>
+            workflow.resolveFailedTaskInTransaction(
+              {
+                taskId: TASK1_ID,
+                failedAttemptId: ATTEMPT1_ID,
+                expectedSpecRevisionId: REV1_ID,
+                expectedSpecRevision: "rev-0001",
+                expectedSnapshotHash: SNAP_HASH,
+                actor: "worker",
+                recoverable: true,
+                retryAttemptIdempotencyKey: `retry-${scenario.name}-refuse`,
+                beforeTaskRef: "b".repeat(40)
+              },
+              tx
+            )
+          ),
+        (err) => err?.code === scenario.expectedRetryErrorCode
+      );
+
+      const tiers = rt
+        .getSqlTrace()
+        .filter((e) => e.inTx && e.tier !== null)
+        .map((e) => ({ tier: e.tier, sql: e.sql }));
+      assert.ok(tiers.length >= 4, `Expected T2..T5 lock trace for ${scenario.name} retry refusal`);
+      for (let i = 1; i < tiers.length; i += 1) {
+        assert.ok(
+          tiers[i].tier >= tiers[i - 1].tier,
+          `REAUDIT-F03-02 lock-order inversion in ${scenario.name} (retry refusal): tier ${tiers[i - 1].tier} (${tiers[i - 1].sql}) -> tier ${tiers[i].tier} (${tiers[i].sql})`
+        );
+      }
+    }
+  }
+});
+
+test("REAUDIT-F03-03: RuleBasedTaskDispatcher port-error catch handles getTaskById DB failure without throwing or fabricating stale claim.task.currentState", async () => {
+  let releaseCalls = 0;
+  const blockedIds = [];
+
+  const mockClaim = {
+    status: "claimed",
+    task: {
+      id: TASK1_ID,
+      projectId: PROJECT_ID,
+      featureRecordId: FEATURE_ID,
+      specRevisionId: REV1_ID,
+      taskKey: "T01",
+      title: "Player Movement",
+      kind: "code_scene",
+      complexity: "core_complex",
+      handler: "codex",
+      scope: ["Assets/Scripts/Player.cs"],
+      acceptance: ["Compiles"],
+      outputs: null,
+      maxTokens: 4000,
+      maxTurns: 4,
+      compileRetries: 1,
+      priority: 1,
+      isMilestone: false,
+      isEndOfFeature: false,
+      requiresHumanReview: true,
+      currentState: "Ready",
+      staticCheckStatus: null,
+      latestCommitSha: null,
+      createdAt: "2026-11-23T10:00:00.000Z",
+      updatedAt: "2026-11-23T10:00:00.000Z"
+    },
+    attempt: { id: ATTEMPT1_ID, taskRunId: RUN1_ID },
+    lease: { id: "lease-slot-1", fencingToken: 1 },
+    slot: {
+      projectId: PROJECT_ID,
+      featureRecordId: FEATURE_ID,
+      gitBranch: "feat/safety-repair",
+      slotId: "slot-1",
+      lease: {
+        leaseId: "lease-slot-1",
+        projectId: PROJECT_ID,
+        resourceType: "unity_editor",
+        resourceKey: `${PROJECT_ID}:slot-1`,
+        slotId: "slot-1",
+        holderId: "w1",
+        fencingToken: 1,
+        taskId: TASK1_ID,
+        attemptId: ATTEMPT1_ID,
+        expiresAt: new Date(Date.now() + 60_000).toISOString()
+      }
+    },
+    specRevision: "rev-0001",
+    snapshotHash: SNAP_HASH,
+    reviewGateMode: "per_task",
+    promotedTaskIds: [],
+    evaluation: {}
+  };
+
+  const dispatcher = new RuleBasedTaskDispatcher({
+    repos: {
+      telemetryLeases: {
+        async appendAuditEvent() {
+          return { id: "aud-1" };
+        }
+      },
+      tasks: {
+        async getTaskById() {
+          throw new Error("Simulated PostgreSQL outage during post-error task read");
+        }
+      }
+    },
+    workflow: {
+      async assertSpecRevisionApproved() {
+        return { decision: "approved" };
+      }
+    },
+    scheduler: {
+      async scheduleNextTask() {
+        return mockClaim;
+      }
+    },
+    leaseManager: {
+      async releaseClaimedLease() {
+        releaseCalls += 1;
+        return { alreadyReleased: false };
+      },
+      async markResourceLeaseRecoveryBlocked(token) {
+        blockedIds.push(token.leaseId);
+        return { id: token.leaseId, status: "recovery_blocked", fencingToken: token.fencingToken };
+      }
+    },
+    ports: {
+      codexWorker: {
+        async executeCoreComplexTask() {
+          throw new Error("Simulated unhandled port crash");
+        }
+      }
+    }
+  });
+
+  const res = await dispatcher.dispatchNextTask({
+    projectId: PROJECT_ID,
+    featureRecordId: FEATURE_ID,
+    featureId: "safety-repair",
+    specRevisionId: REV1_ID,
+    expectedSpecRevision: "rev-0001",
+    expectedSnapshotHash: SNAP_HASH,
+    holderId: "disp-1",
+    actor: "dispatcher"
+  });
+
+  assert.equal(res.status, "blocked");
+  assert.equal(res.finalTaskState, null, "MUST return null instead of stale claim.task.currentState when DB read fails!");
+  assert.equal(res.finalTaskStateConfirmed, false);
+  assert.equal(res.leaseReleased, false);
+  assert.equal(res.leaseQuarantineConfirmed, true);
+  assert.deepEqual(blockedIds, ["lease-slot-1"]);
+  assert.equal(releaseCalls, 0);
 });

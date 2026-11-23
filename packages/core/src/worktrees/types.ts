@@ -60,11 +60,15 @@ export interface UnityProcessDetector {
 
 export interface WorktreeSlotLockFile {
   readonly slotId: string;
+  readonly projectId?: string;
+  readonly featureRecordId?: string;
+  readonly specRevisionId?: string;
   readonly leaseId: string;
   readonly holderId: string;
   readonly fencingToken: number;
   readonly taskId: string;
   readonly attemptId: string;
+  readonly beforeTaskRef?: string;
   readonly ownerPid: number | null;
   readonly ownerHostname: string | null;
   readonly writtenAt: string;
@@ -74,6 +78,8 @@ export interface WorktreeSlotLockFile {
   readonly preTaskUntrackedPaths?: readonly string[];
   /** UTC epoch ms recorded when the attempt began in this worktree. */
   readonly preparedAtMs?: number;
+  /** Control-Plane attested repository-relative paths created by this task attempt. */
+  readonly recordedTaskOwnedPaths?: readonly string[];
 }
 
 export interface FixedWorktreeManagerConfig {
@@ -226,6 +232,8 @@ export interface ArchivedUntrackedFileEntry {
   readonly sha256: string;
   readonly mode: number;
   readonly mtimeMs: number;
+  readonly dev?: number;
+  readonly ino?: number;
 }
 
 export interface RecoveryBundleManifest {
@@ -673,6 +681,10 @@ export interface SupervisedGitProcessRunnerDeps {
   ) => Promise<ProcessTreeInspectionResult>;
   /** Optional OS process identity reader invoked right after spawn. */
   readonly readProcessIdentity?: (pid: number) => Promise<ProcessIdentity | null>;
+  /** Optional Windows Kernel Job Object execution override (defaults to Win32 native Job Object host on win32). */
+  readonly executeInJobObject?: (
+    input: import("./win32-job-host.js").WindowsJobObjectExecInput
+  ) => Promise<import("./win32-job-host.js").WindowsJobObjectExecResult>;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -698,6 +710,8 @@ export interface SupervisedGitExecResult {
   readonly processIdentity?: ProcessIdentity | null;
   readonly survivingDescendantPids?: readonly number[];
   readonly identityMismatchDetected?: boolean;
+  /** True when executed inside an OS kernel containment boundary (Windows Job Object or POSIX process group). */
+  readonly kernelContainmentUsed?: boolean;
   readonly terminationRequested: boolean;
   readonly pidExitConfirmed: boolean;
   readonly uncertain: boolean;
