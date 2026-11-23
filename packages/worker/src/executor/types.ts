@@ -161,6 +161,8 @@ export interface StatelessWorkerRunResult {
   readonly retryResolution: HandleFailedAttemptResult | null;
   readonly dependencyEligibility: DependencyReleaseEligibility | null;
   readonly leaseReleased: boolean;
+  /** True when rollback/worktree uncertainty kept protected leases in `recovery_blocked` (P4-T04). */
+  readonly leaseRetainedForRecovery?: boolean;
   /** Always false: runtime workers NEVER self-approve Human Review or features. */
   readonly humanReviewCompleted: false;
 }

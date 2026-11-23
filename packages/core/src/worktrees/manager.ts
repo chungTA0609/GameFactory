@@ -1,12 +1,16 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
-  writeFileSync
+  writeFileSync,
+  writeSync
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -19,11 +23,19 @@ import {
 } from "../repositories/index.js";
 import {
   DEFAULT_SLOT_RESOURCE_TYPE,
+  formatFeatureBranchLeaseKey,
   MVP_DEFAULT_SLOT_ID,
   ResourceLeaseManager,
-  type LeaseFencingGuard
+  SchedulerError,
+  toResourceLeaseToken,
+  type LeaseFencingGuard,
+  type ResourceLeaseToken
 } from "../scheduler/index.js";
 import { WorkflowEngine } from "../workflow/engine.js";
+import {
+  WindowsGitProcessDetector,
+  WorktreeCheckoutInspector
+} from "./checkout-inspector.js";
 import { WorktreeError } from "./errors.js";
 import {
   assertValidCommitSha,
@@ -36,22 +48,31 @@ import {
   resolveFeatureBranchName
 } from "./git-runner.js";
 import { WindowsUnityProcessDetector } from "./process-guard.js";
+import { SupervisedGitProcessRunner } from "./supervised-git-runner.js";
+import { executeWithP3I003WindowsRetry } from "./windows-retry.js";
 import type {
+  BootstrapFeatureBranchInput,
+  BootstrapFeatureBranchResult,
   CommitTaskChangesInput,
   CommitTaskChangesResult,
   EnsureSlotInitializedInput,
   FixedWorktreeManagerConfig,
   GitCommandRunner,
   GitExecResult,
+  GitProcessDetector,
   GitWorktreeListEntry,
   MergeFeatureBranchInput,
   MergeFeatureBranchResult,
+  PersistedRecoveryEvidence,
   PrepareTaskWorktreeInput,
   PrepareTaskWorktreeResult,
   ReconcileCommittedTaskShaInput,
   RemoveSlotWorktreeInput,
   RollbackFailedTaskInput,
   RollbackFailedTaskResult,
+  RollbackFailedTaskUnderFencedLeaseInput,
+  RollbackFailedTaskUnderFencedLeaseResult,
+  SupervisedGitExecResult,
   UnityProcessDetector,
   UnityProcessProbeResult,
   WorktreeSlotInspection,
@@ -215,8 +236,11 @@ export class FixedWorktreeManager {
   readonly #repos: FactoryRepositories;
   readonly #workflow: WorkflowEngine;
   readonly #leaseGuard: LeaseFencingGuard;
+  readonly #leaseManager: ResourceLeaseManager;
   readonly #git: GitCommandRunner;
+  readonly #supervisedGit: SupervisedGitProcessRunner;
   readonly #unityDetector: UnityProcessDetector;
+  readonly #gitProcessDetector: GitProcessDetector;
 
   public constructor(
     config: FixedWorktreeManagerConfig,
@@ -225,8 +249,11 @@ export class FixedWorktreeManager {
       readonly repos: FactoryRepositories;
       readonly workflow?: WorkflowEngine;
       readonly leaseGuard?: LeaseFencingGuard;
+      readonly leaseManager?: ResourceLeaseManager;
       readonly git?: GitCommandRunner;
+      readonly supervisedGit?: SupervisedGitProcessRunner;
       readonly unityDetector?: UnityProcessDetector;
+      readonly gitProcessDetector?: GitProcessDetector;
     }
   ) {
     const slotId = (config.slotId ?? MVP_DEFAULT_SLOT_ID).trim();
@@ -284,6 +311,51 @@ export class FixedWorktreeManager {
       );
     }
 
+    const rawRecoveryDiffsDir =
+      config.recoveryDiffsDir !== undefined ? config.recoveryDiffsDir.trim() : "";
+    if (config.recoveryDiffsDir !== undefined && (rawRecoveryDiffsDir.length === 0 || CONTROL_CHAR_PATTERN.test(rawRecoveryDiffsDir))) {
+      throw new WorktreeError(
+        "WT_INVALID_INPUT",
+        "recoveryDiffsDir must be a non-empty path without control characters.",
+        { slotId }
+      );
+    }
+    const recoveryDiffsDir = resolve(
+      config.recoveryDiffsDir !== undefined
+        ? rawRecoveryDiffsDir
+        : resolve(worktreesRoot, ".recovery-diffs")
+    );
+    const canonicalRecoveryDiffsDir = canonicalizeExistingAncestorPath(recoveryDiffsDir);
+
+    // Constructor-level external `.recovery-diffs/` confinement (P4-T04 / Architecture §11):
+    // Rejects any lexical OR canonical (realpathSync.native / symlink / junction) overlap with
+    // the primary repository root or any authorized fixed worktree slot (`slot-1`, `slot-2`).
+    const protectedCheckouts = [
+      { label: "primary repository root", path: repoRoot, canonical: canonicalRepoRoot },
+      ...[...AUTHORIZED_WORKTREE_SLOT_IDS].map((id) => {
+        const p = resolve(worktreesRoot, id);
+        return {
+          label: `worktree slot "${id}"`,
+          path: p,
+          canonical: canonicalizeExistingAncestorPath(p)
+        };
+      })
+    ];
+    for (const target of protectedCheckouts) {
+      if (
+        overlapsRepo(target.path, recoveryDiffsDir) ||
+        overlapsRepo(target.canonical, canonicalRecoveryDiffsDir) ||
+        overlapsRepo(target.path, canonicalRecoveryDiffsDir) ||
+        overlapsRepo(target.canonical, recoveryDiffsDir)
+      ) {
+        throw new WorktreeError(
+          "WT_RECOVERY_DIR_INSIDE_WORKTREE",
+          `Configured recoveryDiffsDir "${recoveryDiffsDir}" (canonical "${canonicalRecoveryDiffsDir}") overlaps protected ${target.label} "${target.path}". Recovery evidence MUST reside strictly outside every Git worktree.`,
+          { slotId, worktreePath: target.path }
+        );
+      }
+    }
+
     this.#config = {
       repoRoot,
       worktreesRoot,
@@ -291,16 +363,22 @@ export class FixedWorktreeManager {
       featureBranchPattern: config.featureBranchPattern ?? "feat/<feature-id>",
       slotId,
       unityProjectRelativePath,
-      recoveryDiffsDir: resolve(
-        config.recoveryDiffsDir ?? resolve(worktreesRoot, ".recovery-diffs")
-      )
+      recoveryDiffsDir
     };
     this.#db = deps.db;
     this.#repos = deps.repos;
     this.#workflow = deps.workflow ?? new WorkflowEngine(deps.db, deps.repos);
-    this.#leaseGuard = deps.leaseGuard ?? new ResourceLeaseManager(deps.db, deps.repos);
+    const defaultLeaseManager = deps.leaseManager ?? new ResourceLeaseManager(deps.db, deps.repos);
+    this.#leaseManager = defaultLeaseManager;
+    this.#leaseGuard = deps.leaseGuard ?? defaultLeaseManager;
     this.#git = deps.git ?? new ChildProcessGitRunner();
+    this.#supervisedGit = deps.supervisedGit ?? new SupervisedGitProcessRunner();
     this.#unityDetector = deps.unityDetector ?? new WindowsUnityProcessDetector();
+    this.#gitProcessDetector = deps.gitProcessDetector ?? new WindowsGitProcessDetector();
+  }
+
+  public get recoveryDiffsDir(): string {
+    return this.#config.recoveryDiffsDir;
   }
 
   public get slotId(): string {
@@ -1307,12 +1385,212 @@ export class FixedWorktreeManager {
     };
   }
 
+  async #assertNoActiveGitProcesses(
+    operation: string,
+    targetPath: string = this.worktreePath
+  ): Promise<void> {
+    const probe = await this.#gitProcessDetector.findActiveGitProcesses(targetPath);
+    if (!probe.probeReliable) {
+      throw new WorktreeError(
+        "WT_GIT_PROBE_UNCERTAIN",
+        `Refusing "${operation}": cannot reliably verify whether git.exe is active for "${targetPath}" (${probe.reason ?? "probe failed"}).`,
+        { slotId: this.slotId, worktreePath: targetPath }
+      );
+    }
+    if (probe.activeProcesses.length > 0) {
+      const summary = probe.activeProcesses.map((p) => `${p.name}(${p.pid})`).join(", ");
+      throw new WorktreeError(
+        "WT_GIT_PROCESS_ACTIVE",
+        `Refusing "${operation}": active Git process(es) detected for "${targetPath}": ${summary}.`,
+        { slotId: this.slotId, worktreePath: targetPath }
+      );
+    }
+  }
+
+  #assertRecoveryDiffsDirExternal(): void {
+    const recoveryDir = this.#config.recoveryDiffsDir;
+    const canonicalRecoveryDir = canonicalizeExistingAncestorPath(recoveryDir);
+    const overlaps = (a: string, b: string): boolean =>
+      pathsEqual(a, b) || isSubpath(a, b) || isSubpath(b, a);
+
+    const protectedPaths = [
+      this.#config.repoRoot,
+      ...[...AUTHORIZED_WORKTREE_SLOT_IDS].map((id) => resolve(this.#config.worktreesRoot, id))
+    ];
+    for (const protectedPath of protectedPaths) {
+      const canonicalProtected = canonicalizeExistingAncestorPath(protectedPath);
+      if (
+        overlaps(protectedPath, recoveryDir) ||
+        overlaps(canonicalProtected, canonicalRecoveryDir) ||
+        overlaps(protectedPath, canonicalRecoveryDir) ||
+        overlaps(canonicalProtected, recoveryDir)
+      ) {
+        throw new WorktreeError(
+          "WT_RECOVERY_DIR_INSIDE_WORKTREE",
+          `Runtime recovery evidence directory "${recoveryDir}" (canonical "${canonicalRecoveryDir}") overlaps protected worktree "${protectedPath}".`,
+          { slotId: this.slotId, worktreePath: protectedPath }
+        );
+      }
+    }
+  }
+
+  async #writeDurableFileWithP3I003Retry(
+    filePath: string,
+    content: string,
+    operation: string,
+    canRetryBeforeAttempt?: () => Promise<{ readonly allowed: boolean; readonly reason?: string }>
+  ): Promise<{ readonly sha256: string; readonly byteLength: number }> {
+    const buffer = Buffer.from(content, "utf8");
+    const expectedSha256 = createHash("sha256").update(buffer).digest("hex");
+
+    await executeWithP3I003WindowsRetry(
+      () => {
+        const fd = openSync(filePath, "w");
+        try {
+          let offset = 0;
+          while (offset < buffer.length) {
+            const written = writeSync(fd, buffer, offset, buffer.length - offset);
+            if (written <= 0) {
+              throw new Error(`Short write while persisting "${filePath}".`);
+            }
+            offset += written;
+          }
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+      },
+      {
+        operation,
+        ...(canRetryBeforeAttempt !== undefined ? { canRetryBeforeAttempt } : {})
+      }
+    );
+
+    return { sha256: expectedSha256, byteLength: buffer.length };
+  }
+
+  #verifyPersistedFileSha256(filePath: string, expectedSha256: string, label: string): void {
+    let actualSha256: string;
+    try {
+      const onDisk = readFileSync(filePath);
+      actualSha256 = createHash("sha256").update(onDisk).digest("hex");
+    } catch (error) {
+      throw new WorktreeError(
+        "WT_RECOVERY_EVIDENCE_FAILED",
+        `Cannot read back persisted ${label} at "${filePath}" for SHA-256 verification: ${error instanceof Error ? error.message : String(error)}`,
+        { slotId: this.slotId, worktreePath: this.worktreePath }
+      );
+    }
+    if (actualSha256 !== expectedSha256) {
+      throw new WorktreeError(
+        "WT_RECOVERY_EVIDENCE_FAILED",
+        `Persisted ${label} at "${filePath}" failed SHA-256 integrity check (expected ${expectedSha256}, actual ${actualSha256}). Refusing destructive rollback.`,
+        { slotId: this.slotId, worktreePath: this.worktreePath }
+      );
+    }
+  }
+
+  async #captureAndVerifyRecoveryEvidence(params: {
+    readonly taskId: string;
+    readonly taskKey: string;
+    readonly attemptId: string;
+    readonly beforeTaskRef: string;
+    readonly actor: string;
+    readonly fencingToken?: number;
+    readonly canRetryFs?: () => Promise<{ readonly allowed: boolean; readonly reason?: string }>;
+    readonly beforeEvidenceVerify?: (paths: {
+      readonly preservedDiffPath: string;
+      readonly preservedManifestPath: string;
+    }) => Promise<void>;
+  }): Promise<PersistedRecoveryEvidence> {
+    this.#assertRecoveryDiffsDirExternal();
+
+    await executeWithP3I003WindowsRetry(
+      () => {
+        mkdirSync(this.#config.recoveryDiffsDir, { recursive: true });
+      },
+      {
+        operation: "mkdir_recovery_diffs_dir",
+        ...(params.canRetryFs !== undefined ? { canRetryBeforeAttempt: params.canRetryFs } : {})
+      }
+    );
+    // Re-verify canonical path AFTER creating directory (blocks post-mkdir junction tricks).
+    this.#assertRecoveryDiffsDirExternal();
+
+    const stamp = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
+    const safeTaskKey = params.taskKey.replace(/[^A-Za-z0-9_-]/g, "_");
+    const uniqueSuffix = randomUUID().slice(0, 8);
+    const baseName = `${safeTaskKey}-${params.attemptId}-${stamp}-${uniqueSuffix}`;
+    const preservedDiffPath = resolve(this.#config.recoveryDiffsDir, `${baseName}.patch`);
+    const preservedManifestPath = resolve(this.#config.recoveryDiffsDir, `${baseName}.json`);
+
+    const diffRes = await this.#gitOrThrow(["diff", params.beforeTaskRef], this.worktreePath);
+    const statusRes = await this.#gitOrThrow(
+      ["status", "--porcelain", "-z", "--untracked-files=all"],
+      this.worktreePath
+    );
+    const parsedStatus = parseGitStatusPorcelainZ(statusRes.stdout);
+
+    const diffWrite = await this.#writeDurableFileWithP3I003Retry(
+      preservedDiffPath,
+      diffRes.stdout,
+      "write_recovery_diff_patch",
+      params.canRetryFs
+    );
+
+    const manifestJson = `${JSON.stringify(
+      {
+        slotId: this.slotId,
+        worktreePath: this.worktreePath,
+        taskId: params.taskId,
+        taskKey: params.taskKey,
+        attemptId: params.attemptId,
+        beforeTaskRef: params.beforeTaskRef,
+        capturedAt: new Date().toISOString(),
+        actor: params.actor,
+        ...(params.fencingToken !== undefined ? { fencingToken: params.fencingToken } : {}),
+        status: parsedStatus,
+        diffPath: preservedDiffPath,
+        diffSha256: diffWrite.sha256,
+        diffByteLength: diffWrite.byteLength
+      },
+      null,
+      2
+    )}\n`;
+
+    const manifestWrite = await this.#writeDurableFileWithP3I003Retry(
+      preservedManifestPath,
+      manifestJson,
+      "write_recovery_manifest_json",
+      params.canRetryFs
+    );
+
+    if (params.beforeEvidenceVerify !== undefined) {
+      await params.beforeEvidenceVerify({ preservedDiffPath, preservedManifestPath });
+    }
+
+    this.#verifyPersistedFileSha256(preservedDiffPath, diffWrite.sha256, "recovery diff patch");
+    this.#verifyPersistedFileSha256(
+      preservedManifestPath,
+      manifestWrite.sha256,
+      "recovery manifest"
+    );
+
+    return {
+      preservedDiffPath,
+      preservedManifestPath,
+      diffSha256: diffWrite.sha256,
+      manifestSha256: manifestWrite.sha256,
+      diffByteLength: diffWrite.byteLength
+    };
+  }
+
   /**
-   * Conditional, non-destructive-by-default rollback to `before_task_ref`:
+   * Conditional, non-destructive-by-default OFFLINE rollback to `before_task_ref`:
    * 1. Verifies isolated secondary worktree (never resets primary repository).
    * 2. Requires `confirmNoUserChanges === true`.
    * 3. Refuses while Unity.exe is active OR any active/recovery-blocked lease exists on the slot.
-   * 4. Preserves full Git diff + status manifest to disk BEFORE resetting.
+   * 4. Durably preserves (`fsync` + SHA-256 verified) external Git diff + status manifest BEFORE resetting.
    * 5. Restores tracked files to `before_task_ref` and cleans ONLY untracked non-ignored files
    *    (`git clean -fd` with `Library/` exclusions, NEVER `-fdx`) so Unity `Library/` stays intact.
    */
@@ -1338,49 +1616,21 @@ export class FixedWorktreeManager {
       );
     }
 
-    // Strict guard: never reset while Unity OR any slot lease is active/recovery-blocked.
+    // Strict offline guard: never reset while Unity OR any slot lease is active/recovery-blocked.
     await this.#assertNoActiveUnity("rollbackFailedTaskToBeforeRef");
     await this.#assertNoHoldingLeases(input.projectId, "rollbackFailedTaskToBeforeRef");
 
     // Verify beforeTaskRef resolves to a valid commit in this worktree.
     await this.#gitOrThrow(["rev-parse", "--verify", `${beforeTaskRef}^{commit}`], this.worktreePath);
 
-    // Preserve diff & untracked file evidence BEFORE any reset/clean.
-    mkdirSync(this.#config.recoveryDiffsDir, { recursive: true });
-    const stamp = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
-    const safeTaskKey = input.taskKey.replace(/[^A-Za-z0-9_-]/g, "_");
-    const baseName = `${safeTaskKey}-${input.attemptId}-${stamp}`;
-    const preservedDiffPath = resolve(this.#config.recoveryDiffsDir, `${baseName}.patch`);
-    const preservedManifestPath = resolve(this.#config.recoveryDiffsDir, `${baseName}.json`);
-
-    const diffRes = await this.#gitOrThrow(["diff", beforeTaskRef], this.worktreePath);
-    const statusRes = await this.#gitOrThrow(
-      ["status", "--porcelain", "-z", "--untracked-files=all"],
-      this.worktreePath
-    );
-    const parsedStatus = parseGitStatusPorcelainZ(statusRes.stdout);
-
-    writeFileSync(preservedDiffPath, diffRes.stdout, "utf8");
-    writeFileSync(
-      preservedManifestPath,
-      `${JSON.stringify(
-        {
-          slotId: this.slotId,
-          worktreePath: this.worktreePath,
-          taskId: input.taskId,
-          taskKey: input.taskKey,
-          attemptId: input.attemptId,
-          beforeTaskRef,
-          capturedAt: new Date().toISOString(),
-          actor: input.actor,
-          status: parsedStatus,
-          diffPath: preservedDiffPath
-        },
-        null,
-        2
-      )}\n`,
-      "utf8"
-    );
+    // Durably preserve & SHA-256 verify external diff + manifest BEFORE any reset/clean.
+    const evidence = await this.#captureAndVerifyRecoveryEvidence({
+      taskId: input.taskId,
+      taskKey: input.taskKey,
+      attemptId: input.attemptId,
+      beforeTaskRef,
+      actor: input.actor
+    });
 
     const libraryExistedBefore = existsSync(this.unityLibraryPath);
 
@@ -1391,7 +1641,12 @@ export class FixedWorktreeManager {
       ["clean", "-fd", "-e", "Library/", "-e", "**/Library/"],
       this.worktreePath
     );
-    this.#removeLockFileIfExists();
+    await executeWithP3I003WindowsRetry(
+      () => {
+        this.#removeLockFileIfExists();
+      },
+      { operation: "remove_slot_lockfile_offline_rollback" }
+    );
 
     const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
 
@@ -1406,8 +1661,10 @@ export class FixedWorktreeManager {
       payload: {
         slot_id: this.slotId,
         restored_ref: beforeTaskRef,
-        preserved_diff_path: preservedDiffPath,
-        preserved_manifest_path: preservedManifestPath,
+        preserved_diff_path: evidence.preservedDiffPath,
+        preserved_manifest_path: evidence.preservedManifestPath,
+        diff_sha256: evidence.diffSha256,
+        manifest_sha256: evidence.manifestSha256,
         unity_library_preserved: unityLibraryPreserved
       }
     });
@@ -1416,10 +1673,510 @@ export class FixedWorktreeManager {
       slotId: this.slotId,
       worktreePath: this.worktreePath,
       restoredRef: beforeTaskRef,
-      preservedDiffPath,
-      preservedManifestPath,
+      preservedDiffPath: evidence.preservedDiffPath,
+      preservedManifestPath: evidence.preservedManifestPath,
+      diffSha256: evidence.diffSha256,
+      manifestSha256: evidence.manifestSha256,
       unityLibraryPreserved
     };
+  }
+
+  /**
+   * Supervised Fenced Rollback (`P4-T04`, Architecture v1.0 Section 11):
+   *
+   * Automated rollback path under continuously held fenced slot (+ optional branch) lease(s):
+   * - Phase A: Verifies task/attempt/ref/lease identity, absence of Unity/Git processes, and
+   *   durably persists (`fsync` + SHA-256) external `.recovery-diffs/` evidence BEFORE any reset.
+   * - Phase B: Runs supervised `git reset --hard` and `git clean -fd -e Library/ -e **\/Library/`
+   *   with child PID tracking, Windows `taskkill /T /F` termination + verified PID exit, and
+   *   between-command fencing revalidation (zero open PG tx during Git).
+   * - Phase C: Proves clean worktree at `beforeTaskRef`, zero active Unity/Git, intact `Library/`
+   *   and recovery evidence, valid fencing, and persisted lawful task resolution BEFORE releasing
+   *   protected leases. On ANY uncertainty, transitions protected leases to `recovery_blocked`
+   *   (NEVER unconditional `finally` release!) and resolves the task to `Blocked`.
+   */
+  public async rollbackFailedTaskUnderFencedLease(
+    input: RollbackFailedTaskUnderFencedLeaseInput
+  ): Promise<RollbackFailedTaskUnderFencedLeaseResult> {
+    if (input.slot.slotId !== this.slotId) {
+      throw new WorktreeError(
+        "WT_INVALID_SLOT",
+        `Bound slot "${input.slot.slotId}" does not match manager slot "${this.slotId}".`,
+        { slotId: input.slot.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+    if (!input.confirmNoUserChanges) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PRECONDITION_FAILED",
+        "Refusing fenced rollback: confirmNoUserChanges=true is required to protect unsaved user edits.",
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+    if (input.slot.lease.taskId !== input.taskId || input.slot.lease.attemptId !== input.attemptId) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PRECONDITION_FAILED",
+        `Slot lease "${input.slot.lease.leaseId}" binding (${input.slot.lease.taskId}/${input.slot.lease.attemptId}) does not match rollback target (${input.taskId}/${input.attemptId}).`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+
+    const beforeTaskRef = assertValidCommitSha(input.beforeTaskRef, "before_task_ref");
+
+    const protectedLeases: readonly ResourceLeaseToken[] = [
+      input.slot.lease,
+      ...(input.slot.branchLease !== undefined ? [input.slot.branchLease] : [])
+    ].sort((a, b) => (a.leaseId < b.leaseId ? -1 : a.leaseId > b.leaseId ? 1 : 0));
+
+    const assertAllProtectedLeasesValid = async (executor?: SqlExecutor): Promise<void> => {
+      for (const token of protectedLeases) {
+        await this.#leaseManager.assertResourceLeaseFencingValid(token, executor);
+      }
+    };
+
+    const areAllProtectedLeasesValid = async (): Promise<boolean> => {
+      try {
+        await assertAllProtectedLeasesValid();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // Phase A.1 — Fail closed BEFORE any work if leases are already stale/expired.
+    await assertAllProtectedLeasesValid();
+
+    // Phase A.2 — Verify exact task/attempt identity and lawful failure state in DB.
+    const taskRecord = await this.#repos.tasks.getTaskById(input.taskId);
+    if (
+      taskRecord === undefined ||
+      taskRecord.projectId !== input.slot.projectId ||
+      taskRecord.featureRecordId !== input.slot.featureRecordId ||
+      taskRecord.specRevisionId !== input.specRevisionId
+    ) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PRECONDITION_FAILED",
+        `Task "${input.taskId}" not found or does not match project/feature/specRevision identity.`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+    if (taskRecord.currentState !== "Failed") {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PRECONDITION_FAILED",
+        `Fenced rollback requires task "${input.taskKey}" in lawful state "Failed" (found "${taskRecord.currentState}").`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+    const attemptRecord = await this.#repos.tasks.getAttemptById(input.attemptId);
+    if (
+      attemptRecord === undefined ||
+      attemptRecord.taskId !== input.taskId ||
+      attemptRecord.specRevisionId !== input.specRevisionId
+    ) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PRECONDITION_FAILED",
+        `Attempt "${input.attemptId}" does not match task "${input.taskId}" / specRevision "${input.specRevisionId}".`,
+        { slotId: this.slotId, taskId: input.taskId, attemptId: input.attemptId }
+      );
+    }
+
+    const registered = await this.#findRegisteredSlotEntry();
+    if (registered === undefined || pathsEqual(registered.worktreePath, this.#config.repoRoot)) {
+      throw new WorktreeError(
+        "WT_NOT_ISOLATED_WORKTREE",
+        `Refusing fenced rollback: "${this.worktreePath}" is not a registered isolated secondary worktree.`,
+        { slotId: this.slotId, worktreePath: this.worktreePath }
+      );
+    }
+
+    const libraryExistedBefore = existsSync(this.unityLibraryPath);
+    const supervisedGitOutcomes: SupervisedGitExecResult[] = [];
+    let evidence: PersistedRecoveryEvidence | null = null;
+
+    const failClosedToRecoveryBlocked = async (params: {
+      readonly errorCode: string;
+      readonly reason: string;
+      readonly skipResolveTask?: boolean;
+    }): Promise<RollbackFailedTaskUnderFencedLeaseResult> => {
+      // NEVER release uncertain leases! Transition every still-active protected lease to recovery_blocked.
+      for (const token of protectedLeases) {
+        try {
+          await this.#leaseManager.markResourceLeaseRecoveryBlocked(
+            token,
+            `Fenced rollback uncertain/blocked [${params.errorCode}]: ${params.reason}`,
+            input.actor
+          );
+        } catch {
+          // Lease may already be expired or recovery_blocked; never release it.
+        }
+      }
+
+      let finalTaskState: import("../repositories/types.js").TaskState | null = taskRecord.currentState;
+      if (input.resolveTask !== undefined && params.skipResolveTask !== true) {
+        try {
+          const resolved = await input.resolveTask({
+            rollbackClean: false,
+            rollbackReason: params.reason,
+            preservedDiffPath: evidence?.preservedDiffPath ?? null,
+            preservedManifestPath: evidence?.preservedManifestPath ?? null,
+            diffSha256: evidence?.diffSha256 ?? null,
+            manifestSha256: evidence?.manifestSha256 ?? null
+          });
+          finalTaskState = resolved.finalTaskState;
+        } catch {
+          // Preserve recovery_blocked status even if task resolution persistence fails.
+        }
+      }
+
+      const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
+
+      try {
+        await this.#repos.telemetryLeases.appendAuditEvent({
+          projectId: input.slot.projectId,
+          featureRecordId: input.slot.featureRecordId,
+          specRevisionId: input.specRevisionId,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          eventType: "worktree.fenced_rollback_blocked",
+          actor: input.actor,
+          payload: {
+            slot_id: this.slotId,
+            restored_ref: beforeTaskRef,
+            error_code: params.errorCode,
+            reason: params.reason,
+            preserved_diff_path: evidence?.preservedDiffPath ?? null,
+            preserved_manifest_path: evidence?.preservedManifestPath ?? null,
+            diff_sha256: evidence?.diffSha256 ?? null,
+            manifest_sha256: evidence?.manifestSha256 ?? null,
+            unity_library_preserved: unityLibraryPreserved,
+            supervised_git_outcomes: supervisedGitOutcomes.map((o) => ({
+              outcome: o.outcome,
+              exit_code: o.exitCode,
+              child_pid: o.childPid,
+              termination_requested: o.terminationRequested,
+              pid_exit_confirmed: o.pidExitConfirmed,
+              uncertain: o.uncertain
+            }))
+          }
+        });
+      } catch {
+        // Never allow secondary audit errors to trigger lease release.
+      }
+
+      return {
+        status: "recovery_blocked",
+        slotId: this.slotId,
+        worktreePath: this.worktreePath,
+        restoredRef: beforeTaskRef,
+        preservedDiffPath: evidence?.preservedDiffPath ?? null,
+        preservedManifestPath: evidence?.preservedManifestPath ?? null,
+        diffSha256: evidence?.diffSha256 ?? null,
+        manifestSha256: evidence?.manifestSha256 ?? null,
+        unityLibraryPreserved,
+        leasesReleased: false,
+        leasesBlockedForRecovery: true,
+        finalTaskState,
+        idempotentNoOp: false,
+        errorCode: params.errorCode,
+        reason: params.reason,
+        supervisedGitOutcomes
+      };
+    };
+
+    const isAbortSignaled = (): boolean => input.abortSignal?.aborted === true;
+
+    const canRetryFsSafely = async (): Promise<{ readonly allowed: boolean; readonly reason?: string }> => {
+      if (isAbortSignaled()) {
+        return { allowed: false, reason: "AbortSignal aborted" };
+      }
+      if (!(await areAllProtectedLeasesValid())) {
+        return { allowed: false, reason: "Protected lease fencing lost" };
+      }
+      const unityProbe = await this.#unityDetector.findActiveUnityProcesses(this.worktreePath);
+      if (!unityProbe.probeReliable || unityProbe.activeProcesses.length > 0) {
+        return { allowed: false, reason: "Active or unverified Unity process" };
+      }
+      const gitProbe = await this.#gitProcessDetector.findActiveGitProcesses(this.worktreePath);
+      if (!gitProbe.probeReliable || gitProbe.activeProcesses.length > 0) {
+        return { allowed: false, reason: "Active or unverified Git process" };
+      }
+      return { allowed: true };
+    };
+
+    try {
+      // Phase A.3 — Verify absence of active Unity/Git processes, abort status, and beforeTaskRef.
+      if (isAbortSignaled()) {
+        return await failClosedToRecoveryBlocked({
+          errorCode: "WT_GIT_PROCESS_UNCERTAIN",
+          reason: "AbortSignal was already aborted before Phase A rollback checks."
+        });
+      }
+      await this.#assertNoActiveUnity("rollbackFailedTaskUnderFencedLease");
+      await this.#assertNoActiveGitProcesses("rollbackFailedTaskUnderFencedLease");
+      await this.#gitOrThrow(["rev-parse", "--verify", `${beforeTaskRef}^{commit}`], this.worktreePath);
+
+      // Phase A.4 — Durably capture & SHA-256 verify external `.recovery-diffs/` evidence BEFORE any destructive Git.
+      evidence = await this.#captureAndVerifyRecoveryEvidence({
+        taskId: input.taskId,
+        taskKey: input.taskKey,
+        attemptId: input.attemptId,
+        beforeTaskRef,
+        actor: input.actor,
+        fencingToken: input.slot.lease.fencingToken,
+        canRetryFs: canRetryFsSafely,
+        ...(input.hooks?.beforeEvidenceVerify !== undefined
+          ? { beforeEvidenceVerify: input.hooks.beforeEvidenceVerify }
+          : {})
+      });
+
+      // Re-verify protected lease fencing before Phase B destructive commands.
+      await assertAllProtectedLeasesValid();
+
+      // Phase B — Check for idempotent duplicate recovery (already clean at exact beforeTaskRef).
+      const preHeadRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.worktreePath);
+      const preHeadSha = assertValidCommitSha(preHeadRes.stdout, "current_head");
+      const preStatusRes = await this.#gitOrThrow(
+        ["status", "--porcelain", "-z", "--untracked-files=all"],
+        this.worktreePath
+      );
+      const alreadyCleanAtRef =
+        preHeadSha === beforeTaskRef && parseGitStatusPorcelainZ(preStatusRes.stdout).clean;
+
+      if (!alreadyCleanAtRef) {
+        if (input.hooks?.beforeReset !== undefined) {
+          await input.hooks.beforeReset();
+        }
+        if (isAbortSignaled()) {
+          return await failClosedToRecoveryBlocked({
+            errorCode: "WT_GIT_PROCESS_UNCERTAIN",
+            reason: "AbortSignal triggered before git reset --hard; refusing to start destructive reset."
+          });
+        }
+        await assertAllProtectedLeasesValid();
+
+        // Phase B.1 — Supervised `git reset --hard <beforeTaskRef>`.
+        const resetResult = await this.#supervisedGit.execSupervised({
+          args: ["reset", "--hard", beforeTaskRef],
+          cwd: this.worktreePath,
+          ...(input.gitTimeoutMs !== undefined ? { timeoutMs: input.gitTimeoutMs } : {}),
+          ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
+          ...(input.leaseCheckIntervalMs !== undefined
+            ? { leaseCheckIntervalMs: input.leaseCheckIntervalMs }
+            : {}),
+          verifyLeaseStillValid: areAllProtectedLeasesValid
+        });
+        supervisedGitOutcomes.push(resetResult);
+
+        if (resetResult.outcome !== "completed" || resetResult.uncertain || !resetResult.pidExitConfirmed) {
+          return await failClosedToRecoveryBlocked({
+            errorCode:
+              resetResult.outcome === "lease_expired"
+                ? "SCH_LEASE_EXPIRED"
+                : resetResult.outcome === "timeout"
+                  ? "WT_GIT_PROCESS_TIMEOUT"
+                  : resetResult.uncertain
+                    ? "WT_GIT_PROCESS_UNCERTAIN"
+                    : "WT_GIT_COMMAND_FAILED",
+            reason: `Supervised git reset --hard failed (${resetResult.outcome}): ${resetResult.reason}`
+          });
+        }
+
+        // Between-command boundary: re-check hooks, abort, fencing, and Unity/Git liveness BEFORE launching git clean!
+        if (input.hooks?.betweenResetAndClean !== undefined) {
+          await input.hooks.betweenResetAndClean();
+        }
+        if (isAbortSignaled()) {
+          return await failClosedToRecoveryBlocked({
+            errorCode: "WT_GIT_PROCESS_UNCERTAIN",
+            reason: "AbortSignal triggered between git reset and git clean; git clean was not launched."
+          });
+        }
+        await assertAllProtectedLeasesValid();
+        await this.#assertNoActiveUnity("rollbackFailedTaskUnderFencedLease.preClean");
+        await this.#assertNoActiveGitProcesses("rollbackFailedTaskUnderFencedLease.preClean");
+
+        // Phase B.2 — Supervised `git clean -fd` (NEVER `-x`, preserving Unity Library/).
+        const cleanResult = await this.#supervisedGit.execSupervised({
+          args: ["clean", "-fd", "-e", "Library/", "-e", "**/Library/"],
+          cwd: this.worktreePath,
+          ...(input.gitTimeoutMs !== undefined ? { timeoutMs: input.gitTimeoutMs } : {}),
+          ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
+          ...(input.leaseCheckIntervalMs !== undefined
+            ? { leaseCheckIntervalMs: input.leaseCheckIntervalMs }
+            : {}),
+          verifyLeaseStillValid: areAllProtectedLeasesValid
+        });
+        supervisedGitOutcomes.push(cleanResult);
+
+        if (cleanResult.outcome !== "completed" || cleanResult.uncertain || !cleanResult.pidExitConfirmed) {
+          return await failClosedToRecoveryBlocked({
+            errorCode:
+              cleanResult.outcome === "lease_expired"
+                ? "SCH_LEASE_EXPIRED"
+                : cleanResult.outcome === "timeout"
+                  ? "WT_GIT_PROCESS_TIMEOUT"
+                  : cleanResult.uncertain
+                    ? "WT_GIT_PROCESS_UNCERTAIN"
+                    : "WT_GIT_COMMAND_FAILED",
+            reason: `Supervised git clean -fd failed (${cleanResult.outcome}): ${cleanResult.reason}`
+          });
+        }
+      }
+
+      // Phase C — Post-cleanup verification, lawful task resolution, and conditional lease release.
+      if (input.hooks?.afterCleanBeforeResolve !== undefined) {
+        await input.hooks.afterCleanBeforeResolve();
+      }
+
+      await assertAllProtectedLeasesValid();
+      await this.#assertNoActiveUnity("rollbackFailedTaskUnderFencedLease.postClean");
+      await this.#assertNoActiveGitProcesses("rollbackFailedTaskUnderFencedLease.postClean");
+
+      const postHeadRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.worktreePath);
+      const postHeadSha = assertValidCommitSha(postHeadRes.stdout, "post_rollback_head");
+      if (postHeadSha !== beforeTaskRef) {
+        return await failClosedToRecoveryBlocked({
+          errorCode: "WT_GIT_PROCESS_UNCERTAIN",
+          reason: `Post-rollback HEAD (${postHeadSha}) does not match expected beforeTaskRef (${beforeTaskRef}).`
+        });
+      }
+
+      const postStatusRes = await this.#gitOrThrow(
+        ["status", "--porcelain", "-z", "--untracked-files=all"],
+        this.worktreePath
+      );
+      const postStatus = parseGitStatusPorcelainZ(postStatusRes.stdout);
+      if (!postStatus.clean) {
+        return await failClosedToRecoveryBlocked({
+          errorCode: "WT_DIRTY_WORKING_TREE",
+          reason: "Worktree remained dirty after supervised rollback cleanup."
+        });
+      }
+
+      // Verify external recovery evidence survived git clean intact with matching SHA-256!
+      this.#verifyPersistedFileSha256(
+        evidence.preservedDiffPath,
+        evidence.diffSha256,
+        "post-clean recovery diff patch"
+      );
+      this.#verifyPersistedFileSha256(
+        evidence.preservedManifestPath,
+        evidence.manifestSha256,
+        "post-clean recovery manifest"
+      );
+
+      const unityLibraryPreserved = !libraryExistedBefore || existsSync(this.unityLibraryPath);
+      if (!unityLibraryPreserved) {
+        return await failClosedToRecoveryBlocked({
+          errorCode: "WT_ROLLBACK_PRECONDITION_FAILED",
+          reason: `Unity Library/ directory "${this.unityLibraryPath}" did not survive rollback.`
+        });
+      }
+
+      await executeWithP3I003WindowsRetry(
+        () => {
+          this.#removeLockFileIfExists();
+        },
+        {
+          operation: "remove_slot_lockfile_fenced_rollback",
+          canRetryBeforeAttempt: canRetryFsSafely
+        }
+      );
+
+      // Persist lawful task resolution BEFORE releasing leases (failed persistence MUST NOT release!).
+      let finalTaskState: import("../repositories/types.js").TaskState | null = taskRecord.currentState;
+      if (input.resolveTask !== undefined) {
+        try {
+          const resolved = await input.resolveTask({
+            rollbackClean: true,
+            rollbackReason: alreadyCleanAtRef
+              ? `Worktree already clean at ${beforeTaskRef} (idempotent recovery).`
+              : `Supervised fenced rollback restored clean worktree to ${beforeTaskRef}.`,
+            preservedDiffPath: evidence.preservedDiffPath,
+            preservedManifestPath: evidence.preservedManifestPath,
+            diffSha256: evidence.diffSha256,
+            manifestSha256: evidence.manifestSha256
+          });
+          finalTaskState = resolved.finalTaskState;
+        } catch (resolveErr) {
+          return await failClosedToRecoveryBlocked({
+            errorCode:
+              resolveErr instanceof Error && "code" in resolveErr && typeof (resolveErr as { code?: unknown }).code === "string"
+                ? ((resolveErr as { code: string }).code)
+                : "WF_STALE_STATE",
+            reason: `Task resolution persistence failed after rollback: ${resolveErr instanceof Error ? resolveErr.message : String(resolveErr)}`,
+            skipResolveTask: true
+          });
+        }
+      }
+
+      // Record completion audit strictly under valid Tier 7 fencing (T7 -> T9).
+      await runPureDbTransaction(
+        this.#db,
+        async (tx) => {
+          await assertAllProtectedLeasesValid(tx);
+          await this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: input.slot.projectId,
+              featureRecordId: input.slot.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              taskId: input.taskId,
+              attemptId: input.attemptId,
+              eventType: "worktree.fenced_rollback_completed",
+              actor: input.actor,
+              payload: {
+                slot_id: this.slotId,
+                restored_ref: beforeTaskRef,
+                idempotent_no_op: alreadyCleanAtRef,
+                preserved_diff_path: evidence!.preservedDiffPath,
+                preserved_manifest_path: evidence!.preservedManifestPath,
+                diff_sha256: evidence!.diffSha256,
+                manifest_sha256: evidence!.manifestSha256,
+                unity_library_preserved: unityLibraryPreserved,
+                final_task_state: finalTaskState
+              }
+            },
+            tx
+          );
+        },
+        { operation: "rollbackFailedTaskUnderFencedLease.audit", retryOnLockFailure: true }
+      );
+
+      // Conditional Lease Release: release protected leases ONLY after ALL safety checks & persistence succeeded!
+      for (const token of protectedLeases) {
+        await this.#leaseManager.releaseResourceLease(token, input.actor);
+      }
+
+      return {
+        status: "rolled_back_clean",
+        slotId: this.slotId,
+        worktreePath: this.worktreePath,
+        restoredRef: beforeTaskRef,
+        preservedDiffPath: evidence.preservedDiffPath,
+        preservedManifestPath: evidence.preservedManifestPath,
+        diffSha256: evidence.diffSha256,
+        manifestSha256: evidence.manifestSha256,
+        unityLibraryPreserved,
+        leasesReleased: true,
+        leasesBlockedForRecovery: false,
+        finalTaskState,
+        idempotentNoOp: alreadyCleanAtRef,
+        errorCode: null,
+        reason: alreadyCleanAtRef
+          ? `Worktree already clean at ${beforeTaskRef}; verified evidence and released protected lease(s).`
+          : `Supervised fenced rollback restored clean worktree to ${beforeTaskRef} and released protected lease(s).`,
+        supervisedGitOutcomes
+      };
+    } catch (error) {
+      const code =
+        error instanceof WorktreeError || error instanceof SchedulerError
+          ? error.code
+          : "WT_GIT_PROCESS_UNCERTAIN";
+      const message = error instanceof Error ? error.message : String(error);
+      return await failClosedToRecoveryBlocked({
+        errorCode: code,
+        reason: message
+      });
+    }
   }
 
   /**
@@ -1582,6 +2339,495 @@ export class FixedWorktreeManager {
       featureBranch,
       mergeCommitSha
     };
+  }
+
+  /**
+   * Pre-Execution Feature Branch Bootstrap (`P4-CLOSE-F01` / `P4-T03`, Architecture v1.0 Section 6.2):
+   *
+   * Narrowly scoped, deterministic, 0-LLM Git ref provisioning primitive resolving the
+   * `Task claim -> Verified baseline -> Feature branch exists -> Task claim` cycle BEFORE
+   * any production task is claimed or any worker is invoked.
+   *
+   * Strict safety boundaries:
+   * - NOT production task execution, worker dispatch, Unity execution, or Human Source Baseline Verification.
+   * - Introduces ZERO generic baseline-verification bypass flag; always returns
+   *   `baselineVerificationStatus: "UNVERIFIED_BASELINE"`.
+   * - Acquires a temporary fenced `feature_branch` lease (`taskId = null`, `attemptId = null`)
+   *   respecting `globalMaxConcurrency` and `recovery_blocked` capacity accounting.
+   * - Uses pure ref creation (`git branch <featureBranch> <originCommitSha>`) without modifying
+   *   the primary repository working tree, and NEVER resets/rebases/overwrites an existing diverged branch.
+   */
+  public async bootstrapFeatureBranchForBaseline(
+    input: BootstrapFeatureBranchInput
+  ): Promise<BootstrapFeatureBranchResult> {
+    if (
+      input.projectId.trim().length === 0 ||
+      input.featureRecordId.trim().length === 0 ||
+      input.featureId.trim().length === 0 ||
+      input.specRevisionId.trim().length === 0 ||
+      input.actor.trim().length === 0
+    ) {
+      throw new WorktreeError(
+        "WT_INVALID_INPUT",
+        "bootstrapFeatureBranchForBaseline requires non-empty projectId, featureRecordId, featureId, specRevisionId, and actor."
+      );
+    }
+
+    const featureBranch = resolveFeatureBranchName(
+      input.featureId,
+      this.#config.featureBranchPattern
+    );
+
+    // 1. Verify project and feature identity (including canonical Option A git_branch).
+    const feature = await this.#repos.projects.getFeatureById(input.featureRecordId);
+    if (feature === undefined || feature.projectId !== input.projectId) {
+      throw new WorktreeError(
+        "WT_INVALID_INPUT",
+        `Feature "${input.featureRecordId}" not found under project "${input.projectId}".`,
+        { branch: featureBranch }
+      );
+    }
+    if (feature.featureId !== input.featureId || feature.gitBranch !== featureBranch) {
+      throw new WorktreeError(
+        "WT_INVALID_BRANCH_NAME",
+        `Feature "${input.featureRecordId}" identity/branch mismatch: expected (${input.featureId}, ${featureBranch}), found (${feature.featureId}, ${feature.gitBranch}).`,
+        { branch: featureBranch }
+      );
+    }
+
+    // 2 & 3. Verify active immutable spec revision (F03) and approved spec_approvals row
+    //        independently of source baseline verification.
+    await this.#workflow.assertSpecRevisionApproved(
+      input.specRevisionId,
+      input.expectedSpecRevision,
+      input.expectedSnapshotHash,
+      undefined,
+      {
+        expectedProjectId: input.projectId,
+        expectedFeatureRecordId: input.featureRecordId
+      }
+    );
+
+    // 4. Resolve intended trusted origin commit & tree from configured baseBranch (or explicit originRef).
+    const originBaseRef =
+      input.originRef !== undefined && input.originRef.trim().length > 0
+        ? input.originRef.trim()
+        : this.#config.baseBranch;
+    if (originBaseRef.length === 0 || CONTROL_CHAR_PATTERN.test(originBaseRef)) {
+      throw new WorktreeError(
+        "WT_INVALID_BRANCH_NAME",
+        `Invalid origin base ref "${originBaseRef}" for branch bootstrap.`,
+        { branch: featureBranch }
+      );
+    }
+
+    const originCommitRes = await this.#gitOrThrow(
+      ["rev-parse", "--verify", `${originBaseRef}^{commit}`],
+      this.#config.repoRoot
+    );
+    const originCommitSha = assertValidCommitSha(originCommitRes.stdout, "origin_commit_sha");
+
+    const originTreeRes = await this.#gitOrThrow(
+      ["rev-parse", "--verify", `${originBaseRef}^{tree}`],
+      this.#config.repoRoot
+    );
+    const originTreeSha = assertValidCommitSha(originTreeRes.stdout, "origin_tree_sha");
+
+    if (input.expectedOriginCommitSha !== undefined) {
+      const expectedSha = assertValidCommitSha(
+        input.expectedOriginCommitSha,
+        "expected_origin_commit_sha"
+      );
+      if (expectedSha !== originCommitSha) {
+        throw new WorktreeError(
+          "WT_BOOTSTRAP_BRANCH_DIVERGED",
+          `Origin ref "${originBaseRef}" resolved to commit ${originCommitSha}, expected ${expectedSha}.`,
+          { branch: featureBranch, commitSha: originCommitSha }
+        );
+      }
+    }
+    if (input.expectedOriginTreeSha !== undefined) {
+      const expectedTree = assertValidCommitSha(
+        input.expectedOriginTreeSha,
+        "expected_origin_tree_sha"
+      );
+      if (expectedTree !== originTreeSha) {
+        throw new WorktreeError(
+          "WT_BOOTSTRAP_BRANCH_DIVERGED",
+          `Origin ref "${originBaseRef}" resolved to tree ${originTreeSha}, expected ${expectedTree}.`,
+          { branch: featureBranch, commitSha: originCommitSha }
+        );
+      }
+    }
+
+    // 5. Acquire temporary fenced `feature_branch` lease (nullable taskId/attemptId;
+    //    respects globalMaxConcurrency and recovery_blocked with zero capacity bypass).
+    const leaseTtlMs = input.leaseTtlMs ?? 60_000;
+    const holderId =
+      input.holderId !== undefined && input.holderId.trim().length > 0
+        ? input.holderId.trim()
+        : `bootstrap-${randomUUID()}`;
+    const branchLeaseKey = formatFeatureBranchLeaseKey(input.projectId, input.featureRecordId);
+
+    const branchLease = await this.#leaseManager.acquireResourceLease({
+      projectId: input.projectId,
+      slotId: featureBranch,
+      resourceType: "feature_branch",
+      resourceKey: branchLeaseKey,
+      holderId,
+      taskId: null,
+      attemptId: null,
+      ttlMs: leaseTtlMs,
+      ownerPid: input.ownerPid ?? process.pid,
+      ownerHostname: input.ownerHostname ?? hostname(),
+      actor: input.actor,
+      ...(input.globalMaxConcurrency !== undefined
+        ? { globalMaxConcurrency: input.globalMaxConcurrency }
+        : {})
+    });
+    const leaseToken = toResourceLeaseToken(branchLease);
+    let refMutated = false;
+
+    const inspectSlotIds =
+      input.inspectSlotIds !== undefined && input.inspectSlotIds.length > 0
+        ? input.inspectSlotIds
+        : ["slot-1", "slot-2"];
+    const inspector = new WorktreeCheckoutInspector(
+      {
+        repoRoot: this.#config.repoRoot,
+        worktreesRoot: this.#config.worktreesRoot,
+        slotIds: inspectSlotIds
+      },
+      {
+        repos: this.#repos,
+        git: this.#git,
+        unityDetector: this.#unityDetector,
+        gitProcessDetector: this.#gitProcessDetector
+      }
+    );
+
+    try {
+      // 6. Inspect live `git worktree list --porcelain` checkout ownership & safety.
+      const preInspection = await inspector.inspectCluster(input.projectId, {
+        resolveBranchResourceKey: () => branchLeaseKey
+      });
+      const preOwnership = inspector.findBranchOwnership(preInspection, featureBranch);
+
+      if (preOwnership.checkedOutInPrimary) {
+        throw new WorktreeError(
+          "WT_BRANCH_CHECKED_OUT_IN_PRIMARY_REPO",
+          `Cannot bootstrap feature branch "${featureBranch}": it is checked out in primary repository "${this.#config.repoRoot}". Primary checkout is never mutated automatically.`,
+          { branch: featureBranch, worktreePath: this.#config.repoRoot }
+        );
+      }
+
+      if (preOwnership.unmanagedOwners.length > 0 || preOwnership.conflictingMultipleCheckouts) {
+        throw new WorktreeError(
+          "WT_OWNERSHIP_UNCERTAIN",
+          `Cannot bootstrap feature branch "${featureBranch}": branch has conflicting or unmanaged worktree checkout ownership.`,
+          { branch: featureBranch }
+        );
+      }
+
+      let checkedOutWorktreePath: string | null = null;
+      if (preOwnership.owningSlots.length === 1) {
+        const secondarySlot = preOwnership.owningSlots[0]!;
+        checkedOutWorktreePath = secondarySlot.worktreePath;
+
+        const blockedSlotLease = secondarySlot.holdingSlotLeases.find(
+          (l) => l.status === "recovery_blocked"
+        );
+        if (blockedSlotLease !== undefined) {
+          throw new SchedulerError(
+            "SCH_SLOT_RECOVERY_BLOCKED",
+            `Cannot bootstrap "${featureBranch}": secondary slot "${secondarySlot.slotId}" is recovery_blocked (lease "${blockedSlotLease.id}").`,
+            {
+              projectId: input.projectId,
+              slotId: secondarySlot.slotId,
+              leaseId: blockedSlotLease.id,
+              fencingToken: blockedSlotLease.fencingToken
+            }
+          );
+        }
+        const activeSlotLease = secondarySlot.holdingSlotLeases.find(
+          (l) => l.status === "active"
+        );
+        if (activeSlotLease !== undefined) {
+          throw new WorktreeError(
+            "WT_ACTIVE_LEASE_BLOCKS_OP",
+            `Cannot bootstrap "${featureBranch}": secondary slot "${secondarySlot.slotId}" holds active lease "${activeSlotLease.id}".`,
+            { slotId: secondarySlot.slotId, worktreePath: secondarySlot.worktreePath, branch: featureBranch }
+          );
+        }
+        if (!secondarySlot.unityProbe.probeReliable) {
+          throw new WorktreeError(
+            "WT_UNITY_PROBE_UNCERTAIN",
+            `Cannot bootstrap "${featureBranch}": Unity probe unreliable on secondary slot "${secondarySlot.slotId}".`,
+            { slotId: secondarySlot.slotId, worktreePath: secondarySlot.worktreePath, branch: featureBranch }
+          );
+        }
+        if (secondarySlot.unityProbe.activeProcesses.length > 0) {
+          throw new WorktreeError(
+            "WT_UNITY_PROCESS_ACTIVE",
+            `Cannot bootstrap "${featureBranch}": active Unity process detected on secondary slot "${secondarySlot.slotId}".`,
+            { slotId: secondarySlot.slotId, worktreePath: secondarySlot.worktreePath, branch: featureBranch }
+          );
+        }
+        if (!secondarySlot.gitProcessProbe.probeReliable) {
+          throw new WorktreeError(
+            "WT_GIT_PROBE_UNCERTAIN",
+            `Cannot bootstrap "${featureBranch}": Git probe unreliable on secondary slot "${secondarySlot.slotId}".`,
+            { slotId: secondarySlot.slotId, worktreePath: secondarySlot.worktreePath, branch: featureBranch }
+          );
+        }
+        if (secondarySlot.gitProcessProbe.activeProcesses.length > 0) {
+          throw new WorktreeError(
+            "WT_GIT_PROCESS_ACTIVE",
+            `Cannot bootstrap "${featureBranch}": active Git process detected on secondary slot "${secondarySlot.slotId}".`,
+            { slotId: secondarySlot.slotId, worktreePath: secondarySlot.worktreePath, branch: featureBranch }
+          );
+        }
+        if (!secondarySlot.isClean) {
+          throw new WorktreeError(
+            "WT_DIRTY_WORKING_TREE",
+            `Cannot bootstrap "${featureBranch}": secondary slot "${secondarySlot.slotId}" has uncommitted changes.`,
+            { slotId: secondarySlot.slotId, worktreePath: secondarySlot.worktreePath, branch: featureBranch }
+          );
+        }
+      }
+
+      // 7. Create or locate `feat/<feature-id>` via pure ref creation (`git branch`) without
+      //    mutating primary working tree or overwriting any existing diverged branch.
+      const refCheck = await this.#git.exec(
+        ["show-ref", "--verify", "--quiet", `refs/heads/${featureBranch}`],
+        this.#config.repoRoot
+      );
+
+      let created = false;
+      let matchedExisting = false;
+
+      if (refCheck.exitCode !== 0) {
+        await this.#leaseManager.assertResourceLeaseFencingValid(leaseToken);
+        refMutated = true;
+        await this.#gitOrThrow(
+          ["branch", featureBranch, originCommitSha],
+          this.#config.repoRoot
+        );
+        created = true;
+      } else {
+        const existingCommitRes = await this.#gitOrThrow(
+          ["rev-parse", "--verify", `refs/heads/${featureBranch}^{commit}`],
+          this.#config.repoRoot
+        );
+        const existingCommitSha = assertValidCommitSha(
+          existingCommitRes.stdout,
+          "existing_branch_commit_sha"
+        );
+        const existingTreeRes = await this.#gitOrThrow(
+          ["rev-parse", "--verify", `refs/heads/${featureBranch}^{tree}`],
+          this.#config.repoRoot
+        );
+        const existingTreeSha = assertValidCommitSha(
+          existingTreeRes.stdout,
+          "existing_branch_tree_sha"
+        );
+
+        if (existingCommitSha !== originCommitSha || existingTreeSha !== originTreeSha) {
+          throw new WorktreeError(
+            "WT_BOOTSTRAP_BRANCH_DIVERGED",
+            `Existing branch "${featureBranch}" (${existingCommitSha} / tree ${existingTreeSha}) diverges from expected origin "${originBaseRef}" (${originCommitSha} / tree ${originTreeSha}). Refusing to reset, rebase, or overwrite existing branch.`,
+            { branch: featureBranch, commitSha: existingCommitSha }
+          );
+        }
+        matchedExisting = true;
+      }
+
+      if (input.afterBranchCreateHook !== undefined) {
+        await input.afterBranchCreateHook({
+          featureBranch,
+          created,
+          leaseToken
+        });
+      }
+
+      // 8. Verify exact branch commit/tree & non-conflicting live checkout ownership.
+      const verifiedCommitRes = await this.#gitOrThrow(
+        ["rev-parse", "--verify", `refs/heads/${featureBranch}^{commit}`],
+        this.#config.repoRoot
+      );
+      const baselineCommitSha = assertValidCommitSha(
+        verifiedCommitRes.stdout,
+        "baseline_commit_sha"
+      );
+      const verifiedTreeRes = await this.#gitOrThrow(
+        ["rev-parse", "--verify", `refs/heads/${featureBranch}^{tree}`],
+        this.#config.repoRoot
+      );
+      const baselineTreeSha = assertValidCommitSha(verifiedTreeRes.stdout, "baseline_tree_sha");
+
+      if (baselineCommitSha !== originCommitSha || baselineTreeSha !== originTreeSha) {
+        throw new WorktreeError(
+          "WT_BOOTSTRAP_BRANCH_DIVERGED",
+          `Post-bootstrap verification failed for "${featureBranch}": resolved (${baselineCommitSha}, ${baselineTreeSha}) != expected (${originCommitSha}, ${originTreeSha}).`,
+          { branch: featureBranch, commitSha: baselineCommitSha }
+        );
+      }
+
+      const postEntries = await inspector.listLivePorcelainEntries();
+      const postPrimary = postEntries.find((entry) =>
+        pathsEqual(entry.worktreePath, this.#config.repoRoot)
+      );
+      if (postPrimary?.branchRef === `refs/heads/${featureBranch}`) {
+        throw new WorktreeError(
+          "WT_BRANCH_CHECKED_OUT_IN_PRIMARY_REPO",
+          `Post-bootstrap verification detected "${featureBranch}" checked out in primary repository.`,
+          { branch: featureBranch, worktreePath: this.#config.repoRoot }
+        );
+      }
+      const postBranchOwners = postEntries.filter(
+        (entry) => entry.branchRef === `refs/heads/${featureBranch}`
+      );
+      if (postBranchOwners.length > 1) {
+        throw new WorktreeError(
+          "WT_OWNERSHIP_UNCERTAIN",
+          `Post-bootstrap verification detected duplicate worktree checkouts for "${featureBranch}".`,
+          { branch: featureBranch }
+        );
+      }
+
+      // 9. Inspect Unity source scope read-only to produce deterministic evidence bundle.
+      const lsTreeArgs =
+        this.#config.unityProjectRelativePath.length > 0
+          ? ["ls-tree", "-r", "--name-only", baselineCommitSha, "--", this.#config.unityProjectRelativePath]
+          : ["ls-tree", "-r", "--name-only", baselineCommitSha];
+      const lsTreeRes = await this.#git.exec(lsTreeArgs, this.#config.repoRoot);
+      const sourcePaths =
+        lsTreeRes.exitCode === 0
+          ? lsTreeRes.stdout
+              .replace(/\r\n/g, "\n")
+              .split("\n")
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0)
+              .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+          : [];
+
+      const diffRes = await this.#git.exec(
+        ["diff", "--name-only", `${originCommitSha}..${baselineCommitSha}`],
+        this.#config.repoRoot
+      );
+      const diffFromOriginPaths =
+        diffRes.exitCode === 0
+          ? diffRes.stdout
+              .replace(/\r\n/g, "\n")
+              .split("\n")
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0)
+              .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+          : [];
+
+      // 10. Verify lease fencing & record immutable audit event (T7 -> T9).
+      const auditEvent = await runPureDbTransaction(
+        this.#db,
+        async (tx) => {
+          await this.#leaseManager.assertResourceLeaseFencingValid(leaseToken, tx);
+          return this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              taskId: null,
+              attemptId: null,
+              eventType: "worktree.feature_branch_bootstrapped",
+              actor: input.actor,
+              payload: {
+                feature_id: input.featureId,
+                spec_revision: input.expectedSpecRevision,
+                snapshot_hash: input.expectedSnapshotHash,
+                feature_branch: featureBranch,
+                origin_base_ref: originBaseRef,
+                origin_commit_sha: originCommitSha,
+                origin_tree_sha: originTreeSha,
+                baseline_commit_sha: baselineCommitSha,
+                baseline_tree_sha: baselineTreeSha,
+                created,
+                matched_existing: matchedExisting,
+                idempotency_key: input.idempotencyKey ?? null,
+                lease_id: leaseToken.leaseId,
+                fencing_token: leaseToken.fencingToken,
+                baseline_verification_status: "UNVERIFIED_BASELINE"
+              }
+            },
+            tx
+          );
+        },
+        { operation: "bootstrapFeatureBranchForBaseline.audit", retryOnLockFailure: true }
+      );
+
+      // 11. Release temporary `feature_branch` lease ONLY after clean verification & audit!
+      await this.#leaseManager.releaseResourceLease(leaseToken, input.actor);
+
+      return {
+        projectId: input.projectId,
+        featureRecordId: input.featureRecordId,
+        featureId: input.featureId,
+        specRevisionId: input.specRevisionId,
+        specRevision: input.expectedSpecRevision,
+        snapshotHash: input.expectedSnapshotHash,
+        featureBranch,
+        originBaseRef,
+        originCommitSha,
+        originTreeSha,
+        baselineCommitSha,
+        baselineTreeSha,
+        created,
+        matchedExisting,
+        idempotentReplay: !created && matchedExisting,
+        baselineVerificationStatus: "UNVERIFIED_BASELINE",
+        evidenceBundle: {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          featureId: input.featureId,
+          specRevisionId: input.specRevisionId,
+          specRevision: input.expectedSpecRevision,
+          snapshotHash: input.expectedSnapshotHash,
+          featureBranch,
+          originBaseRef,
+          originCommitSha,
+          originTreeSha,
+          baselineCommitSha,
+          baselineTreeSha,
+          unityProjectRelativePath: this.#config.unityProjectRelativePath,
+          unitySourceFileCount: sourcePaths.length,
+          sampleUnitySourcePaths: sourcePaths.slice(0, 25),
+          diffFromOriginPaths,
+          checkedOutWorktreePath,
+          auditEventId: auditEvent.id,
+          bootstrappedAt: auditEvent.createdAt
+        }
+      };
+    } catch (error) {
+      if (refMutated) {
+        // Crash or failure AFTER `git branch` mutation: NEVER blindly release in `finally`;
+        // leave the temporary lease `recovery_blocked` for WorkflowRecoveryService (P4-T06).
+        try {
+          await this.#leaseManager.markResourceLeaseRecoveryBlocked(
+            leaseToken,
+            `Bootstrap interrupted after branch creation: ${error instanceof Error ? error.message : String(error)}`,
+            input.actor
+          );
+        } catch {
+          // Preserve original failure; lease remains active/expired/recovery_blocked for recovery.
+        }
+      } else {
+        // Pre-mutation validation failure (zero Git refs modified): release clean temporary lease.
+        try {
+          await this.#leaseManager.releaseResourceLease(leaseToken, input.actor);
+        } catch {
+          // Preserve original failure.
+        }
+      }
+      throw error;
+    }
   }
 
   /** Guarded administrative worktree removal; refuses while dirty, Unity active, or leased. */

@@ -311,13 +311,15 @@ export class TaskPersistenceRepository {
     const runId = input.id ?? randomUUID();
 
     return this.#runInTx(executor, async (tx) => {
-      // Lock the parent task row to serialize run_number allocation cleanly.
-      const taskCheck = await tx.query<{ id: string }>(
-        "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
-        [input.taskId]
-      );
-      if (taskCheck.rows[0] === undefined) {
-        throw new RepositoryError("DB_NOT_FOUND", `Task "${input.taskId}" not found.`);
+      // Lock the parent task row to serialize run_number allocation cleanly unless already locked at T5.
+      if (input.taskAlreadyLockedInTx !== true) {
+        const taskCheck = await tx.query<{ id: string }>(
+          "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+          [input.taskId]
+        );
+        if (taskCheck.rows[0] === undefined) {
+          throw new RepositoryError("DB_NOT_FOUND", `Task "${input.taskId}" not found.`);
+        }
       }
 
       const nextNumResult = await tx.query<{ next_num: number }>(
@@ -374,12 +376,14 @@ export class TaskPersistenceRepository {
     }
 
     return this.#runInTx(executor, async (tx) => {
-      const taskCheck = await tx.query<{ id: string }>(
-        "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
-        [input.taskId]
-      );
-      if (taskCheck.rows[0] === undefined) {
-        throw new RepositoryError("DB_NOT_FOUND", `Task "${input.taskId}" not found.`);
+      if (input.taskAlreadyLockedInTx !== true) {
+        const taskCheck = await tx.query<{ id: string }>(
+          "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+          [input.taskId]
+        );
+        if (taskCheck.rows[0] === undefined) {
+          throw new RepositoryError("DB_NOT_FOUND", `Task "${input.taskId}" not found.`);
+        }
       }
 
       const nextNumResult = await tx.query<{ next_num: number }>(

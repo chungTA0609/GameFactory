@@ -16,6 +16,7 @@ export {
   type LeaseHeartbeatHandle,
   type LeaseRecoveryResult,
   type PromoteEligibleTasksResult,
+  type ResourceLeaseToken,
   type ScheduleCycleResult,
   type ScheduledTaskClaim,
   type ScheduleFeatureInput,
@@ -35,11 +36,16 @@ export { evaluateDagSchedule } from "./dag-evaluator.js";
 
 export {
   computeSafeLeaseHeartbeatIntervalMs,
+  formatFeatureBranchLeaseKey,
   formatScopedSlotLeaseKey,
   globalConcurrencyAdvisoryLockKey,
   ResourceLeaseManager,
   toLeaseClaimToken,
-  type AcquireSlotLeaseInput
+  toResourceLeaseToken,
+  type AcquireResourceLeaseInput,
+  type AcquireSlotLeaseInput,
+  type SwapLeasesAtomicallyInput,
+  type SwapLeasesAtomicallyResult
 } from "./leases.js";
 
-export { DagScheduler } from "./scheduler.js";
+export { DagScheduler, findPerTaskUnapprovedExposureTasks } from "./scheduler.js";

@@ -603,6 +603,28 @@ export class AuditUsageLeaseRepository {
     return result.rows.map(mapLeaseRow);
   }
 
+  public async markLeaseRecoveryBlocked(
+    leaseId: string,
+    holderId: string,
+    expectedFencingToken: number,
+    reason: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<ResourceLeaseRecord | undefined> {
+    const result = await executor.query<ResourceLeaseRow>(
+      `
+      UPDATE resource_leases
+      SET status = 'recovery_blocked', recovery_reason = $4
+      WHERE id = $1
+        AND holder_id = $2
+        AND fencing_token = $3
+        AND status = 'active'
+      RETURNING *
+      `,
+      [leaseId, holderId, expectedFencingToken, reason]
+    );
+    return result.rows[0] !== undefined ? mapLeaseRow(result.rows[0]) : undefined;
+  }
+
   public async completeLeaseRecovery(
     input: CompleteLeaseRecoveryInput,
     executor: SqlExecutor = this.#db

@@ -1,4 +1,5 @@
 import type { ReviewGateMode, TaskHandler } from "@game-factory/contracts";
+import type { Tier4bSourceBaselineLockHook } from "../repositories/lock-order.js";
 import type {
   AuditEventRecord,
   LeaseResourceType,
@@ -18,7 +19,11 @@ export const MAX_ALLOWED_SLOTS = 2 as const;
 export const MVP_DEFAULT_SLOT_ID = "slot-1" as const;
 export const DEFAULT_SLOT_RESOURCE_TYPE: LeaseResourceType = "unity_editor";
 
-export interface LeaseClaimToken {
+/**
+ * General fenced resource lease token supporting nullable `taskId` / `attemptId`
+ * (e.g., pre-execution feature branch bootstrap and worktree handoff leases).
+ */
+export interface ResourceLeaseToken {
   readonly leaseId: string;
   readonly projectId: string;
   readonly resourceType: LeaseResourceType;
@@ -26,9 +31,14 @@ export interface LeaseClaimToken {
   readonly slotId: string;
   readonly holderId: string;
   readonly fencingToken: number;
+  readonly taskId: string | null;
+  readonly attemptId: string | null;
+  readonly expiresAt: string;
+}
+
+export interface LeaseClaimToken extends ResourceLeaseToken {
   readonly taskId: string;
   readonly attemptId: string;
-  readonly expiresAt: string;
 }
 
 /**
@@ -43,6 +53,8 @@ export interface WorktreeSlotBinding {
   readonly gitBranch: string;
   readonly slotId: string;
   readonly lease: LeaseClaimToken;
+  /** Optional continuous `feature_branch` lease held alongside the slot lease (P4-T03). */
+  readonly branchLease?: ResourceLeaseToken;
 }
 
 export interface LeaseFencingGuard {
@@ -162,12 +174,22 @@ export interface ScheduleFeatureInput {
    */
   readonly allowedHandlers?: readonly TaskHandler[];
   readonly beforeTaskRef?: string | null;
+  /** Optional sticky-affinity slot preference verified against live Git worktree state (P4-T03). */
+  readonly preferredSlotId?: string;
+  /** Optional Tier 4b source-baseline lock hook (P4-T02/P4-T05 compatibility). */
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+  /**
+   * When true, atomically acquires a fenced `feature_branch` lease alongside the slot lease
+   * inside the claim transaction, honoring per-`resource_type` `globalMaxConcurrency` (P4-T03).
+   */
+  readonly acquireFeatureBranchLease?: boolean;
 }
 
 export interface PromoteEligibleTasksResult {
   readonly evaluation: DagScheduleEvaluation;
   readonly promotedTaskIds: readonly string[];
   readonly alreadyPromotedTaskIds: readonly string[];
+  readonly skippedUnmetDependencyTaskIds?: readonly string[];
 }
 
 export interface ScheduledTaskClaim {
@@ -175,6 +197,8 @@ export interface ScheduledTaskClaim {
   readonly task: TaskRecord;
   readonly attempt: TaskAttemptRecord;
   readonly lease: ResourceLeaseRecord;
+  /** Present when a `feature_branch` lease was atomically acquired with the claim. */
+  readonly branchLeaseRecord?: ResourceLeaseRecord;
   readonly slot: WorktreeSlotBinding;
   readonly specRevision: string;
   readonly snapshotHash: string;
@@ -221,6 +245,7 @@ export interface StartClaimedTaskInput {
 
 export interface StartClaimedTaskResult extends TransitionAttemptResult {
   readonly lease: ResourceLeaseRecord;
+  readonly branchLease?: ResourceLeaseRecord;
 }
 
 export interface LeaseRecoveryResult {

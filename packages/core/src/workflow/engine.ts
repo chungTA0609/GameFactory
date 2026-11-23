@@ -472,8 +472,12 @@ export class WorkflowEngine {
 
   /**
    * Created -> Ready:
-   * Enforces exact immutable spec approval, valid handler budget policy, and
-   * atomically creates the initial run, initial Ready attempt, and audit event.
+   * Enforces exact immutable spec approval (F03), locks the target task (`FOR UPDATE`) and
+   * all direct upstream `task_dependencies` (`FOR SHARE`) in strict ascending `ORDER BY id ASC`
+   * order inside the mutation transaction, rechecks upstream dependency release eligibility
+   * against the authoritative `review_gate_mode` (preventing stale pre-tx promotion races),
+   * verifies handler budget policy, and atomically creates the initial run, Ready attempt,
+   * and audit event.
    */
   public async markTaskReady(input: MarkTaskReadyInput): Promise<MarkTaskReadyResult> {
     try {
@@ -488,97 +492,202 @@ export class WorkflowEngine {
             input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : undefined
           );
 
+          const feature = await this.#repos.projects.getFeatureById(approval.featureRecordId, tx);
+          if (feature === undefined || feature.projectId !== approval.projectId) {
+            throw new WorkflowError(
+              "WF_ENTITY_NOT_FOUND",
+              `Owning feature "${approval.featureRecordId}" for spec revision "${input.expectedSpecRevisionId}" does not exist.`,
+              { featureRecordId: approval.featureRecordId, specRevisionId: input.expectedSpecRevisionId }
+            );
+          }
+          const reviewGateMode = assertValidReviewGateMode(feature.reviewGateMode);
+
+          // Query direct upstream DAG dependencies for the target task inside the transaction
+          // and lock [target, ...directUpstreams] in deterministic ascending ID order (Tier 5)
+          // so concurrent promotions/claims/reworks can never deadlock or race on stale state.
+          const depRowsRes = await tx.query<{ readonly depends_on_task_id: string }>(
+            `
+            SELECT depends_on_task_id
+            FROM task_dependencies
+            WHERE spec_revision_id = $1 AND task_id = $2
+            ORDER BY depends_on_task_id ASC
+            `,
+            [input.expectedSpecRevisionId, input.taskId]
+          );
+          const directUpstreamIds = [
+            ...new Set(
+              depRowsRes.rows
+                .map((row) => row.depends_on_task_id)
+                .filter((depId): depId is string => typeof depId === "string" && depId.length > 0)
+            )
+          ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+          if (directUpstreamIds.includes(input.taskId)) {
+            throw new WorkflowError(
+              "WF_DEPENDENCY_NOT_READY",
+              `Task "${input.taskId}" declares a forbidden self-dependency.`,
+              {
+                taskId: input.taskId,
+                specRevisionId: input.expectedSpecRevisionId,
+                blockingTaskIds: [input.taskId]
+              }
+            );
+          }
+
+          const upstreamsBefore = directUpstreamIds.filter((depId) => depId < input.taskId);
+          const upstreamsAfter = directUpstreamIds.filter((depId) => depId > input.taskId);
+
+          if (upstreamsBefore.length > 0) {
+            await tx.query(
+              "SELECT id FROM tasks WHERE spec_revision_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR SHARE",
+              [input.expectedSpecRevisionId, upstreamsBefore]
+            );
+          }
+
           const task = await this.#lockTask(input.taskId, input.expectedSpecRevisionId, tx);
-        if (
-          task.projectId !== approval.projectId ||
-          task.featureRecordId !== approval.featureRecordId
-        ) {
-          throw new WorkflowError(
-            "WF_SPEC_FEATURE_MISMATCH",
-            `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
-            { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
-          );
-        }
-        assertTransitionAllowed(task.currentState, "Ready", { taskId: task.id });
-        if (task.currentState !== "Created") {
-          throw new WorkflowError(
-            "WF_STALE_STATE",
-            `markTaskReady requires task in state "Created" (found "${task.currentState}").`,
-            { taskId: task.id, fromState: task.currentState, toState: "Ready" }
-          );
-        }
 
-        const budgetIssues = validateTaskBudgetForReady({
-          handler: task.handler,
-          maxTokens: task.maxTokens,
-          maxTurns: task.maxTurns,
-          compileRetries: task.compileRetries
-        });
-        if (budgetIssues.length > 0) {
-          throw new WorkflowError(
-            "WF_BUDGET_POLICY_VIOLATION",
-            budgetIssues.map((i) => `${i.code}: ${i.message}`).join("; "),
-            { taskId: task.id, fromState: "Created", toState: "Ready" }
-          );
-        }
+          if (upstreamsAfter.length > 0) {
+            await tx.query(
+              "SELECT id FROM tasks WHERE spec_revision_id = $1 AND id = ANY($2::uuid[]) ORDER BY id ASC FOR SHARE",
+              [input.expectedSpecRevisionId, upstreamsAfter]
+            );
+          }
 
-        const taskRun = await this.#repos.tasks.createTaskRun(
-          {
-            projectId: task.projectId,
-            featureRecordId: task.featureRecordId,
-            specRevisionId: task.specRevisionId,
-            taskId: task.id,
-            idempotencyKey: input.runIdempotencyKey,
-            status: "ready",
-            beforeTaskRef: input.beforeTaskRef ?? null
-          },
-          tx
-        );
+          if (
+            task.projectId !== approval.projectId ||
+            task.featureRecordId !== approval.featureRecordId
+          ) {
+            throw new WorkflowError(
+              "WF_SPEC_FEATURE_MISMATCH",
+              `Task "${task.id}" belongs to feature "${task.featureRecordId}", not approved revision's feature "${approval.featureRecordId}".`,
+              { taskId: task.id, specRevisionId: input.expectedSpecRevisionId }
+            );
+          }
 
-        const attempt = await this.#repos.tasks.createTaskAttempt(
-          {
-            taskRunId: taskRun.id,
-            taskId: task.id,
-            specRevisionId: task.specRevisionId,
-            attemptKind: "initial",
-            state: "Ready",
-            idempotencyKey: input.attemptIdempotencyKey,
-            beforeTaskRef: input.beforeTaskRef ?? null
-          },
-          tx
-        );
-
-        await tx.query("UPDATE tasks SET current_state = 'Ready', updated_at = NOW() WHERE id = $1", [
-          task.id
-        ]);
-        const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
-        if (updatedTask === undefined) {
-          throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" vanished.`, {
-            taskId: task.id
-          });
-        }
-
-        const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
-          {
-            projectId: task.projectId,
-            featureRecordId: task.featureRecordId,
-            specRevisionId: task.specRevisionId,
-            taskId: task.id,
-            attemptId: attempt.id,
-            eventType: "task.transition.ready",
-            actor: input.actor,
-            payload: {
-              from_state: "Created",
-              to_state: "Ready",
-              spec_revision: input.expectedSpecRevision,
-              snapshot_hash: input.expectedSnapshotHash,
-              task_run_id: taskRun.id
+          if (directUpstreamIds.length > 0) {
+            const unmetTaskIds: string[] = [];
+            const unmetDetails: string[] = [];
+            for (const depId of directUpstreamIds) {
+              const upstreamTask = await this.#repos.tasks.getTaskById(depId, tx);
+              if (
+                upstreamTask === undefined ||
+                upstreamTask.specRevisionId !== input.expectedSpecRevisionId
+              ) {
+                unmetTaskIds.push(depId);
+                unmetDetails.push(`${depId}: missing or mismatched spec revision`);
+                continue;
+              }
+              const depEligibility = evaluateDependencyReleaseEligibility(
+                upstreamTask,
+                reviewGateMode
+              );
+              if (!depEligibility.dependencyReleasable) {
+                unmetTaskIds.push(depId);
+                unmetDetails.push(
+                  `${upstreamTask.taskKey}(${upstreamTask.currentState}): ${depEligibility.reason}`
+                );
+              }
             }
-          },
-          tx
-        );
+            if (unmetTaskIds.length > 0) {
+              throw new WorkflowError(
+                "WF_DEPENDENCY_NOT_READY",
+                `Cannot promote task "${task.taskKey}" (${task.id}) to Ready: direct upstream dependency release eligibility not satisfied (${unmetDetails.join("; ")}).`,
+                {
+                  projectId: task.projectId,
+                  featureRecordId: task.featureRecordId,
+                  specRevisionId: input.expectedSpecRevisionId,
+                  taskId: task.id,
+                  fromState: task.currentState,
+                  toState: "Ready",
+                  blockingTaskIds: unmetTaskIds
+                }
+              );
+            }
+          }
 
-        return { task: updatedTask, taskRun, attempt, auditEvent };
+          assertTransitionAllowed(task.currentState, "Ready", { taskId: task.id });
+          if (task.currentState !== "Created") {
+            throw new WorkflowError(
+              "WF_STALE_STATE",
+              `markTaskReady requires task in state "Created" (found "${task.currentState}").`,
+              { taskId: task.id, fromState: task.currentState, toState: "Ready" }
+            );
+          }
+
+          const budgetIssues = validateTaskBudgetForReady({
+            handler: task.handler,
+            maxTokens: task.maxTokens,
+            maxTurns: task.maxTurns,
+            compileRetries: task.compileRetries
+          });
+          if (budgetIssues.length > 0) {
+            throw new WorkflowError(
+              "WF_BUDGET_POLICY_VIOLATION",
+              budgetIssues.map((i) => `${i.code}: ${i.message}`).join("; "),
+              { taskId: task.id, fromState: "Created", toState: "Ready" }
+            );
+          }
+
+          const taskRun = await this.#repos.tasks.createTaskRun(
+            {
+              projectId: task.projectId,
+              featureRecordId: task.featureRecordId,
+              specRevisionId: task.specRevisionId,
+              taskId: task.id,
+              idempotencyKey: input.runIdempotencyKey,
+              status: "ready",
+              beforeTaskRef: input.beforeTaskRef ?? null,
+              taskAlreadyLockedInTx: true
+            },
+            tx
+          );
+
+          const attempt = await this.#repos.tasks.createTaskAttempt(
+            {
+              taskRunId: taskRun.id,
+              taskId: task.id,
+              specRevisionId: task.specRevisionId,
+              attemptKind: "initial",
+              state: "Ready",
+              idempotencyKey: input.attemptIdempotencyKey,
+              beforeTaskRef: input.beforeTaskRef ?? null,
+              taskAlreadyLockedInTx: true
+            },
+            tx
+          );
+
+          await tx.query("UPDATE tasks SET current_state = 'Ready', updated_at = NOW() WHERE id = $1", [
+            task.id
+          ]);
+          const updatedTask = await this.#repos.tasks.getTaskById(task.id, tx);
+          if (updatedTask === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${task.id}" vanished.`, {
+              taskId: task.id
+            });
+          }
+
+          const auditEvent = await this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: task.projectId,
+              featureRecordId: task.featureRecordId,
+              specRevisionId: task.specRevisionId,
+              taskId: task.id,
+              attemptId: attempt.id,
+              eventType: "task.transition.ready",
+              actor: input.actor,
+              payload: {
+                from_state: "Created",
+                to_state: "Ready",
+                spec_revision: input.expectedSpecRevision,
+                snapshot_hash: input.expectedSnapshotHash,
+                task_run_id: taskRun.id,
+                verified_upstream_task_ids: directUpstreamIds
+              }
+            },
+            tx
+          );
+
+          return { task: updatedTask, taskRun, attempt, auditEvent };
         },
         { operation: "markTaskReady", retryOnLockFailure: true }
       );

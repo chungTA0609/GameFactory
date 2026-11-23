@@ -36,6 +36,7 @@ function toDispatchedHandlerOutcome(result: StatelessWorkerRunResult): Dispatche
     errorCode: result.errorCode,
     commitSha: result.commitRecord?.commitSha ?? null,
     leaseAlreadyReleased: result.leaseReleased,
+    ...(result.leaseRetainedForRecovery === true ? { leaseRetainedForRecovery: true } : {}),
     humanReviewCompleted: false,
     metadata: {
       packetHash: result.packetHash,

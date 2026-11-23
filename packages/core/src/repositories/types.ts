@@ -310,6 +310,8 @@ export interface CreateTaskRunInput {
   readonly idempotencyKey: string;
   readonly status?: TaskRunStatus;
   readonly beforeTaskRef?: string | null;
+  /** Caller already locked `tasks` row FOR UPDATE in the active tx (prevents T6 -> T5 re-lock). */
+  readonly taskAlreadyLockedInTx?: boolean;
 }
 
 export interface TaskAttemptRecord {
@@ -347,6 +349,8 @@ export interface CreateTaskAttemptInput {
   /** Bounded diagnostic slice copied ONLY into compile_retry attempts from the immediately preceding failed attempt. */
   readonly errorSlice?: string | null;
   readonly beforeTaskRef?: string | null;
+  /** Caller already locked `tasks` row FOR UPDATE in the active tx (prevents T6 -> T5 re-lock). */
+  readonly taskAlreadyLockedInTx?: boolean;
 }
 
 export interface ReviewActionRecord {

@@ -149,7 +149,9 @@ export class RuleBasedTaskDispatcher {
         routingDecision: rawDecision
       });
 
-      if (outcome.leaseAlreadyReleased === true) {
+      if (outcome.leaseRetainedForRecovery === true) {
+        leaseReleased = false;
+      } else if (outcome.leaseAlreadyReleased === true) {
         leaseReleased = true;
       } else {
         leaseReleased = await this.#releaseLeaseBestEffort(claim, input.actor);

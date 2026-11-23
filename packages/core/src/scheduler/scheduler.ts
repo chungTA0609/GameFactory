@@ -2,13 +2,15 @@ import {
   DETERMINISTIC_HANDLERS,
   LLM_HANDLERS,
   validateTasksDocument,
+  type ReviewGateMode,
   type TaskHandler
 } from "@game-factory/contracts";
 import {
   runPureDbTransaction,
   type FactoryRepositories,
   type LeaseResourceType,
-  type TaskState,
+  type ResourceLeaseRecord,
+  type TaskRecord,
   type TransactionalDatabase
 } from "../repositories/index.js";
 import { WorkflowError } from "../workflow/errors.js";
@@ -17,9 +19,11 @@ import { assertValidReviewGateMode } from "../workflow/state-machine.js";
 import { evaluateDagSchedule } from "./dag-evaluator.js";
 import { SchedulerError } from "./errors.js";
 import {
+  formatFeatureBranchLeaseKey,
   globalConcurrencyAdvisoryLockKey,
   ResourceLeaseManager,
-  toLeaseClaimToken
+  toLeaseClaimToken,
+  toResourceLeaseToken
 } from "./leases.js";
 import {
   DEFAULT_SLOT_RESOURCE_TYPE,
@@ -40,6 +44,31 @@ const ALL_KNOWN_TASK_HANDLERS: ReadonlySet<string> = new Set([
   ...DETERMINISTIC_HANDLERS,
   ...LLM_HANDLERS
 ]);
+
+/**
+ * Enforces approved `P4-DEC-004 Option A` (`per_task` conservative unapproved same-feature
+ * commit exposure gating): under `reviewGateMode === "per_task"`, no other task `T` may be
+ * claimed on `feat/<feature-id>` while another task `P !== T` in the active spec revision
+ * holds an unapproved commit (either currently in `Human Review`, or non-`Completed` with a
+ * non-null `latestCommitSha`). Under `milestone_only`, non-milestone tasks in `Human Review`
+ * do not block independent tasks (DAG & milestone rules still apply via `evaluateDagSchedule`).
+ */
+export function findPerTaskUnapprovedExposureTasks(
+  tasks: readonly TaskRecord[],
+  candidateTaskId: string,
+  reviewGateMode: ReviewGateMode
+): readonly TaskRecord[] {
+  if (reviewGateMode !== "per_task") {
+    return [];
+  }
+  return tasks.filter(
+    (other) =>
+      other.id !== candidateTaskId &&
+      other.currentState !== "Completed" &&
+      (other.currentState === "Human Review" ||
+        (other.latestCommitSha !== null && other.latestCommitSha.trim().length > 0))
+  );
+}
 
 interface NormalizedHandlerFilter {
   readonly list: readonly TaskHandler[];
@@ -326,6 +355,7 @@ export class DagScheduler {
       | "deniedScopePrefixes"
       | "allowedHandlers"
       | "beforeTaskRef"
+      | "tier4bLockHook"
     >
   ): Promise<PromoteEligibleTasksResult> {
     const handlerFilter = normalizeAllowedHandlers(input.allowedHandlers);
@@ -352,6 +382,7 @@ export class DagScheduler {
 
     const promotedTaskIds: string[] = [];
     const alreadyPromotedTaskIds: string[] = [];
+    const skippedUnmetDependencyTaskIds: string[] = [];
 
     for (const task of promotableCandidates) {
       const runIdempotencyKey = `sched:${input.specRevisionId}:${task.taskKey}:run:1`;
@@ -365,10 +396,16 @@ export class DagScheduler {
           actor: input.actor,
           runIdempotencyKey,
           attemptIdempotencyKey,
-          beforeTaskRef: input.beforeTaskRef ?? null
+          beforeTaskRef: input.beforeTaskRef ?? null,
+          ...(input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : {})
         });
         promotedTaskIds.push(task.id);
       } catch (error) {
+        if (error instanceof WorkflowError && error.code === "WF_DEPENDENCY_NOT_READY") {
+          // Upstream dependency transitioned concurrently before promotion tx locked it; fail closed.
+          skippedUnmetDependencyTaskIds.push(task.id);
+          continue;
+        }
         if (
           error instanceof WorkflowError &&
           (error.code === "WF_STALE_STATE" ||
@@ -384,7 +421,9 @@ export class DagScheduler {
     }
 
     const refreshedTasks =
-      promotedTaskIds.length > 0 || alreadyPromotedTaskIds.length > 0
+      promotedTaskIds.length > 0 ||
+      alreadyPromotedTaskIds.length > 0 ||
+      skippedUnmetDependencyTaskIds.length > 0
         ? await this.#repos.tasks.listTasksBySpecRevision(input.specRevisionId)
         : initialTasks;
 
@@ -398,7 +437,12 @@ export class DagScheduler {
       validatedTaskKeyOrder: validated.validatedTaskKeyOrder
     });
 
-    return { evaluation, promotedTaskIds, alreadyPromotedTaskIds };
+    return {
+      evaluation,
+      promotedTaskIds,
+      alreadyPromotedTaskIds,
+      ...(skippedUnmetDependencyTaskIds.length > 0 ? { skippedUnmetDependencyTaskIds } : {})
+    };
   }
 
   /**
@@ -482,18 +526,36 @@ export class DagScheduler {
       };
     }
 
-    // 4. Filter claimable Ready tasks by active leases and optional handler allowlist
-    //    BEFORE claiming or acquiring any slot lease (preserving deterministic priority order).
+    // 4. Filter claimable Ready tasks by active leases, optional handler allowlist, and
+    //    P4-DEC-004 Option A `per_task` unapproved same-feature exposure policy BEFORE acquiring
+    //    any slot lease (preserving deterministic priority order).
     const activeLeaseTaskIds = new Set(
       holdingLeases
         .map((lease) => lease.taskId)
         .filter((taskId): taskId is string => taskId !== null)
     );
-    const eligibleReadyTasks = evaluation.claimableReady.filter(
-      (task) =>
-        !activeLeaseTaskIds.has(task.id) &&
-        (handlerFilter === undefined || handlerFilter.set.has(task.handler))
-    );
+    const allCurrentTasks = evaluation.statuses.map((status) => status.task);
+    const perTaskBlockedKeys = new Set<string>();
+    const eligibleReadyTasks = evaluation.claimableReady.filter((task) => {
+      if (activeLeaseTaskIds.has(task.id)) {
+        return false;
+      }
+      if (handlerFilter !== undefined && !handlerFilter.set.has(task.handler)) {
+        return false;
+      }
+      const unapprovedExposure = findPerTaskUnapprovedExposureTasks(
+        allCurrentTasks,
+        task.id,
+        validated.reviewGateMode
+      );
+      if (unapprovedExposure.length > 0) {
+        for (const blocking of unapprovedExposure) {
+          perTaskBlockedKeys.add(blocking.taskKey);
+        }
+        return false;
+      }
+      return true;
+    });
 
     if (eligibleReadyTasks.length === 0) {
       const featureCompletion = await this.#workflow.checkFeatureCompletionEligibility({
@@ -519,17 +581,19 @@ export class DagScheduler {
 
       const reason = featureCompletion.eligibleForCompletion
         ? "No runnable tasks remain; feature has satisfied all review and completion gates."
-        : handlerFilter !== undefined && skippedByHandler.length > 0
-          ? `No runnable tasks match allowed handler(s) [${handlerFilter.list.join(", ")}]; ${skippedByHandler.length} eligible task(s) with non-matching handler(s) [${skippedHandlerNames.join(", ")}] remain untouched.`
-          : evaluation.waitingForHumanReview.length > 0
-            ? "No runnable tasks remain; waiting for explicit Human Review decisions."
-            : evaluation.failedTasks.length > 0
-              ? "No runnable tasks remain; failed task(s) awaiting P0-05 retry/block resolution."
-              : evaluation.blockedTasks.length > 0
-                ? "No runnable tasks remain; task(s) are Blocked pending human intervention."
-                : handlerFilter !== undefined
-                  ? `No runnable tasks matching allowed handler(s) [${handlerFilter.list.join(", ")}] are currently eligible.`
-                  : "No runnable tasks are currently eligible.";
+        : perTaskBlockedKeys.size > 0
+          ? `Blocked under per_task review_gate_mode (P4-DEC-004 Option A): unapproved same-feature task(s) [${[...perTaskBlockedKeys].sort().join(", ")}] hold unreviewed work on "${validated.featureGitBranch}".`
+          : handlerFilter !== undefined && skippedByHandler.length > 0
+            ? `No runnable tasks match allowed handler(s) [${handlerFilter.list.join(", ")}]; ${skippedByHandler.length} eligible task(s) with non-matching handler(s) [${skippedHandlerNames.join(", ")}] remain untouched.`
+            : evaluation.waitingForHumanReview.length > 0
+              ? "No runnable tasks remain; waiting for explicit Human Review decisions."
+              : evaluation.failedTasks.length > 0
+                ? "No runnable tasks remain; failed task(s) awaiting P0-05 retry/block resolution."
+                : evaluation.blockedTasks.length > 0
+                  ? "No runnable tasks remain; task(s) are Blocked pending human intervention."
+                  : handlerFilter !== undefined
+                    ? `No runnable tasks matching allowed handler(s) [${handlerFilter.list.join(", ")}] are currently eligible.`
+                    : "No runnable tasks are currently eligible.";
 
       return {
         status: "idle",
@@ -540,172 +604,382 @@ export class DagScheduler {
       };
     }
 
-    // 5. Atomically lock candidate task row (FOR SHARE), verify Ready state + handler +
-    //    latest Ready attempt inside the transaction, and claim the free slot lease.
+    // 5. Atomically lock in strict ascending canonical tier order:
+    //    T1 pg_advisory_xact_lock (sorted resource types) ->
+    //    T2 features(S) -> T3 spec_revisions(S) -> T4a spec_approvals(S) -> [T4b(S)] ->
+    //    T5 ALL revision tasks ORDER BY id ASC (S) + in-tx DAG & per_task revalidation ->
+    //    T6 task_attempts ORDER BY id ASC (S) ->
+    //    T7 resource_leases check + acquisition ->
+    //    T9 audit_events (I).
     const leaseTtlMs = input.leaseTtlMs ?? this.#defaultLeaseTtlMs;
+    const acquireBranchLease = input.acquireFeatureBranchLease === true;
+    const featureBranchResourceKey = formatFeatureBranchLeaseKey(
+      input.projectId,
+      input.featureRecordId
+    );
+    const tier1ResourceTypes: readonly LeaseResourceType[] = [
+      ...new Set<LeaseResourceType>(
+        acquireBranchLease ? ["feature_branch", this.#slotResourceType] : [this.#slotResourceType]
+      )
+    ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
     try {
       let globalCeilingBlocked: {
-        readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+        readonly activeLeases: readonly ResourceLeaseRecord[];
         readonly count: number;
+        readonly resourceType: LeaseResourceType;
       } | null = null;
       let projectSlotsExhausted: {
-        readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
-        readonly blockedLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+        readonly activeLeases: readonly ResourceLeaseRecord[];
+        readonly blockedLeases: readonly ResourceLeaseRecord[];
       } | null = null;
+      let perTaskExposureBlockedInTx: readonly string[] | null = null;
 
       for (const candidateTask of eligibleReadyTasks) {
         const claimed = await runPureDbTransaction(
           this.#db,
           async (tx) => {
-          // Enforce mandatory atomic cross-project global concurrency admission via
-          // pg_advisory_xact_lock regardless of caller options (FRR-006).
-          await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
-            globalConcurrencyAdvisoryLockKey(this.#slotResourceType)
-          ]);
-          const globalHoldingInTx = await this.#repos.telemetryLeases.listAllHoldingLeases(
-            this.#slotResourceType,
-            tx
-          );
-          if (globalHoldingInTx.length >= this.#globalMaxConcurrency) {
-            globalCeilingBlocked = {
-              activeLeases: globalHoldingInTx.filter((lease) => lease.status === "active"),
-              count: globalHoldingInTx.length
-            };
-            return undefined;
-          }
-
-          // Re-compute and deterministically select the first available slot INSIDE the
-          // protected transaction so two concurrent schedulers on a 2-slot project claim
-          // slot-1 and slot-2 cleanly without colliding on slot-1 (FRR-006).
-          const projectHoldingInTx = await this.#repos.telemetryLeases.listHoldingLeases(
-            input.projectId,
-            this.#slotResourceType,
-            tx
-          );
-          const heldInTx = new Set(projectHoldingInTx.map((lease) => lease.slotId));
-          const chosenSlotId = this.#slotIds.find((slotId) => !heldInTx.has(slotId));
-          if (chosenSlotId === undefined) {
-            projectSlotsExhausted = {
-              activeLeases: projectHoldingInTx.filter((lease) => lease.status === "active"),
-              blockedLeases: projectHoldingInTx.filter((lease) => lease.status === "recovery_blocked")
-            };
-            return undefined;
-          }
-
-          // Re-verify exact human approval, non-rejection, and active revision inside the
-          // claim transaction (FOR SHARE) before locking the task and acquiring a slot lease,
-          // closing the TOCTOU window against concurrent rejection or revision superseding.
-          await this.#workflow.assertSpecRevisionApproved(
-            input.specRevisionId,
-            input.expectedSpecRevision,
-            input.expectedSnapshotHash,
-            tx,
-            {
-              expectedProjectId: input.projectId,
-              expectedFeatureRecordId: input.featureRecordId
+            // Tier 1: Mandatory atomic cross-project global concurrency admission via
+            // pg_advisory_xact_lock in deterministic sorted resource_type order (FRR-006 / P4-T03).
+            for (const rt of tier1ResourceTypes) {
+              await tx.query("SELECT pg_advisory_xact_lock($1::bigint)", [
+                globalConcurrencyAdvisoryLockKey(rt)
+              ]);
             }
-          );
 
-          const lockedTaskRes = await tx.query<{
-            id: string;
-            current_state: TaskState;
-            handler: TaskHandler;
-            spec_revision_id: string;
-          }>(
-            `
-            SELECT id, current_state, handler, spec_revision_id
-            FROM tasks
-            WHERE id = $1 AND spec_revision_id = $2
-            FOR SHARE
-            `,
-            [candidateTask.id, input.specRevisionId]
-          );
+            // Tiers 2 -> 3 -> 4a -> [4b]: Re-verify exact human approval, non-rejection, and
+            // active immutable revision inside the claim transaction (FOR SHARE) before T5 tasks.
+            await this.#workflow.assertSpecRevisionApproved(
+              input.specRevisionId,
+              input.expectedSpecRevision,
+              input.expectedSnapshotHash,
+              tx,
+              {
+                expectedProjectId: input.projectId,
+                expectedFeatureRecordId: input.featureRecordId,
+                ...(input.tier4bLockHook !== undefined
+                  ? { tier4bLockHook: input.tier4bLockHook }
+                  : {})
+              }
+            );
 
-          const lockedTask = lockedTaskRes.rows[0];
-          if (
-            lockedTask === undefined ||
-            lockedTask.current_state !== "Ready" ||
-            (handlerFilter !== undefined && !handlerFilter.set.has(lockedTask.handler))
-          ) {
-            return undefined;
-          }
+            const lockedFeature = await this.#repos.projects.getFeatureById(
+              input.featureRecordId,
+              tx
+            );
+            if (lockedFeature === undefined || lockedFeature.projectId !== input.projectId) {
+              return undefined;
+            }
+            const inTxReviewGateMode = assertValidReviewGateMode(lockedFeature.reviewGateMode);
 
-          // Tier 6: Lock candidate task_attempts FOR SHARE before Tier 7 lease creation (P4-T02).
-          await tx.query(
-            "SELECT id FROM task_attempts WHERE task_id = $1 ORDER BY id ASC FOR SHARE",
-            [candidateTask.id]
-          );
+            // Tier 5: Lock ALL tasks of the active spec revision in deterministic ORDER BY id ASC
+            // (FOR SHARE) and revalidate DAG dependency eligibility + per_task exposure INSIDE the
+            // transaction so concurrent claims can never bypass stale dependency or review state.
+            await tx.query(
+              `
+              SELECT id
+              FROM tasks
+              WHERE spec_revision_id = $1
+              ORDER BY id ASC
+              FOR SHARE
+              `,
+              [input.specRevisionId]
+            );
 
-          const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(
-            candidateTask.id,
-            tx
-          );
-          if (
-            latestAttempt === undefined ||
-            latestAttempt.state !== "Ready" ||
-            latestAttempt.specRevisionId !== input.specRevisionId
-          ) {
-            return undefined;
-          }
-
-          const acquired = await this.#leaseManager.acquireSlotLease(
-            {
-              projectId: input.projectId,
-              slotId: chosenSlotId,
-              resourceType: this.#slotResourceType,
-              holderId: input.holderId,
-              taskId: candidateTask.id,
-              attemptId: latestAttempt.id,
-              ttlMs: leaseTtlMs,
-              ownerPid: input.ownerPid ?? null,
-              ownerHostname: input.ownerHostname ?? null,
-              actor: input.actor,
-              globalMaxConcurrency: this.#globalMaxConcurrency,
-              globalCapacityVerifiedInTx: true
-            },
-            tx
-          );
-
-          await this.#repos.telemetryLeases.appendAuditEvent(
-            {
-              projectId: input.projectId,
+            const inTxTasks = await this.#repos.tasks.listTasksBySpecRevision(
+              input.specRevisionId,
+              tx
+            );
+            const inTxDependencies = await this.#repos.tasks.listDependenciesBySpecRevision(
+              input.specRevisionId,
+              tx
+            );
+            const inTxEvaluation = evaluateDagSchedule({
               featureRecordId: input.featureRecordId,
               specRevisionId: input.specRevisionId,
-              taskId: candidateTask.id,
-              attemptId: latestAttempt.id,
-              eventType: "scheduler.task_claimed",
-              actor: input.actor,
-              payload: {
-                task_key: candidateTask.taskKey,
-                handler: lockedTask.handler,
-                allowed_handlers: handlerFilter?.list ?? null,
-                slot_id: chosenSlotId,
-                lease_id: acquired.id,
-                fencing_token: acquired.fencingToken,
-                review_gate_mode: validated.reviewGateMode
-              }
-            },
-            tx
-          );
+              reviewGateMode: inTxReviewGateMode,
+              specApproved: true,
+              tasks: inTxTasks,
+              dependencies: inTxDependencies,
+              validatedTaskKeyOrder: validated.validatedTaskKeyOrder
+            });
 
-          return {
-            attempt: latestAttempt,
-            lease: acquired
-          };
+            const lockedCandidate = inTxEvaluation.claimableReady.find(
+              (task) => task.id === candidateTask.id
+            );
+            if (
+              lockedCandidate === undefined ||
+              lockedCandidate.currentState !== "Ready" ||
+              (handlerFilter !== undefined && !handlerFilter.set.has(lockedCandidate.handler))
+            ) {
+              return undefined;
+            }
+
+            const inTxExposureBlockers = findPerTaskUnapprovedExposureTasks(
+              inTxTasks,
+              lockedCandidate.id,
+              inTxReviewGateMode
+            );
+            if (inTxExposureBlockers.length > 0) {
+              perTaskExposureBlockedInTx = inTxExposureBlockers
+                .map((t) => t.taskKey)
+                .sort((a, b) => a.localeCompare(b));
+              return undefined;
+            }
+
+            // Tier 6: Lock candidate task_attempts FOR SHARE in ORDER BY id ASC before Tier 7.
+            await tx.query(
+              "SELECT id FROM task_attempts WHERE task_id = $1 ORDER BY id ASC FOR SHARE",
+              [candidateTask.id]
+            );
+
+            const latestAttempt = await this.#repos.tasks.getLatestAttemptForTask(
+              candidateTask.id,
+              tx
+            );
+            if (
+              latestAttempt === undefined ||
+              latestAttempt.state !== "Ready" ||
+              latestAttempt.specRevisionId !== input.specRevisionId
+            ) {
+              return undefined;
+            }
+
+            // Tier 7: Re-verify global & project holding leases INSIDE the protected transaction
+            // strictly AFTER T2..T6 locks to preserve canonical T1..T9 ascending lock order.
+            const globalSlotHoldingInTx = await this.#repos.telemetryLeases.listAllHoldingLeases(
+              this.#slotResourceType,
+              tx
+            );
+            if (globalSlotHoldingInTx.length >= this.#globalMaxConcurrency) {
+              globalCeilingBlocked = {
+                activeLeases: globalSlotHoldingInTx.filter((lease) => lease.status === "active"),
+                count: globalSlotHoldingInTx.length,
+                resourceType: this.#slotResourceType
+              };
+              return undefined;
+            }
+
+            if (acquireBranchLease) {
+              const globalBranchHoldingInTx =
+                await this.#repos.telemetryLeases.listAllHoldingLeases("feature_branch", tx);
+              const existingBranchLease = globalBranchHoldingInTx.find(
+                (lease) =>
+                  lease.projectId === input.projectId &&
+                  lease.resourceKey === featureBranchResourceKey
+              );
+              if (existingBranchLease !== undefined) {
+                if (existingBranchLease.status === "recovery_blocked") {
+                  projectSlotsExhausted = {
+                    activeLeases: [],
+                    blockedLeases: [existingBranchLease]
+                  };
+                  return undefined;
+                }
+                globalCeilingBlocked = {
+                  activeLeases: [existingBranchLease],
+                  count: globalBranchHoldingInTx.length,
+                  resourceType: "feature_branch"
+                };
+                return undefined;
+              }
+              if (globalBranchHoldingInTx.length >= this.#globalMaxConcurrency) {
+                globalCeilingBlocked = {
+                  activeLeases: globalBranchHoldingInTx.filter(
+                    (lease) => lease.status === "active"
+                  ),
+                  count: globalBranchHoldingInTx.length,
+                  resourceType: "feature_branch"
+                };
+                return undefined;
+              }
+            }
+
+            const projectHoldingInTx = await this.#repos.telemetryLeases.listHoldingLeases(
+              input.projectId,
+              this.#slotResourceType,
+              tx
+            );
+            if (projectHoldingInTx.some((lease) => lease.taskId === candidateTask.id)) {
+              return undefined;
+            }
+            const heldInTx = new Set(projectHoldingInTx.map((lease) => lease.slotId));
+
+            let chosenSlotId: string | undefined;
+            if (input.preferredSlotId !== undefined) {
+              if (!this.#slotIds.includes(input.preferredSlotId)) {
+                throw new SchedulerError(
+                  "SCH_INVALID_INPUT",
+                  `preferredSlotId "${input.preferredSlotId}" is not in configured slots [${this.#slotIds.join(", ")}].`,
+                  { projectId: input.projectId, slotId: input.preferredSlotId }
+                );
+              }
+              if (!heldInTx.has(input.preferredSlotId)) {
+                chosenSlotId = input.preferredSlotId;
+              } else {
+                const preferredLeases = projectHoldingInTx.filter(
+                  (lease) => lease.slotId === input.preferredSlotId
+                );
+                projectSlotsExhausted = {
+                  activeLeases: preferredLeases.filter((lease) => lease.status === "active"),
+                  blockedLeases: preferredLeases.filter(
+                    (lease) => lease.status === "recovery_blocked"
+                  )
+                };
+                return undefined;
+              }
+            } else {
+              chosenSlotId = this.#slotIds.find((slotId) => !heldInTx.has(slotId));
+            }
+
+            if (chosenSlotId === undefined) {
+              projectSlotsExhausted = {
+                activeLeases: projectHoldingInTx.filter((lease) => lease.status === "active"),
+                blockedLeases: projectHoldingInTx.filter(
+                  (lease) => lease.status === "recovery_blocked"
+                )
+              };
+              return undefined;
+            }
+
+            let acquiredBranchLease: ResourceLeaseRecord | undefined;
+            if (acquireBranchLease) {
+              acquiredBranchLease = await this.#leaseManager.acquireResourceLease(
+                {
+                  projectId: input.projectId,
+                  slotId: lockedFeature.gitBranch,
+                  resourceType: "feature_branch",
+                  resourceKey: featureBranchResourceKey,
+                  holderId: input.holderId,
+                  taskId: candidateTask.id,
+                  attemptId: latestAttempt.id,
+                  ttlMs: leaseTtlMs,
+                  ownerPid: input.ownerPid ?? null,
+                  ownerHostname: input.ownerHostname ?? null,
+                  actor: input.actor,
+                  globalMaxConcurrency: this.#globalMaxConcurrency,
+                  globalCapacityVerifiedInTx: true,
+                  deferAuditEvent: true
+                },
+                tx
+              );
+            }
+
+            const acquired = await this.#leaseManager.acquireSlotLease(
+              {
+                projectId: input.projectId,
+                slotId: chosenSlotId,
+                resourceType: this.#slotResourceType,
+                holderId: input.holderId,
+                taskId: candidateTask.id,
+                attemptId: latestAttempt.id,
+                ttlMs: leaseTtlMs,
+                ownerPid: input.ownerPid ?? null,
+                ownerHostname: input.ownerHostname ?? null,
+                actor: input.actor,
+                globalMaxConcurrency: this.#globalMaxConcurrency,
+                globalCapacityVerifiedInTx: true,
+                deferAuditEvent: true
+              },
+              tx
+            );
+
+            // Tier 9: Append all audit_events strictly AFTER all Tier 7 lease writes complete.
+            for (const leaseRecord of [
+              ...(acquiredBranchLease !== undefined ? [acquiredBranchLease] : []),
+              acquired
+            ]) {
+              await this.#repos.telemetryLeases.appendAuditEvent(
+                {
+                  projectId: leaseRecord.projectId,
+                  taskId: leaseRecord.taskId,
+                  attemptId: leaseRecord.attemptId,
+                  eventType: "lease.acquired",
+                  actor: input.actor,
+                  payload: {
+                    lease_id: leaseRecord.id,
+                    resource_type: leaseRecord.resourceType,
+                    resource_key: leaseRecord.resourceKey,
+                    slot_id: leaseRecord.slotId,
+                    holder_id: leaseRecord.holderId,
+                    fencing_token: leaseRecord.fencingToken,
+                    expires_at: leaseRecord.expiresAt
+                  }
+                },
+                tx
+              );
+            }
+
+            await this.#repos.telemetryLeases.appendAuditEvent(
+              {
+                projectId: input.projectId,
+                featureRecordId: input.featureRecordId,
+                specRevisionId: input.specRevisionId,
+                taskId: candidateTask.id,
+                attemptId: latestAttempt.id,
+                eventType: "scheduler.task_claimed",
+                actor: input.actor,
+                payload: {
+                  task_key: lockedCandidate.taskKey,
+                  handler: lockedCandidate.handler,
+                  allowed_handlers: handlerFilter?.list ?? null,
+                  slot_id: chosenSlotId,
+                  lease_id: acquired.id,
+                  fencing_token: acquired.fencingToken,
+                  ...(acquiredBranchLease !== undefined
+                    ? {
+                        branch_lease_id: acquiredBranchLease.id,
+                        branch_fencing_token: acquiredBranchLease.fencingToken
+                      }
+                    : {}),
+                  review_gate_mode: inTxReviewGateMode
+                }
+              },
+              tx
+            );
+
+            return {
+              task: lockedCandidate,
+              attempt: latestAttempt,
+              lease: acquired,
+              ...(acquiredBranchLease !== undefined
+                ? { branchLeaseRecord: acquiredBranchLease }
+                : {}),
+              reviewGateMode: inTxReviewGateMode,
+              featureGitBranch: lockedFeature.gitBranch,
+              evaluation: inTxEvaluation
+            };
           },
           { operation: "scheduleNextTask", retryOnLockFailure: true }
         );
 
         if (claimed === undefined) {
+          if (perTaskExposureBlockedInTx !== null) {
+            const blockedKeys: readonly string[] = perTaskExposureBlockedInTx;
+            const featureCompletion = await this.#workflow.checkFeatureCompletionEligibility({
+              expectedProjectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              expectedSpecRevision: input.expectedSpecRevision,
+              expectedSnapshotHash: input.expectedSnapshotHash
+            });
+            return {
+              status: "idle",
+              reason: `Blocked atomically under per_task review_gate_mode (P4-DEC-004 Option A): unapproved same-feature task(s) [${blockedKeys.join(", ")}] hold unreviewed work on "${validated.featureGitBranch}".`,
+              promotedTaskIds: promotion.promotedTaskIds,
+              evaluation,
+              featureCompletion
+            };
+          }
           if (globalCeilingBlocked !== null) {
             const blockedInfo: {
-              readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+              readonly activeLeases: readonly ResourceLeaseRecord[];
               readonly count: number;
+              readonly resourceType: LeaseResourceType;
             } = globalCeilingBlocked;
             return {
               status: "slots_busy",
-              reason: `Global concurrency ceiling reached atomically across projects (${blockedInfo.count}/${this.#globalMaxConcurrency} holding ${this.#slotResourceType} leases).`,
+              reason: `Global concurrency ceiling reached atomically across projects (${blockedInfo.count}/${this.#globalMaxConcurrency} holding ${blockedInfo.resourceType} leases).`,
               activeLeases: blockedInfo.activeLeases,
               promotedTaskIds: promotion.promotedTaskIds,
               evaluation
@@ -713,14 +987,14 @@ export class DagScheduler {
           }
           if (projectSlotsExhausted !== null) {
             const exhaustedInfo: {
-              readonly activeLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
-              readonly blockedLeases: readonly import("../repositories/index.js").ResourceLeaseRecord[];
+              readonly activeLeases: readonly ResourceLeaseRecord[];
+              readonly blockedLeases: readonly ResourceLeaseRecord[];
             } = projectSlotsExhausted;
             if (exhaustedInfo.blockedLeases.length > 0) {
               return {
                 status: "blocked_for_recovery",
                 reason:
-                  "All configured Unity Editor/worktree slots are blocked pending crash/expiry recovery or operator clearance.",
+                  "All configured Unity Editor/worktree slots (or required feature branch) are blocked pending crash/expiry recovery or operator clearance.",
                 blockedLeases: exhaustedInfo.blockedLeases,
                 activeLeases: exhaustedInfo.activeLeases,
                 evaluation
@@ -738,23 +1012,31 @@ export class DagScheduler {
         }
 
         const claimToken = toLeaseClaimToken(claimed.lease);
+        const branchToken =
+          claimed.branchLeaseRecord !== undefined
+            ? toResourceLeaseToken(claimed.branchLeaseRecord)
+            : undefined;
         return {
           status: "claimed",
-          task: candidateTask,
+          task: claimed.task,
           attempt: claimed.attempt,
           lease: claimed.lease,
+          ...(claimed.branchLeaseRecord !== undefined
+            ? { branchLeaseRecord: claimed.branchLeaseRecord }
+            : {}),
           slot: {
             projectId: input.projectId,
             featureRecordId: input.featureRecordId,
-            gitBranch: validated.featureGitBranch,
+            gitBranch: claimed.featureGitBranch,
             slotId: claimed.lease.slotId,
-            lease: claimToken
+            lease: claimToken,
+            ...(branchToken !== undefined ? { branchLease: branchToken } : {})
           },
           specRevision: input.expectedSpecRevision,
           snapshotHash: input.expectedSnapshotHash,
-          reviewGateMode: validated.reviewGateMode,
+          reviewGateMode: claimed.reviewGateMode,
           promotedTaskIds: promotion.promotedTaskIds,
-          evaluation
+          evaluation: claimed.evaluation
         };
       }
 
@@ -792,12 +1074,14 @@ export class DagScheduler {
    */
   public async startClaimedTask(input: StartClaimedTaskInput): Promise<StartClaimedTaskResult> {
     let leaseCheckFailed = false;
+    const branchLeaseToken = input.claim.slot.branchLease;
 
     try {
       return await runPureDbTransaction(
         this.#db,
         async (tx) => {
-          let validLease: import("../repositories/index.js").ResourceLeaseRecord | undefined;
+          let validLease: ResourceLeaseRecord | undefined;
+          let validBranchLease: ResourceLeaseRecord | undefined;
 
           const started = await this.#workflow.startTaskAttempt(
             {
@@ -810,10 +1094,33 @@ export class DagScheduler {
               beforeTaskRef: input.beforeTaskRef ?? null,
               beforeAuditHook: async (hookTx) => {
                 try {
-                  validLease = await this.#leaseManager.assertLeaseFencingValid(
-                    input.claim.slot.lease,
-                    hookTx
-                  );
+                  // Tier 7: Lock and verify slot + optional branch leases in deterministic
+                  // ORDER BY leaseId ASC so concurrent checks never deadlock.
+                  const checks =
+                    branchLeaseToken !== undefined
+                      ? [
+                          { kind: "slot" as const, token: input.claim.slot.lease },
+                          { kind: "branch" as const, token: branchLeaseToken }
+                        ].sort((a, b) =>
+                          a.token.leaseId < b.token.leaseId
+                            ? -1
+                            : a.token.leaseId > b.token.leaseId
+                              ? 1
+                              : 0
+                        )
+                      : [{ kind: "slot" as const, token: input.claim.slot.lease }];
+
+                  for (const check of checks) {
+                    const verified = await this.#leaseManager.assertResourceLeaseFencingValid(
+                      check.token,
+                      hookTx
+                    );
+                    if (check.kind === "slot") {
+                      validLease = verified;
+                    } else {
+                      validBranchLease = verified;
+                    }
+                  }
                 } catch (leaseError) {
                   leaseCheckFailed = true;
                   throw leaseError;
@@ -831,19 +1138,31 @@ export class DagScheduler {
             );
           }
 
-          return { ...started, lease: validLease };
+          return {
+            ...started,
+            lease: validLease,
+            ...(validBranchLease !== undefined ? { branchLease: validBranchLease } : {})
+          };
         },
         { operation: "startClaimedTask", retryOnLockFailure: true }
       );
     } catch (error) {
-      // Avoid leaving an orphaned active lease if Ready -> Running was rejected at T2..T6
-      // while the claimed lease itself was still active and clean.
+      // Avoid leaving orphaned active lease(s) if Ready -> Running was rejected at T2..T6
+      // while the claimed lease(s) themselves were still active and clean.
       if (!leaseCheckFailed) {
         try {
           await this.#leaseManager.assertLeaseFencingValid(input.claim.slot.lease);
           await this.#leaseManager.releaseClaimedLease(input.claim.slot.lease, input.actor);
         } catch {
           // Preserve original start failure.
+        }
+        if (branchLeaseToken !== undefined) {
+          try {
+            await this.#leaseManager.assertResourceLeaseFencingValid(branchLeaseToken);
+            await this.#leaseManager.releaseResourceLease(branchLeaseToken, input.actor);
+          } catch {
+            // Preserve original start failure.
+          }
         }
       }
       throw error;

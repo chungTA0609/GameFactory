@@ -98,6 +98,11 @@ export interface DispatchedHandlerOutcome {
   readonly commitSha?: string | null;
   /** True when the handler port already released the claimed slot lease. */
   readonly leaseAlreadyReleased?: boolean;
+  /**
+   * True when the handler intentionally retained protected lease(s) as `recovery_blocked`
+   * due to uncertain rollback/worktree state (P4-T04). Dispatcher MUST NOT release them.
+   */
+  readonly leaseRetainedForRecovery?: boolean;
   /** Always false: runtime workers/dispatchers NEVER auto-complete Human Review. */
   readonly humanReviewCompleted: false;
   readonly metadata?: Readonly<Record<string, unknown>>;
