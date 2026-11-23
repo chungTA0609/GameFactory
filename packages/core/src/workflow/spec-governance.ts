@@ -691,10 +691,10 @@ export function classifySpecRevisionGovernanceStatus(params: {
     return { status: "rejected", primaryDecision: rejected };
   }
   if (approved !== undefined) {
-    if (
-      params.activeSpecRevisionId !== null &&
-      params.activeSpecRevisionId !== params.specRevisionId
-    ) {
+    if (params.activeSpecRevisionId === null) {
+      return { status: "conflicting_blocked", primaryDecision: approved };
+    }
+    if (params.activeSpecRevisionId !== params.specRevisionId) {
       return { status: "approved_superseded", primaryDecision: approved };
     }
     return { status: "approved_active", primaryDecision: approved };
@@ -921,9 +921,17 @@ export class SpecRevisionGovernanceService {
         `Spec revision "${revision.specRevision}" has been superseded by active revision "${activeRevRecord?.specRevision ?? feature.activeSpecRevisionId ?? "unknown"}"; tasks on superseded revisions cannot execute.`
       );
     } else if (classified.status === "conflicting_blocked") {
-      productionBlockers.push(
-        `Spec revision "${revision.specRevision}" has conflicting approval/rejection records and is fail-closed blocked.`
-      );
+      const hasApproved = targetDecisions.some((d) => d.decision === "approved");
+      const hasRejected = targetDecisions.some((d) => d.decision === "rejected");
+      if (hasApproved && !hasRejected && feature.activeSpecRevisionId === null) {
+        productionBlockers.push(
+          `Spec revision "${revision.specRevision}" has an approval record, but feature "${feature.featureId}" has no active spec revision (activeSpecRevisionId is null); revision is fail-closed blocked.`
+        );
+      } else {
+        productionBlockers.push(
+          `Spec revision "${revision.specRevision}" has conflicting approval/rejection records and is fail-closed blocked.`
+        );
+      }
     }
 
     const revisionHistory: SpecRevisionHistoryEntry[] = allRevisions.map((rev) => {
@@ -1134,10 +1142,22 @@ export class SpecRevisionGovernanceService {
           existingByKey.actor === actor &&
           (existingByKey.note ?? null) === normalizedNote;
         if (exactReplay) {
-          if (
-            feature.activeSpecRevisionId !== null &&
-            feature.activeSpecRevisionId !== revision.id
-          ) {
+          if (feature.activeSpecRevisionId === null) {
+            throw new WorkflowError(
+              "WF_SPEC_CONFLICTING_DECISION",
+              `Historical approval for spec revision "${revision.specRevision}" cannot be replayed as active because feature "${feature.featureId}" has no active spec revision (activeSpecRevisionId is null).`,
+              {
+                projectId: project.id,
+                featureId: feature.featureId,
+                featureRecordId: feature.id,
+                specRevisionId: revision.id,
+                specRevision: revision.specRevision,
+                decision: "approved",
+                existingDecision: "approved"
+              }
+            );
+          }
+          if (feature.activeSpecRevisionId !== revision.id) {
             throw new WorkflowError(
               "WF_SPEC_REVISION_SUPERSEDED",
               `Historical approval for spec revision "${revision.specRevision}" has been superseded by active revision "${feature.activeSpecRevisionId}".`,

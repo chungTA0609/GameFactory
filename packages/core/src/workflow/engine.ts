@@ -231,10 +231,21 @@ export class WorkflowEngine {
       );
     }
 
-    if (
-      feature.activeSpecRevisionId !== null &&
-      feature.activeSpecRevisionId !== revision.id
-    ) {
+    if (feature.activeSpecRevisionId === null) {
+      throw new WorkflowError(
+        "WF_STALE_SPEC_REVISION",
+        `Spec revision "${revision.specRevision}" (${revision.id}) has an approval record, but feature "${feature.featureId}" (${feature.id}) has no active spec revision (activeSpecRevisionId is null); unactivated revisions cannot execute.`,
+        {
+          projectId: revision.projectId,
+          featureId: feature.featureId,
+          featureRecordId: revision.featureRecordId,
+          specRevisionId,
+          specRevision: revision.specRevision
+        }
+      );
+    }
+
+    if (feature.activeSpecRevisionId !== revision.id) {
       throw new WorkflowError(
         "WF_SPEC_REVISION_SUPERSEDED",
         `Spec revision "${revision.specRevision}" (${revision.id}) has been superseded by active approved revision "${feature.activeSpecRevisionId}"; tasks on superseded revisions cannot execute.`,
@@ -1668,11 +1679,16 @@ export class WorkflowEngine {
       rawSpecApproval !== undefined &&
       rawSpecApproval.projectId === feature.projectId &&
       rawSpecApproval.featureRecordId === feature.id;
+    const isActiveRevision =
+      feature.activeSpecRevisionId !== null &&
+      feature.activeSpecRevisionId === options.specRevisionId;
     const isSuperseded =
       feature.activeSpecRevisionId !== null &&
       feature.activeSpecRevisionId !== options.specRevisionId;
+    const isUnactivatedApproval =
+      feature.activeSpecRevisionId === null && approvalBelongsToFeature;
     const specApproval =
-      !isSuperseded && approvalBelongsToFeature ? rawSpecApproval : undefined;
+      isActiveRevision && approvalBelongsToFeature ? rawSpecApproval : undefined;
     const rawTasks = await this.#repos.tasks.listTasksBySpecRevision(
       options.specRevisionId,
       executor
@@ -1727,6 +1743,28 @@ export class WorkflowEngine {
         blockingReasons: [
           `Spec revision "${options.expectedSpecRevision}" (${options.specRevisionId}) has been superseded by active revision "${feature.activeSpecRevisionId}".`,
           ...eligibility.blockingReasons
+        ]
+      };
+    }
+
+    if (isUnactivatedApproval) {
+      const approvalMatchesExpectedSnapshot =
+        rawSpecApproval.specRevisionId === options.specRevisionId &&
+        rawSpecApproval.specRevision === options.expectedSpecRevision &&
+        rawSpecApproval.snapshotHash === options.expectedSnapshotHash;
+      const remainingReasons = approvalMatchesExpectedSnapshot
+        ? eligibility.blockingReasons.filter(
+            (reason) => !reason.includes("has no matching human approval record.")
+          )
+        : eligibility.blockingReasons;
+      return {
+        ...eligibility,
+        specApproved: false,
+        eligibleForCompletion: false,
+        eligibleForRelease: false,
+        blockingReasons: [
+          `Feature "${feature.featureId}" (${feature.id}) has no active approved spec revision (activeSpecRevisionId is null); approved spec revision "${options.expectedSpecRevision}" (${options.specRevisionId}) is not active.`,
+          ...remainingReasons
         ]
       };
     }
