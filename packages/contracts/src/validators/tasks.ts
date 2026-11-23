@@ -44,6 +44,7 @@ const ALLOWED_TASK_KEYS = new Set([
   "complexity",
   "handler",
   "edit_kind",
+  "scenes",
   "depends_on",
   "scope",
   "max_tokens",
@@ -57,6 +58,145 @@ const ALLOWED_TASK_KEYS = new Set([
   "requires_human_review"
 ]);
 
+const BUILD_SCENE_CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const BUILD_SCENE_WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
+const BUILD_SCENE_FORBIDDEN_SEGMENTS = new Set([
+  ".git",
+  "library",
+  "temp",
+  "obj",
+  "logs",
+  "usersettings",
+  "projectsettings",
+  "node_modules"
+]);
+
+function validateExplicitBuildScenePath(
+  rawScene: unknown,
+  diagnosticPath: string,
+  diagnostics: ValidationDiagnostic[]
+): string | undefined {
+  if (typeof rawScene !== "string") {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_TYPE",
+        diagnosticPath,
+        "Build scene entry must be a string."
+      )
+    );
+    return undefined;
+  }
+
+  if (rawScene.length === 0 || rawScene !== rawScene.trim() || BUILD_SCENE_CONTROL_CHAR_PATTERN.test(rawScene)) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_VALUE",
+        diagnosticPath,
+        "Build scene entry must be a non-empty string without leading/trailing whitespace or control characters."
+      )
+    );
+    return undefined;
+  }
+
+  if (
+    BUILD_SCENE_WINDOWS_DRIVE_PATTERN.test(rawScene) ||
+    rawScene.startsWith("/") ||
+    rawScene.startsWith("\\") ||
+    rawScene.includes("://")
+  ) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_ABSOLUTE_PATH_FORBIDDEN",
+        diagnosticPath,
+        `Build scene "${rawScene}" must be a Unity project-relative path under "Assets/", not an absolute path or URI.`
+      )
+    );
+    return undefined;
+  }
+
+  const normalized = rawScene.replaceAll("\\", "/");
+  if (normalized.includes("*") || normalized.includes("?")) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_VALUE",
+        diagnosticPath,
+        `Build scene "${rawScene}" must be a concrete scene file path without wildcards.`
+      )
+    );
+    return undefined;
+  }
+
+  if (normalized.endsWith("/") || normalized.includes("//")) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_VALUE",
+        diagnosticPath,
+        `Build scene "${rawScene}" must be a normalized file path without trailing or empty segments.`
+      )
+    );
+    return undefined;
+  }
+
+  const segments = normalized.split("/");
+  if (segments.length < 2 || segments[0] !== "Assets") {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_VALUE",
+        diagnosticPath,
+        `Build scene "${rawScene}" must reside under "Assets/" (exact root segment "Assets").`
+      )
+    );
+    return undefined;
+  }
+
+  for (const segment of segments) {
+    if (segment === "." || segment === "..") {
+      diagnostics.push(
+        createDiagnostic(
+          "CTR_PATH_TRAVERSAL_FORBIDDEN",
+          diagnosticPath,
+          `Build scene "${rawScene}" contains forbidden traversal segment "${segment}".`
+        )
+      );
+      return undefined;
+    }
+    if (segment.includes(":")) {
+      diagnostics.push(
+        createDiagnostic(
+          "CTR_INVALID_VALUE",
+          diagnosticPath,
+          `Build scene "${rawScene}" contains forbidden colon character in segment "${segment}".`
+        )
+      );
+      return undefined;
+    }
+    if (BUILD_SCENE_FORBIDDEN_SEGMENTS.has(segment.toLowerCase())) {
+      diagnostics.push(
+        createDiagnostic(
+          "CTR_FORBIDDEN_SCOPE_PATH",
+          diagnosticPath,
+          `Build scene "${rawScene}" targets forbidden segment "${segment}".`
+        )
+      );
+      return undefined;
+    }
+  }
+
+  const lower = normalized.toLowerCase();
+  if (lower.endsWith(".meta") || !lower.endsWith(".unity")) {
+    diagnostics.push(
+      createDiagnostic(
+        "CTR_INVALID_VALUE",
+        diagnosticPath,
+        `Build scene "${rawScene}" must end with ".unity" (not ".meta" or another file type).`
+      )
+    );
+    return undefined;
+  }
+
+  return normalized;
+}
+
 export interface RuntimeTaskItem {
   readonly id: string;
   readonly title?: string;
@@ -64,6 +204,7 @@ export interface RuntimeTaskItem {
   readonly complexity: TaskComplexity;
   readonly handler: RuntimeTaskHandler;
   readonly edit_kind?: TaskEditKind;
+  readonly scenes?: readonly string[];
   readonly depends_on: readonly string[];
   readonly scope: readonly string[];
   readonly max_tokens: number;
@@ -530,6 +671,65 @@ export function validateTasksDocument(
       }
     }
 
+    // optional explicit scenes (deterministic ci_build tasks, P3I-009)
+    let scenes: string[] | undefined;
+    if (rawTask["scenes"] !== undefined) {
+      const scenesRaw = rawTask["scenes"];
+      if (!Array.isArray(scenesRaw)) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_TYPE",
+            `${pathPrefix}.scenes`,
+            "Task scenes must be a non-empty array of Unity asset-relative .unity scene paths."
+          )
+        );
+      } else if (scenesRaw.length === 0) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            `${pathPrefix}.scenes`,
+            "Task scenes must not be empty when explicitly specified."
+          )
+        );
+      } else if (validHandler && (handlerRaw !== "ci_build" || (validKind && kindRaw !== "build"))) {
+        diagnostics.push(
+          createDiagnostic(
+            "CTR_INVALID_VALUE",
+            `${pathPrefix}.scenes`,
+            `Task scenes is only supported for build tasks with handler "ci_build" (received kind "${String(kindRaw)}", handler "${String(handlerRaw)}").`
+          )
+        );
+      } else {
+        const seenScenes = new Set<string>();
+        const validatedScenes: string[] = [];
+        for (let j = 0; j < scenesRaw.length; j++) {
+          const normalizedScene = validateExplicitBuildScenePath(
+            scenesRaw[j],
+            `${pathPrefix}.scenes[${j}]`,
+            diagnostics
+          );
+          if (normalizedScene !== undefined) {
+            const dedupeKey = normalizedScene.toLowerCase();
+            if (seenScenes.has(dedupeKey)) {
+              diagnostics.push(
+                createDiagnostic(
+                  "CTR_INVALID_VALUE",
+                  `${pathPrefix}.scenes[${j}]`,
+                  `Duplicate build scene "${normalizedScene}" is forbidden.`
+                )
+              );
+            } else {
+              seenScenes.add(dedupeKey);
+              validatedScenes.push(normalizedScene);
+            }
+          }
+        }
+        if (validatedScenes.length === scenesRaw.length) {
+          scenes = validatedScenes;
+        }
+      }
+    }
+
     // depends_on
     const dependsOnRaw = rawTask["depends_on"];
     const dependsOn: string[] = [];
@@ -754,6 +954,7 @@ export function validateTasksDocument(
         complexity: complexityRaw as TaskComplexity,
         handler: handlerRaw as RuntimeTaskHandler,
         ...(editKind !== undefined ? { edit_kind: editKind } : {}),
+        ...(scenes !== undefined ? { scenes } : {}),
         depends_on: dependsOn,
         scope: normalizedScope,
         max_tokens: budgets.maxTokens,

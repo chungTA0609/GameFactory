@@ -1447,6 +1447,18 @@ export function createProductionFactoryRuntime(
         const androidBuildMode = options.androidBuildMode ?? "development";
         const developmentBuild = androidBuildMode === "development";
 
+        // Resolve optional explicit Unity build scene list from the immutable spec revision (P3I-009).
+        const specRevisionRecord = await repos.specRevisions.getSpecRevisionById(
+          claim.task.specRevisionId
+        );
+        const buildTaskDef = specRevisionRecord?.tasksDocument.tasks.find(
+          (t) => t.id === claim.task.taskKey
+        );
+        const explicitBuildScenes =
+          buildTaskDef?.scenes !== undefined && buildTaskDef.scenes.length > 0
+            ? buildTaskDef.scenes
+            : undefined;
+
         // Execute build WITHOUT premature product_artifacts registration or artifact store promotion (V2R-001).
         // Authoritative persistence is deferred until post-build heartbeat, active lease fencing,
         // and worktree cleanliness checks all pass.
@@ -1480,6 +1492,7 @@ export function createProductionFactoryRuntime(
           },
           outputDirectory: outputDir,
           outputFormat,
+          ...(explicitBuildScenes !== undefined ? { scenes: explicitBuildScenes } : {}),
           development: developmentBuild,
           allowOverwrite: true,
           env

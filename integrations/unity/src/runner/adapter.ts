@@ -315,10 +315,13 @@ export class UnityCliAdapter {
       expectedEditorVersion: input.expectedEditorVersion,
       authorization: input.authorization,
       timeoutMs: input.timeoutMs,
-      buildDescriptor: ({ invocationId, expectedVersion }) =>
+      buildDescriptor: ({ invocationId, expectedVersion, projectMetadata, taskScope }) =>
         buildAndroidJobDescriptor({
           invocationId,
           expectedProjectVersion: expectedVersion,
+          canonicalProjectRoot: projectMetadata.canonicalProjectRoot,
+          projectRelativePath: projectMetadata.projectRelativePath,
+          ...(taskScope !== undefined ? { taskScope } : {}),
           payload: input.payload
         })
     });
@@ -341,10 +344,13 @@ export class UnityCliAdapter {
       expectedEditorVersion: input.expectedEditorVersion,
       authorization: input.authorization,
       timeoutMs: input.timeoutMs,
-      buildDescriptor: ({ invocationId, expectedVersion }) =>
+      buildDescriptor: ({ invocationId, expectedVersion, projectMetadata, taskScope }) =>
         buildExportIosJobDescriptor({
           invocationId,
           expectedProjectVersion: expectedVersion,
+          canonicalProjectRoot: projectMetadata.canonicalProjectRoot,
+          projectRelativePath: projectMetadata.projectRelativePath,
+          ...(taskScope !== undefined ? { taskScope } : {}),
           payload: input.payload
         })
     });

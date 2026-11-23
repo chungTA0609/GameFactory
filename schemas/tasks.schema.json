@@ -85,6 +85,17 @@
           "enum": ["text", "logic"],
           "description": "Explicit Antigravity small_local edit mode: 'text' for comment/copy/documentation-only edits or 'logic' for localized executable logic edits (<=5 changed logic lines)."
         },
+        "scenes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 260
+          },
+          "description": "Optional explicit ordered list of Unity project-relative scene asset paths (e.g. 'Assets/Scenes/Main.unity') for deterministic handler 'ci_build' build tasks."
+        },
         "depends_on": {
           "type": "array",
           "uniqueItems": true,

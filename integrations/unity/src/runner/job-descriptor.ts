@@ -136,6 +136,14 @@ export function validateUnityAssetRelativePath(
         { invalidPaths: [rawPath] }
       );
     }
+    if (seg.includes(":")) {
+      throw new UnityRunnerError(
+        "UNITY_JOB_INVALID",
+        "FAIL",
+        `Unity asset path "${rawPath}" contains forbidden colon character in segment "${seg}".`,
+        { invalidPaths: [rawPath] }
+      );
+    }
     if (FORBIDDEN_PATH_SEGMENTS.has(seg.toLowerCase())) {
       throw new UnityRunnerError(
         "UNITY_JOB_INVALID",
@@ -887,9 +895,80 @@ function validateBuildOutputPath(rawPath: string, expectedExt?: ".apk" | ".aab")
   return trimmed;
 }
 
+function validateBuildSceneList(input: {
+  readonly rawScenes: readonly string[] | undefined;
+  readonly canonicalProjectRoot?: string | undefined;
+  readonly projectRelativePath?: string | undefined;
+  readonly taskScope?: readonly string[] | undefined;
+}): string[] {
+  if (input.rawScenes === undefined) {
+    return [];
+  }
+  if (!Array.isArray(input.rawScenes)) {
+    throw new UnityRunnerError(
+      "UNITY_JOB_INVALID",
+      "FAIL",
+      "Build scenes payload must be an array of Unity asset-relative .unity paths."
+    );
+  }
+
+  const seen = new Set<string>();
+  const validated: string[] = [];
+  for (const rawScene of input.rawScenes) {
+    if (typeof rawScene !== "string") {
+      throw new UnityRunnerError(
+        "UNITY_JOB_INVALID",
+        "FAIL",
+        `Build scene entry must be a string (received ${typeof rawScene}).`
+      );
+    }
+    const normalized = validateUnityAssetRelativePath(rawScene, { requiredExtension: ".unity" });
+    const dedupeKey = normalizePathKey(normalized);
+    if (seen.has(dedupeKey)) {
+      throw new UnityRunnerError(
+        "UNITY_JOB_INVALID",
+        "FAIL",
+        `Duplicate build scene "${normalized}" is not permitted.`,
+        { invalidPaths: [normalized] }
+      );
+    }
+    seen.add(dedupeKey);
+
+    if (input.taskScope !== undefined && input.taskScope.length > 0) {
+      assertWithinTaskScope(input.projectRelativePath ?? "", normalized, input.taskScope);
+    }
+
+    if (input.canonicalProjectRoot !== undefined) {
+      const diskCheck = inspectRelativePathInCanonicalRoot(input.canonicalProjectRoot, normalized);
+      if (!diskCheck.safe) {
+        throw new UnityRunnerError(
+          "UNITY_JOB_INVALID",
+          "FAIL",
+          diskCheck.reason ?? `Unsafe build scene path "${normalized}".`,
+          { invalidPaths: [normalized] }
+        );
+      }
+      if (!diskCheck.exists || diskCheck.leafKind !== "file") {
+        throw new UnityRunnerError(
+          "UNITY_JOB_INVALID",
+          "FAIL",
+          `Requested build scene "${normalized}" does not exist as a regular file in Unity project "${input.canonicalProjectRoot}".`,
+          { invalidPaths: [normalized] }
+        );
+      }
+    }
+
+    validated.push(normalized);
+  }
+  return validated;
+}
+
 export function buildAndroidJobDescriptor(input: {
   readonly invocationId: string;
   readonly expectedProjectVersion: string;
+  readonly canonicalProjectRoot?: string;
+  readonly projectRelativePath?: string;
+  readonly taskScope?: readonly string[];
   readonly payload: BuildAndroidJobInput;
 }): FactoryBuilderJobDescriptor {
   if (!(UNITY_ANDROID_OUTPUT_FORMATS as readonly string[]).includes(input.payload.outputFormat)) {
@@ -901,9 +980,12 @@ export function buildAndroidJobDescriptor(input: {
   }
   const expectedExt = input.payload.outputFormat === "aab" ? ".aab" : ".apk";
   const outputPath = validateBuildOutputPath(input.payload.outputPath, expectedExt);
-  const scenes = (input.payload.scenes ?? []).map((scene) =>
-    validateUnityAssetRelativePath(scene, { requiredExtension: ".unity" })
-  );
+  const scenes = validateBuildSceneList({
+    rawScenes: input.payload.scenes,
+    canonicalProjectRoot: input.canonicalProjectRoot,
+    projectRelativePath: input.projectRelativePath,
+    taskScope: input.taskScope
+  });
 
   return {
     schemaVersion: UNITY_BUILDER_JOB_SCHEMA_VERSION,
@@ -925,12 +1007,18 @@ export function buildAndroidJobDescriptor(input: {
 export function buildExportIosJobDescriptor(input: {
   readonly invocationId: string;
   readonly expectedProjectVersion: string;
+  readonly canonicalProjectRoot?: string;
+  readonly projectRelativePath?: string;
+  readonly taskScope?: readonly string[];
   readonly payload: ExportIosJobInput;
 }): FactoryBuilderJobDescriptor {
   const outputDirectory = validateBuildOutputPath(input.payload.outputDirectory);
-  const scenes = (input.payload.scenes ?? []).map((scene) =>
-    validateUnityAssetRelativePath(scene, { requiredExtension: ".unity" })
-  );
+  const scenes = validateBuildSceneList({
+    rawScenes: input.payload.scenes,
+    canonicalProjectRoot: input.canonicalProjectRoot,
+    projectRelativePath: input.projectRelativePath,
+    taskScope: input.taskScope
+  });
 
   return {
     schemaVersion: UNITY_BUILDER_JOB_SCHEMA_VERSION,
