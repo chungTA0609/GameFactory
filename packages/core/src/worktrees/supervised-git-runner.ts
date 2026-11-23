@@ -326,7 +326,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
     let terminationRequested = false;
     let terminationOk = true;
     let terminationDetail = "";
-    let terminatingPromise: Promise<void> | null = null;
+    let killPromise: Promise<void> | null = null;
 
     child.stdout?.on("data", (chunk: Buffer | string) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
@@ -372,8 +372,8 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         settled = true;
         clearTimersAndListeners();
 
-        if (terminatingPromise !== null) {
-          await terminatingPromise;
+        if (killPromise !== null) {
+          await killPromise;
         }
 
         const durationMs = Math.max(0, Date.now() - startedAtMs);
@@ -543,7 +543,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         interruptDetail = detail;
         clearTimersAndListeners();
 
-        terminatingPromise = (async () => {
+        killPromise = (async () => {
           if (childPid !== null) {
             terminationRequested = true;
             const termRes = await this.#terminateProcessTree(childPid);
@@ -554,8 +554,8 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
             terminationOk = false;
             terminationDetail = "Missing child PID; cannot terminate process tree.";
           }
-          await finish();
         })();
+        void killPromise.then(() => finish());
       };
 
       const onAbort = (): void => {

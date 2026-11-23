@@ -85,9 +85,9 @@ function makeWorkerFixture({ rollbackStatus }) {
   const ac = new AbortController();
   const worker = new StatelessCodeSceneWorker({
     factoryConfig: {
-      models: {
-        codex: { defaultModel: "gpt-5.3-codex", promptCaching: true },
-        antigravity: { defaultModel: "gemini-2.5-pro", promptCaching: false }
+      providers: {
+        codex: { provider: "openai", model: "gpt-5.3-codex", promptCaching: true },
+        antigravity: { provider: "antigravity", model: "gemini-2.5-pro", promptCaching: false }
       },
       unity: {}
     },
@@ -176,15 +176,19 @@ function makeWorkerFixture({ rollbackStatus }) {
     packetBuilder: {
       async buildTaskPacket() {
         return {
+          packetSchemaVersion: "1.0",
+          sessionMode: "fresh_stateless_session",
           packetHash: "e".repeat(64),
+          indexKey: "idx-1",
+          indexAggregateHash: "f".repeat(64),
           taskId: TASK1_ID,
           taskKey: "T01",
           attemptId: ATTEMPT1_ID,
           attemptNumber: 1,
           attemptKind: "initial",
-          specRevisionId: REV1_ID,
-          specRevision: "rev-0001",
-          snapshotHash: SNAP_HASH,
+          approvedSpecRevisionId: REV1_ID,
+          approvedSpecRevision: "rev-0001",
+          approvedSnapshotHash: SNAP_HASH,
           kind: "code_scene",
           complexity: "core_complex",
           handler: "codex",
@@ -192,12 +196,25 @@ function makeWorkerFixture({ rollbackStatus }) {
           allowedPaths: ["Assets/Scripts/Player.cs"],
           acceptanceCriteria: ["Compiles"],
           budgetPolicy: { maxTokens: 4000, maxTurns: 4, compileRetries: 1 },
-          unityEditorVersion: "6000.3.28f1",
-          policyVersion: "1.0",
           toolAllowlist: ["codex_workspace_write"],
-          relevantFiles: [],
-          humanFeedback: null,
-          errorSlice: null
+          promptPrefix: {
+            prefixSchemaVersion: "1.0",
+            prefixVersion: "1.0",
+            policyVersion: "1.0",
+            unityEditorVersion: "6000.3.28f1",
+            handler: "codex",
+            stablePrefixHash: "1".repeat(64),
+            cachingNote: "enabled"
+          },
+          signatures: [],
+          fileSlices: [],
+          reworkFeedback: null,
+          errorSlice: null,
+          outputContract: {
+            editFormat: "localized_diff_or_unity_editor_builder",
+            forbidDirectUnityYamlEdits: true,
+            forbidAutomatedQaOrTests: true
+          }
         };
       }
     },

@@ -701,9 +701,14 @@ test("P4-T04 (B2): Lease expiry BEFORE cleanup, DURING git reset --hard, and BET
       const spawnedCommands = [];
       const child = createFakeChild(61001);
       let alive = true;
+      let slotLeaseIdToExpire = null;
       const supervisedGit = new SupervisedGitProcessRunner({
         spawnProcess: (_cmd, args) => {
           spawnedCommands.push(args.join(" "));
+          // Deterministically expire the slot lease AFTER `git reset --hard` has actually spawned!
+          if (slotLeaseIdToExpire !== null) {
+            setTimeout(() => rt.expireLease(slotLeaseIdToExpire), 5);
+          }
           return child;
         },
         terminateProcessTree: async () => {
@@ -720,13 +725,13 @@ test("P4-T04 (B2): Lease expiry BEFORE cleanup, DURING git reset --hard, and BET
       const slotLease = await leaseManager.acquireSlotLease({
         projectId: PROJECT_ID, slotId: "slot-1", holderId: "w2", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w2"
       });
+      slotLeaseIdToExpire = slotLease.id;
       const branchLease = await leaseManager.acquireResourceLease({
         projectId: PROJECT_ID, slotId: "feat/market-stall", resourceType: "feature_branch", resourceKey: formatFeatureBranchLeaseKey(PROJECT_ID, FEATURE_ID),
         holderId: "w2", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w2"
       });
 
       let resolvedCleanFlag = null;
-      setTimeout(() => rt.expireLease(slotLease.id), 25);
       const res = await manager.rollbackFailedTaskUnderFencedLease({
         slot: {
           projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/market-stall", slotId: "slot-1",
