@@ -4,7 +4,7 @@
 
 - **PostgreSQL (`migrations/0005_artifacts_and_release_gates.sql`):** Authoritative index for `build_records`, `product_artifacts`, `release_approvals`, `signing_events`, `publish_approvals`, `tool_usage_records`, and append-only `audit_events`.
 - **Artifact Storage (`LocalContentAddressedArtifactStore` / `ArtifactStoragePort`):** Stores verified product bytes locally under `<root>/<projectKey>/<featureId>/<artifactType>/<sha256_prefix_16>/<fileName>` with a clean interface ready for future object storage.
-- **Git:** Authoritative source of code revisions (`git_commit_sha`).
+- **Git:** Authoritative source of code revisions (`git_commit_sha`). For Factory-orchestrated Android `ci_build` tasks (`P3H-002`), the isolated feature worktree's full 40-hex `HEAD` commit is verified directly against Git before and after the Unity build (requiring matching repository, branch, expected commit, and clean tracked tree while allowing ignored `Library/` caches) and persisted identically to both `build_records.git_commit_sha` and `product_artifacts.git_commit_sha`. Builds whose source identity cannot be verified or changes during execution fail closed without promoting an artifact; failed builds retain the verified pre-build commit when established or `null` when provenance was unverified/invalidated.
 
 ## Approved Product Artifact Types
 

@@ -144,6 +144,7 @@ const ALLOWED_ARTIFACT_PROMOTION_LEASE_RESOURCE_TYPES: ReadonlySet<LeaseResource
 ]);
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const GIT_COMMIT_SHA_RE = /^[a-f0-9]{40}$/;
 
 function isConsistentBuildFormatAndArtifactType(
   outputFormat: BuildRecord["outputFormat"],
@@ -289,6 +290,12 @@ export class ArtifactsReleaseRepository {
   public async recordBuild(
     input: Omit<BuildRecord, "id" | "createdAt"> & { readonly id?: string }
   ): Promise<BuildRecord> {
+    if (input.gitCommitSha !== null && !GIT_COMMIT_SHA_RE.test(input.gitCommitSha)) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        `Refused build record: gitCommitSha "${input.gitCommitSha}" must be null or a 40-character lowercase Git commit SHA.`
+      );
+    }
     const id = input.id ?? randomUUID();
     return this.#db.withTransaction(async (tx) => {
       const res = await tx.query<BuildRecordRow>(
@@ -692,6 +699,18 @@ export class ArtifactsReleaseRepository {
           `Refused artifact promotion: build signingStatus "${input.build.signingStatus}" disagrees with artifact signingStatus "${input.artifact.signingStatus}".`
         );
       }
+      if (input.build.gitCommitSha !== input.artifact.gitCommitSha) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused artifact promotion: build gitCommitSha "${String(input.build.gitCommitSha)}" disagrees with artifact gitCommitSha "${String(input.artifact.gitCommitSha)}".`
+        );
+      }
+      if (input.build.gitCommitSha !== null && !GIT_COMMIT_SHA_RE.test(input.build.gitCommitSha)) {
+        throw new RepositoryError(
+          "DB_CONSTRAINT_VIOLATION",
+          `Refused artifact promotion: gitCommitSha "${input.build.gitCommitSha}" must be null or a 40-character lowercase Git commit SHA.`
+        );
+      }
 
       // Phase 3: Authoritative PostgreSQL relational ownership verification (do not trust
       // caller-supplied ownership fields without verifying parent rows in DB).
@@ -836,6 +855,7 @@ export class ArtifactsReleaseRepository {
           input.build.createdBy,
           JSON.stringify({
             build_id: buildId,
+            git_commit_sha: input.build.gitCommitSha,
             build_target: input.build.buildTarget,
             output_format: input.build.outputFormat,
             build_configuration: input.build.buildConfiguration,
@@ -908,6 +928,7 @@ export class ArtifactsReleaseRepository {
           JSON.stringify({
             artifact_id: artifactId,
             build_record_id: buildId,
+            git_commit_sha: input.artifact.gitCommitSha,
             artifact_type: input.artifact.artifactType,
             build_configuration: input.artifact.buildConfiguration,
             storage_ref: input.artifact.storageRef,

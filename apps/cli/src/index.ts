@@ -46,11 +46,15 @@ import {
 } from "./commands.js";
 
 export {
+  createCiBuildDispatchPort,
   createProductionFactoryRuntime,
   HttpFeatureSpecLlmClient,
+  type CiBuildDispatchPortDeps,
   type CreateProductionRuntimeOptions,
   type HttpFeatureSpecLlmClientOptions,
-  type ProductionFactoryRuntime
+  type PersistNonPromotedAndroidBuildAuditParams,
+  type ProductionFactoryRuntime,
+  type PromoteVerifiedAndroidBuildParams
 } from "./composition/index.js";
 
 export {

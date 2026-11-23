@@ -19,13 +19,11 @@ import {
   LocalContentAddressedArtifactStore,
   MultiProjectError,
   normalizeForFsCompare,
-  RepositoryError,
   resolveAndLoadGuardrailPolicy,
   resolveScopedAllowlistForUnityProject,
   resolveUnityProjectRelativePath,
   ResourceLeaseManager,
   RuleBasedTaskDispatcher,
-  SchedulerError,
   ScopedContextIndexer,
   ScopeDiffGuardrails,
   SecretStoreRegistry,
@@ -35,7 +33,6 @@ import {
   TrustedUnityProvenanceAuthority,
   WorkflowEngine,
   type AssetPipelineDispatchPort,
-  type CiBuildDispatchPort,
   type DispatchedHandlerOutcome,
   type DispatchPortContext,
   type FactoryConfig,
@@ -60,7 +57,6 @@ import {
   createUnityEngineAdapterBoundary,
   IosBuildPipeline,
   UnityCliAdapter,
-  type AndroidBuildResult,
   type IosBuildMetadataPort,
   type UnityApprovedSpecAuthorizer,
   type UnityLeaseAuthorizer
@@ -77,6 +73,7 @@ import {
   type FeatureSpecLlmClient
 } from "@game-factory/worker";
 import { parseBridgeCommandLine } from "../doctor.js";
+import { createCiBuildDispatchPort } from "./ci-build-port.js";
 import { HttpFeatureSpecLlmClient } from "./spec-client.js";
 
 export interface CreateProductionRuntimeOptions {
@@ -524,136 +521,6 @@ export function createProductionFactoryRuntime(
     effectiveArtifactsRoot !== undefined && effectiveArtifactsRoot.trim().length > 0
       ? new LocalContentAddressedArtifactStore(resolve(effectiveArtifactsRoot))
       : null;
-
-  const persistNonPromotedAndroidBuildAudit = async (params: {
-    readonly record: AndroidBuildResult;
-    readonly buildStatus: "FAIL" | "BLOCKED" | "NOT_VERIFIED";
-    readonly summary: string;
-    readonly errorSlice: string | null;
-  }): Promise<void> => {
-    await repos.artifactsRelease.recordBuild({
-      projectId: params.record.projectId,
-      featureRecordId: params.record.featureRecordId,
-      specRevisionId: params.record.specRevisionId,
-      specRevision: params.record.specRevision,
-      snapshotHash: params.record.snapshotHash,
-      taskId: params.record.taskId,
-      attemptId: params.record.attemptId,
-      gitCommitSha: null,
-      buildTarget: "android",
-      outputFormat: params.record.outputFormat,
-      unityVersion: params.record.unityEditorVersion,
-      buildConfiguration: params.record.buildConfiguration,
-      buildStatus: params.buildStatus,
-      signingStatus: params.record.signingStatus,
-      summary: params.summary,
-      errorSlice: params.errorSlice,
-      durationMs: params.record.durationMs,
-      createdBy: "factory-cli-android-pipeline"
-    });
-  };
-
-  const promoteVerifiedAndroidBuild = async (params: {
-    readonly record: AndroidBuildResult;
-    readonly leaseClaim: LeaseClaimToken;
-  }): Promise<{ readonly buildRecordId: string; readonly artifactId: string }> => {
-    if (params.record.status !== "PASS" || params.record.artifact === null) {
-      throw new Error(
-        `Cannot promote Android build artifact when build status is "${params.record.status}" or artifact is missing.`
-      );
-    }
-
-    const feature = await repos.projects.getFeatureById(params.record.featureRecordId);
-    const featureSlug = feature?.featureId ?? params.record.featureRecordId;
-    let storageBackend: "local_fs" | "object_storage" = "local_fs";
-    let storageRef = params.record.artifact.filePath;
-    let fileName = params.record.artifact.fileName;
-    let byteLength = params.record.artifact.byteLength;
-    let sha256 = params.record.artifact.sha256;
-
-    if (artifactStore !== null) {
-      const stored = await artifactStore.storeArtifactFile({
-        projectKey: project.projectKey,
-        featureId: featureSlug,
-        artifactType: params.record.artifact.format,
-        sourceFilePath: params.record.artifact.filePath,
-        preferredFileName: params.record.artifact.fileName,
-        expectedSha256: params.record.artifact.sha256
-      });
-      storageBackend = stored.storageBackend;
-      storageRef = stored.storageRef;
-      fileName = stored.fileName;
-      byteLength = stored.byteLength;
-      sha256 = stored.sha256;
-    }
-
-    const buildConfiguration = params.record.buildConfiguration;
-    const promoted = await repos.artifactsRelease.recordVerifiedBuildAndArtifact({
-      activeLease: {
-        leaseId: params.leaseClaim.leaseId,
-        projectId: params.leaseClaim.projectId,
-        resourceType: params.leaseClaim.resourceType,
-        resourceKey: params.leaseClaim.resourceKey,
-        slotId: params.leaseClaim.slotId,
-        holderId: params.leaseClaim.holderId,
-        fencingToken: params.leaseClaim.fencingToken,
-        taskId: params.leaseClaim.taskId,
-        attemptId: params.leaseClaim.attemptId
-      },
-      build: {
-        projectId: params.record.projectId,
-        featureRecordId: params.record.featureRecordId,
-        specRevisionId: params.record.specRevisionId,
-        specRevision: params.record.specRevision,
-        snapshotHash: params.record.snapshotHash,
-        taskId: params.record.taskId,
-        attemptId: params.record.attemptId,
-        gitCommitSha: null,
-        buildTarget: "android",
-        outputFormat: params.record.outputFormat,
-        unityVersion: params.record.unityEditorVersion,
-        buildConfiguration,
-        buildStatus: "PASS",
-        signingStatus: params.record.signingStatus,
-        summary: params.record.summary,
-        errorSlice: params.record.errorSlice,
-        durationMs: params.record.durationMs,
-        createdBy: "factory-cli-android-pipeline"
-      },
-      artifact: {
-        projectId: params.record.projectId,
-        featureRecordId: params.record.featureRecordId,
-        specRevisionId: params.record.specRevisionId,
-        specRevision: params.record.specRevision,
-        snapshotHash: params.record.snapshotHash,
-        taskId: params.record.taskId,
-        attemptId: params.record.attemptId,
-        gitCommitSha: null,
-        artifactType: params.record.artifact.format,
-        storageBackend,
-        storageRef,
-        fileName,
-        byteLength,
-        sha256,
-        buildTarget: "android",
-        unityVersion: params.record.unityEditorVersion,
-        buildConfiguration,
-        signingStatus: params.record.signingStatus,
-        metadata: {
-          sourcePath: params.record.artifact.filePath,
-          modifiedAtUtc: params.record.artifact.modifiedAtUtc,
-          unityUseCustomKeystore: false,
-          buildConfiguration
-        },
-        createdBy: "factory-cli-android-pipeline"
-      }
-    });
-
-    return {
-      buildRecordId: promoted.build.id,
-      artifactId: promoted.artifact.id
-    };
-  };
 
   const iosMetadataPort: IosBuildMetadataPort = {
     async recordIosBuild(record) {
@@ -1336,468 +1203,30 @@ export function createProductionFactoryRuntime(
     }
   };
 
-  // Deterministic CI Build Dispatch Port (`ROUTE_CI_BUILD`, 0 LLM)
-  const ciBuildDispatchPort: CiBuildDispatchPort = {
-    async executeCiBuildTask(context: DispatchPortContext): Promise<DispatchedHandlerOutcome> {
-      const slotWorktreeManager = worktreeManagersBySlot.get(context.claim.slot.slotId) ?? worktreeManager;
-      if (slotWorktreeManager === null) {
-        return {
-          status: "BLOCKED",
-          finalTaskState: context.claim.task.currentState,
-          summary:
-            "BLOCKED: paths.worktreesRoot and paths.gitBaseBranch must be configured before running ci_build tasks.",
-          errorCode: "CFG_MISSING_REQUIRED",
-          leaseAlreadyReleased: false,
-          humanReviewCompleted: false
-        };
-      }
-
-      const { claim, featureId, actor } = context;
-      let heartbeat: LeaseHeartbeatHandle | undefined;
-      let leaseReleased = false;
-
-      try {
-        heartbeat = leaseManager.startLeaseHeartbeat(claim.slot.lease, {
-          ttlMs: scheduler.defaultLeaseTtlMs
-        });
-
-        const branchPrep = await slotWorktreeManager.prepareTaskOnFeatureBranch({
-          slot: { ...claim.slot, lease: heartbeat.currentClaim },
-          featureId,
-          taskRunId: claim.attempt.taskRunId,
-          actor,
-          ownerPid: process.pid,
-          ownerHostname: hostname()
-        });
-
-        const started = await scheduler.startClaimedTask({
-          claim: {
-            ...claim,
-            slot: { ...claim.slot, lease: heartbeat.currentClaim }
-          },
-          actor,
-          beforeTaskRef: branchPrep.beforeTaskRef
-        });
-        heartbeat.assertHealthy();
-
-        const unityProjectInWorktree = slotWorktreeManager.resolveVerifiedUnityProjectPath();
-
-        // Pre-build non-mutating Static Check & worktree cleanliness check (FRR-009)
-        const preBuildStaticCheck = await staticCheckRunner.run({
-          worktreePath: branchPrep.worktreePath,
-          unityProjectPath: unityProjectInWorktree,
-          taskScope: claim.task.scope,
-          projectId: claim.slot.projectId,
-          featureRecordId: claim.slot.featureRecordId,
-          specRevisionId: claim.task.specRevisionId,
-          taskId: claim.task.id,
-          taskKey: claim.task.taskKey,
-          attemptId: started.attempt.id,
-          actor,
-          requireUnityCompile: false,
-          errorSliceMaxBytes: config.budgets.errorSliceMaxBytes ?? 4096,
-          abortSignal: heartbeat.signal
-        });
-        heartbeat.assertHealthy();
-
-        const preBuildDirty =
-          preBuildStaticCheck.guardrailEvaluation.diff.allChangedPaths.length > 0;
-        if (preBuildStaticCheck.overallOutcome !== "PASS" || preBuildDirty) {
-          const reason = preBuildDirty
-            ? `Refusing ci_build: worktree has unexpected dirty/untracked file(s) before build (${preBuildStaticCheck.guardrailEvaluation.diff.allChangedPaths.slice(0, 5).join(", ")}).`
-            : `Pre-build Static Check failed (${preBuildStaticCheck.overallOutcome}): ${preBuildStaticCheck.summary}`;
-          await workflow.recordFailure({
-            taskId: started.task.id,
-            attemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedFromState: "Running",
-            actor,
-            failureReason: reason,
-            errorSlice: preBuildStaticCheck.diagnostics?.formattedPayload ?? reason
-          });
-          const resolved = await workflow.resolveFailedTask({
-            taskId: started.task.id,
-            failedAttemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedSpecRevision: claim.specRevision,
-            expectedSnapshotHash: claim.snapshotHash,
-            actor,
-            recoverable: false,
-            forceBlockReason: reason
-          });
-          return {
-            status: "BLOCKED",
-            finalTaskState: resolved.task.currentState,
-            summary: reason,
-            errorCode: preBuildDirty ? "CI_BUILD_DIRTY_WORKTREE" : "GRD_DIFF_VIOLATION",
-            leaseAlreadyReleased: false,
-            humanReviewCompleted: false,
-            metadata: { llmTokensUsed: 0 }
-          };
-        }
-
-        const outputDir = resolve(
-          effectiveArtifactsRoot ?? resolve(project.repoRoot, ".factory-artifacts"),
-          "staging-builds",
-          project.projectKey,
-          featureId,
-          started.attempt.id
-        );
-        const outputFormat: UnityAndroidOutputFormat = options.androidOutputFormat ?? "apk";
-        const androidBuildMode = options.androidBuildMode ?? "development";
-        const developmentBuild = androidBuildMode === "development";
-
-        // Resolve optional explicit Unity build scene list from the immutable spec revision (P3I-009).
-        const specRevisionRecord = await repos.specRevisions.getSpecRevisionById(
-          claim.task.specRevisionId
-        );
-        const buildTaskDef = specRevisionRecord?.tasksDocument.tasks.find(
-          (t) => t.id === claim.task.taskKey
-        );
-        const explicitBuildScenes =
-          buildTaskDef?.scenes !== undefined && buildTaskDef.scenes.length > 0
-            ? buildTaskDef.scenes
-            : undefined;
-
-        // Execute build WITHOUT premature product_artifacts registration or artifact store promotion (V2R-001).
-        // Authoritative persistence is deferred until post-build heartbeat, active lease fencing,
-        // and worktree cleanliness checks all pass.
-        const buildRes = await androidBuildPipeline.buildInternalAndroid({
-          worktreePath: branchPrep.worktreePath,
-          unityProjectPath: unityProjectInWorktree,
-          ...(config.unity.executablePath !== undefined
-            ? { unityExecutablePath: config.unity.executablePath }
-            : {}),
-          ...(config.unity.editorVersion !== undefined
-            ? { expectedEditorVersion: config.unity.editorVersion }
-            : {}),
-          authorization: {
-            mode: "authorized_task",
-            projectId: claim.slot.projectId,
-            featureRecordId: claim.slot.featureRecordId,
-            specRevisionId: claim.task.specRevisionId,
-            specRevision: claim.specRevision,
-            expectedSnapshotHash: claim.snapshotHash,
-            taskId: claim.task.id,
-            taskKey: claim.task.taskKey,
-            attemptId: started.attempt.id,
-            slotId: claim.slot.slotId,
-            worktreePath: branchPrep.worktreePath,
-            leaseId: heartbeat.currentClaim.leaseId,
-            holderId: heartbeat.currentClaim.holderId,
-            fencingToken: heartbeat.currentClaim.fencingToken,
-            actor,
-            taskScope: claim.task.scope,
-            abortSignal: heartbeat.signal
-          },
-          outputDirectory: outputDir,
-          outputFormat,
-          ...(explicitBuildScenes !== undefined ? { scenes: explicitBuildScenes } : {}),
-          development: developmentBuild,
-          allowOverwrite: true,
-          env
-        });
-
-        // Post-build heartbeat and active lease fencing verification BEFORE any build/artifact promotion or workflow transition (V2R-001 / FRR-009)
-        let leaseStillHealthy = !heartbeat.failed;
-        if (leaseStillHealthy) {
-          try {
-            heartbeat.assertHealthy();
-            await leaseManager.assertLeaseFencingValid(heartbeat.currentClaim);
-          } catch {
-            leaseStillHealthy = false;
-          }
-        }
-        if (!leaseStillHealthy) {
-          const leaseLostMsg = `Lease heartbeat or fencing token lost during ci_build task "${claim.task.taskKey}"; blocking artifact promotion and Human Review.`;
-          try {
-            await persistNonPromotedAndroidBuildAudit({
-              record: buildRes,
-              buildStatus: "BLOCKED",
-              summary: leaseLostMsg,
-              errorSlice: leaseLostMsg
-            });
-          } catch {
-            // Preserve failure handling even if non-authoritative audit telemetry write fails.
-          }
-          await workflow.recordFailure({
-            taskId: started.task.id,
-            attemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedFromState: "Running",
-            actor,
-            failureReason: leaseLostMsg,
-            errorSlice: leaseLostMsg
-          });
-          const resolved = await workflow.resolveFailedTask({
-            taskId: started.task.id,
-            failedAttemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedSpecRevision: claim.specRevision,
-            expectedSnapshotHash: claim.snapshotHash,
-            actor,
-            recoverable: false,
-            forceBlockReason: leaseLostMsg
-          });
-          return {
-            status: "BLOCKED",
-            finalTaskState: resolved.task.currentState,
-            summary: leaseLostMsg,
-            errorCode: "WKR_LEASE_LOST",
-            leaseAlreadyReleased: false,
-            humanReviewCompleted: false,
-            metadata: {
-              buildStatus: buildRes.status,
-              outputFormat,
-              androidBuildMode,
-              signingStatus: buildRes.signingStatus,
-              artifactPromoted: false,
-              llmTokensUsed: 0
-            }
-          };
-        }
-
-        if (buildRes.status !== "PASS" || buildRes.artifact === null) {
-          const nonPassStatus: "FAIL" | "BLOCKED" | "NOT_VERIFIED" =
-            buildRes.status === "BLOCKED"
-              ? "BLOCKED"
-              : buildRes.status === "NOT_VERIFIED"
-                ? "NOT_VERIFIED"
-                : "FAIL";
-          const failureSummary =
-            buildRes.status === "PASS" && buildRes.artifact === null
-              ? "Android build reported PASS without a verified output artifact; refusing promotion."
-              : buildRes.summary;
-          try {
-            await persistNonPromotedAndroidBuildAudit({
-              record: buildRes,
-              buildStatus: nonPassStatus,
-              summary: failureSummary,
-              errorSlice: buildRes.errorSlice ?? failureSummary
-            });
-          } catch {
-            // Do not mask primary build failure if audit persistence fails.
-          }
-          await workflow.recordFailure({
-            taskId: started.task.id,
-            attemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedFromState: "Running",
-            actor,
-            failureReason: failureSummary,
-            errorSlice: buildRes.errorSlice ?? failureSummary
-          });
-          const resolved = await workflow.resolveFailedTask({
-            taskId: started.task.id,
-            failedAttemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedSpecRevision: claim.specRevision,
-            expectedSnapshotHash: claim.snapshotHash,
-            actor,
-            recoverable: false,
-            forceBlockReason: failureSummary
-          });
-          return {
-            status: nonPassStatus === "BLOCKED" ? "BLOCKED" : "FAILED",
-            finalTaskState: resolved.task.currentState,
-            summary: failureSummary,
-            errorCode: buildRes.errorCode ?? "ANDROID_ARTIFACT_MISSING",
-            leaseAlreadyReleased: false,
-            humanReviewCompleted: false,
-            metadata: {
-              buildStatus: nonPassStatus,
-              outputFormat,
-              androidBuildMode,
-              signingStatus: buildRes.signingStatus,
-              artifactPromoted: false,
-              llmTokensUsed: 0
-            }
-          };
-        }
-
-        // Verify build output stayed outside the Git worktree (no unexpected tracked/untracked mutations).
-        const postBuildDiff = await guardrails.inspectWorktreeDiff(branchPrep.worktreePath);
-        if (postBuildDiff.allChangedPaths.length > 0) {
-          const dirtyAfterMsg = `ci_build mutated Git worktree unexpectedly (${postBuildDiff.allChangedPaths.slice(0, 5).join(", ")}); refusing artifact promotion and non-mutating build Static Check PASS.`;
-          try {
-            await persistNonPromotedAndroidBuildAudit({
-              record: buildRes,
-              buildStatus: "BLOCKED",
-              summary: dirtyAfterMsg,
-              errorSlice: dirtyAfterMsg
-            });
-          } catch {
-            // Preserve dirty-worktree rejection even if non-authoritative audit write fails.
-          }
-          await workflow.recordFailure({
-            taskId: started.task.id,
-            attemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedFromState: "Running",
-            actor,
-            failureReason: dirtyAfterMsg,
-            errorSlice: dirtyAfterMsg
-          });
-          const resolved = await workflow.resolveFailedTask({
-            taskId: started.task.id,
-            failedAttemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedSpecRevision: claim.specRevision,
-            expectedSnapshotHash: claim.snapshotHash,
-            actor,
-            recoverable: false,
-            forceBlockReason: dirtyAfterMsg
-          });
-          return {
-            status: "BLOCKED",
-            finalTaskState: resolved.task.currentState,
-            summary: dirtyAfterMsg,
-            errorCode: "CI_BUILD_DIRTY_WORKTREE",
-            leaseAlreadyReleased: false,
-            humanReviewCompleted: false,
-            metadata: {
-              buildStatus: "BLOCKED",
-              outputFormat,
-              androidBuildMode,
-              signingStatus: buildRes.signingStatus,
-              artifactPromoted: false,
-              llmTokensUsed: 0
-            }
-          };
-        }
-
-        // Authoritative promotion boundary (V2R-001):
-        // Re-verify active lease fencing immediately before storage copy and atomically inside
-        // the PostgreSQL transaction that inserts build_records + product_artifacts.
-        let promotedBuild: { readonly buildRecordId: string; readonly artifactId: string };
-        try {
-          heartbeat.assertHealthy();
-          await leaseManager.assertLeaseFencingValid(heartbeat.currentClaim);
-          promotedBuild = await promoteVerifiedAndroidBuild({
-            record: buildRes,
-            leaseClaim: heartbeat.currentClaim
-          });
-        } catch (promotionError) {
-          const isLeaseError =
-            (promotionError instanceof RepositoryError &&
-              promotionError.code === "DB_LEASE_CONFLICT") ||
-            (promotionError instanceof SchedulerError &&
-              (promotionError.code === "SCH_LEASE_EXPIRED" ||
-                promotionError.code === "SCH_STALE_LEASE_FENCING"));
-          const promotionErrorCode = isLeaseError
-            ? "WKR_LEASE_LOST"
-            : promotionError instanceof RepositoryError
-              ? promotionError.code
-              : "CI_BUILD_PROMOTION_FAILED";
-          const promotionMsg = `Refused authoritative Android artifact promotion for "${claim.task.taskKey}": ${promotionError instanceof Error ? promotionError.message : "artifact promotion failed"}`;
-          try {
-            // Preserve separate non-authoritative build attempt audit record without registering product_artifacts (V3R-002).
-            await persistNonPromotedAndroidBuildAudit({
-              record: buildRes,
-              buildStatus: "BLOCKED",
-              summary: promotionMsg,
-              errorSlice: promotionMsg
-            });
-          } catch {
-            // Preserve promotion failure handling even if non-authoritative audit telemetry write fails.
-          }
-          await workflow.recordFailure({
-            taskId: started.task.id,
-            attemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedFromState: "Running",
-            actor,
-            failureReason: promotionMsg,
-            errorSlice: promotionMsg
-          });
-          const resolved = await workflow.resolveFailedTask({
-            taskId: started.task.id,
-            failedAttemptId: started.attempt.id,
-            expectedSpecRevisionId: claim.task.specRevisionId,
-            expectedSpecRevision: claim.specRevision,
-            expectedSnapshotHash: claim.snapshotHash,
-            actor,
-            recoverable: false,
-            forceBlockReason: promotionMsg
-          });
-          return {
-            status: "BLOCKED",
-            finalTaskState: resolved.task.currentState,
-            summary: promotionMsg,
-            errorCode: promotionErrorCode,
-            leaseAlreadyReleased: false,
-            humanReviewCompleted: false,
-            metadata: {
-              buildStatus: "BLOCKED",
-              outputFormat,
-              androidBuildMode,
-              buildConfiguration: buildRes.buildConfiguration,
-              signingStatus: buildRes.signingStatus,
-              artifactPromoted: false,
-              llmTokensUsed: 0
-            }
-          };
-        }
-
-        await workflow.enterStaticCheck({
-          taskId: started.task.id,
-          attemptId: started.attempt.id,
-          expectedSpecRevisionId: claim.task.specRevisionId,
-          actor
-        });
-
-        await workflow.recordStaticCheckPass({
-          taskId: started.task.id,
-          attemptId: started.attempt.id,
-          expectedSpecRevisionId: claim.task.specRevisionId,
-          actor,
-          staticCheckStatus: "pass",
-          summary: buildRes.summary
-        });
-
-        const reviewReady = await workflow.completeStaticCheckPass({
-          taskId: started.task.id,
-          attemptId: started.attempt.id,
-          expectedSpecRevisionId: claim.task.specRevisionId,
-          actor,
-          staticCheckStatus: "pass",
-          commitSha: branchPrep.beforeTaskRef,
-          requireCommittedSha: false
-        });
-
-        await heartbeat.stop();
-        heartbeat = undefined;
-        await leaseManager.releaseClaimedLease(claim.slot.lease, actor);
-        leaseReleased = true;
-
-        return {
-          status: "HUMAN_REVIEW_PENDING",
-          finalTaskState: reviewReady.task.currentState,
-          summary: `Internal Android ${outputFormat.toUpperCase()} (${androidBuildMode}) build PASSED (${buildRes.artifact?.fileName ?? "artifact"}, sha256=${buildRes.artifact?.sha256.slice(0, 12) ?? "n/a"}...) and entered Human Review.`,
-          commitSha: branchPrep.beforeTaskRef,
-          leaseAlreadyReleased: true,
-          humanReviewCompleted: false,
-          metadata: {
-            buildRecordId: promotedBuild.buildRecordId,
-            artifactId: promotedBuild.artifactId,
-            artifactSha256: buildRes.artifact.sha256,
-            outputFormat,
-            androidBuildMode,
-            signingStatus: buildRes.signingStatus,
-            artifactPromoted: true,
-            llmTokensUsed: 0
-          }
-        };
-      } finally {
-        if (heartbeat !== undefined) {
-          await heartbeat.stop().catch(() => undefined);
-        }
-        if (!leaseReleased) {
-          await leaseManager.releaseClaimedLease(claim.slot.lease, actor).catch(() => undefined);
-        }
-      }
-    }
-  };
+  // Deterministic CI Build Dispatch Port (`ROUTE_CI_BUILD`, 0 LLM; P3H-002 verified Git source provenance)
+  const ciBuildDispatchPort = createCiBuildDispatchPort({
+    config,
+    project,
+    expectedRepoRoot: managedProject?.repoRoot ?? project.repoRoot,
+    repos,
+    workflow,
+    scheduler,
+    leaseManager,
+    worktreeManager,
+    worktreeManagersBySlot,
+    guardrails,
+    staticCheckRunner,
+    effectiveArtifactsRoot: effectiveArtifactsRoot ?? null,
+    artifactStore,
+    androidBuildPipeline,
+    ...(options.androidOutputFormat !== undefined
+      ? { androidOutputFormat: options.androidOutputFormat }
+      : {}),
+    ...(options.androidBuildMode !== undefined
+      ? { androidBuildMode: options.androidBuildMode }
+      : {}),
+    env
+  });
 
   // Optional Unity Editor Builder step for Codex scene tasks (ADR-08)
   const resolveUnityBuilderStep = (

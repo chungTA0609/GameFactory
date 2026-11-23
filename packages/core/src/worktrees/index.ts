@@ -54,3 +54,12 @@ export {
   FixedWorktreeManager,
   resolveUnityProjectRelativePath
 } from "./manager.js";
+
+export {
+  verifyWorktreeSourceProvenance,
+  type VerifiedWorktreeSourceProvenanceFailure,
+  type VerifiedWorktreeSourceProvenanceOk,
+  type VerifyWorktreeSourceProvenanceInput,
+  type WorktreeSourceProvenanceErrorCode,
+  type WorktreeSourceProvenanceResult
+} from "./provenance.js";
