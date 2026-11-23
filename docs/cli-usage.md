@@ -12,6 +12,14 @@ All examples below use **native Windows PowerShell** and `corepack pnpm`.
    ```powershell
    corepack pnpm run build
    ```
+   Run the deterministic Control Plane regression suite (built-in `node:test`; zero live LLM calls, zero Unity execution, zero PostgreSQL mutations):
+   ```powershell
+   corepack pnpm run test
+   ```
+   Package-local suites can also be run individually, for example:
+   ```powershell
+   corepack pnpm --filter @game-factory/cli run test
+   ```
 2. Copy configuration templates (never commit secrets):
    ```powershell
    Copy-Item factory.config.example.yaml factory.config.yaml

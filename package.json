@@ -11,6 +11,7 @@
     "build": "tsc -b",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --force",
+    "test": "tsc -b && node ./scripts/run-tests.mjs packages/contracts/test packages/core/test packages/worker/test integrations/unity/test apps/cli/test",
     "factory": "node ./apps/cli/dist/bin.js"
   },
   "devDependencies": {
