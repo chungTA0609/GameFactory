@@ -632,6 +632,7 @@ export async function terminateOwnedProcessTree(
  */
 export class SupervisedGitProcessRunner implements GitCommandRunner {
   readonly #gitExecutable: string;
+  readonly #customGitExecutableProvided: boolean;
   readonly #platform: NodeJS.Platform;
   readonly #sourceEnv: Readonly<Record<string, string | undefined>> | undefined;
   readonly #useWindowsJobObject: boolean;
@@ -670,6 +671,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
 
   public constructor(deps: SupervisedGitProcessRunnerDeps = {}) {
     this.#gitExecutable = deps.gitExecutable ?? "git";
+    this.#customGitExecutableProvided = deps.gitExecutable !== undefined;
     this.#platform = deps.platform ?? process.platform;
     this.#sourceEnv = deps.sourceEnv;
     this.#usesCustomSinglePidProbeOnly =
@@ -892,6 +894,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         timeoutMs,
         killVerifyTimeoutMs,
         leaseCheckIntervalMs,
+        ...(this.#customGitExecutableProvided ? { _testOnlyAllowNonGitExecutable: true } : {}),
         ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
         ...(input.verifyLeaseStillValid !== undefined
           ? { verifyLeaseStillValid: input.verifyLeaseStillValid }
@@ -903,8 +906,39 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
       });
 
       if (!jobRes.ok || !jobRes.kernelContainmentUsed) {
+        // Distinguish explicit pre-resume timeout/abort/lease_expired with confirmed empty Job
+        // from host/protocol/containment errors (both remain strictly fail-closed `uncertain: true`!).
+        if (
+          jobRes.interruptReason !== null &&
+          jobRes.kernelContainmentUsed &&
+          jobRes.jobEmptyConfirmed &&
+          !jobRes.protocolViolation &&
+          !jobRes.supervisorDisconnected &&
+          jobRes.controlChannelError === null
+        ) {
+          return {
+            outcome: jobRes.interruptReason,
+            exitCode: null,
+            signal: null,
+            stdout: jobRes.stdout,
+            stderr: jobRes.stderr,
+            childPid: jobRes.childPid,
+            processIdentity: jobRes.processIdentity,
+            survivingDescendantPids: [],
+            identityMismatchDetected: false,
+            kernelContainmentUsed: true,
+            terminationRequested: true,
+            pidExitConfirmed: true,
+            uncertain: true,
+            durationMs: jobRes.durationMs,
+            reason: `${jobRes.interruptDetail}; suspended child terminated before RESUME and verified empty Job.`
+          };
+        }
         return {
-          outcome: "spawn_error",
+          outcome:
+            jobRes.interruptReason !== null && !jobRes.jobEmptyConfirmed
+              ? "pid_still_alive"
+              : "spawn_error",
           exitCode: jobRes.exitCode,
           signal: null,
           stdout: jobRes.stdout,
@@ -958,6 +992,26 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
           uncertain: true,
           durationMs: jobRes.durationMs,
           reason: `${jobRes.interruptDetail}; Windows Job Object terminated and verified zero remaining processes.`
+        };
+      }
+
+      if (!jobRes.resumed) {
+        return {
+          outcome: "aborted",
+          exitCode: jobRes.exitCode,
+          signal: null,
+          stdout: jobRes.stdout,
+          stderr: jobRes.stderr,
+          childPid: jobRes.childPid,
+          processIdentity: jobRes.processIdentity,
+          survivingDescendantPids: jobRes.survivingDescendantPids,
+          identityMismatchDetected: false,
+          kernelContainmentUsed: true,
+          terminationRequested: true,
+          pidExitConfirmed: jobRes.jobEmptyConfirmed,
+          uncertain: true,
+          durationMs: jobRes.durationMs,
+          reason: `Suspended child was never resumed (${jobRes.stage || "pre_resume_abort"}): ${jobRes.errorMessage}`
         };
       }
 

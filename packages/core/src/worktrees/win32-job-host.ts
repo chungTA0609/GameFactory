@@ -1,24 +1,35 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import { redactSecretsFromText } from "../config/secrets.js";
 import type { ProcessIdentity } from "./types.js";
 
+const MAX_ENV_CHUNK_CHARS = 12_000;
+const MAX_TOTAL_HOST_SCRIPT_B64_CHARS = 65_536;
+
+function isApprovedGitExecutable(executable: string): boolean {
+  return /^(?:.*[/\\])?git(?:\.exe)?$/i.test(executable.trim());
+}
+
 /**
- * Inspectable Windows Kernel Job Object containment host (REAUDIT-F02-02).
+ * Inspectable Windows Kernel Job Object containment host (REAUDIT-F02-02 + REAUDIT3-F02-01/02/04).
  *
  * Security & Containment Invariants:
- * 1. Creates a dedicated unnamed Win32 Job Object (`CreateJobObjectW`).
- * 2. Configures `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`0x2000`) ONLY — explicitly NO
- *    `JOB_OBJECT_LIMIT_BREAKAWAY_OK` and NO `JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`.
- * 3. Spawns the target child suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT`)
- *    via `CreateProcessW` and assigns it via `AssignProcessToJobObject` STRICTLY BEFORE `ResumeThread`.
- * 4. Captures authentic kernel process identity via `GetProcessTimes` + `QueryFullProcessImageNameW`.
- * 5. Never accepts arbitrary external PIDs to terminate: ONLY terminates its own Job Object handle
- *    via `TerminateJobObject(hJob, 1)` and verifies empty membership via
- *    `QueryInformationJobObject(JobObjectBasicProcessIdList)`.
- * 6. Detects ANY surviving descendant (including 2-level non-Git grandchildren whose intermediate
- *    parent already exited!), terminates the entire Job Object, verifies it is empty, and reports
- *    `descendantsSurvivedParentExit: true` so the caller fails closed.
+ * 1. Creates a dedicated unnamed, non-inheritable Win32 Job Object (`CreateJobObjectW(IntPtr.Zero, null)`).
+ * 2. Configures `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`0x2000`) ONLY — explicitly NO breakaway flags.
+ * 3. Uses `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`EXTENDED_STARTUPINFO_PRESENT`) so
+ *    ONLY child stdio handles (`hStdinNul`, `hStdoutWrite`, `hStderrWrite`) are inherited — child
+ *    cannot inherit `hJob` or the Node–PowerShell control pipes.
+ * 4. Two-phase startup handshake: spawns child `CREATE_SUSPENDED`, calls `AssignProcessToJobObject`
+ *    strictly before emitting `spawned_suspended`, and keeps child suspended until Node verifies
+ *    fencing/abort/timeout and sends a single-use `RESUME <nonce>` authorization.
+ * 5. Synchronizes all Job handle operations (`Assign`, `Terminate`, `Query`, `Close`) through
+ *    `JobHandleGuard` (zero use-after-close, double-close, or recycled-handle termination).
+ * 6. Treats `Console.In.ReadLine() == null` (stdin EOF / supervisor disconnect) as a terminal
+ *    disconnect event that aborts pending `RESUME` and calls `TerminateJobObject`.
+ * 7. Detects non-`conhost.exe` surviving descendants IMMEDIATELY after root exit (zero 150ms blind
+ *    window for non-console-host descendants!), terminates the Job, verifies empty membership,
+ *    and fails closed.
  */
 export const WIN32_JOB_HOST_PS_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -63,6 +74,12 @@ namespace GameFactoryWin32JobHost {
     public IntPtr hStdInput;
     public IntPtr hStdOutput;
     public IntPtr hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFOEXW {
+    public STARTUPINFOW StartupInfo;
+    public IntPtr lpAttributeList;
   }
 
   [StructLayout(LayoutKind.Sequential)]
@@ -123,38 +140,143 @@ namespace GameFactoryWin32JobHost {
     public int exitCode = -1;
     public string stdout = "";
     public string stderr = "";
+    public bool resumed;
     public bool terminationRequested;
+    public bool supervisorDisconnected;
+    public bool protocolViolation;
     public bool descendantsSurvivedParentExit;
     public uint[] survivingDescendantPids = new uint[0];
     public bool jobEmptyConfirmed;
     public bool kernelContainmentUsed;
   }
 
-  public static class NativeJobRunner {
-    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+  internal sealed class JobHandleGuard : IDisposable {
     private const int JobObjectBasicProcessIdList = 3;
     private const int JobObjectExtendedLimitInformation = 9;
+    private const int ERROR_MORE_DATA = 234;
+    private readonly object _sync = new object();
+    private IntPtr _hJob;
+    private bool _closed;
+
+    public JobHandleGuard(IntPtr hJob) {
+      _hJob = hJob;
+      _closed = hJob == IntPtr.Zero;
+    }
+
+    public bool SetExtendedLimit(IntPtr infoPtr, uint infoSize, out int win32Err) {
+      win32Err = 0;
+      lock (_sync) {
+        if (_closed || _hJob == IntPtr.Zero) return false;
+        bool ok = NativeJobRunner.SetInformationJobObject(_hJob, JobObjectExtendedLimitInformation, infoPtr, infoSize);
+        if (!ok) win32Err = Marshal.GetLastWin32Error();
+        return ok;
+      }
+    }
+
+    public bool Assign(IntPtr hProcess, out int win32Err) {
+      win32Err = 0;
+      lock (_sync) {
+        if (_closed || _hJob == IntPtr.Zero) return false;
+        bool ok = NativeJobRunner.AssignProcessToJobObject(_hJob, hProcess);
+        if (!ok) win32Err = Marshal.GetLastWin32Error();
+        return ok;
+      }
+    }
+
+    public bool Terminate(uint exitCode) {
+      lock (_sync) {
+        if (_closed || _hJob == IntPtr.Zero) return false;
+        return NativeJobRunner.TerminateJobObject(_hJob, exitCode);
+      }
+    }
+
+    public bool QueryProcessIds(out uint assignedCount, out uint[] pids, out int win32Err) {
+      assignedCount = 0;
+      pids = new uint[0];
+      win32Err = 0;
+      lock (_sync) {
+        if (_closed || _hJob == IntPtr.Zero) return false;
+        int bufSize = 4096;
+        for (int attempt = 0; attempt < 6; attempt++) {
+          IntPtr buf = Marshal.AllocHGlobal(bufSize);
+          try {
+            uint retLen;
+            bool ok = NativeJobRunner.QueryInformationJobObject(_hJob, JobObjectBasicProcessIdList, buf, (uint)bufSize, out retLen);
+            if (!ok) {
+              int err = Marshal.GetLastWin32Error();
+              if (err == ERROR_MORE_DATA) {
+                bufSize *= 2;
+                continue;
+              }
+              win32Err = err;
+              return false;
+            }
+            assignedCount = (uint)Marshal.ReadInt32(buf, 0);
+            uint listCount = (uint)Marshal.ReadInt32(buf, 4);
+            var list = new List<uint>((int)listCount);
+            int offset = 8;
+            int ptrSize = IntPtr.Size;
+            for (uint i = 0; i < listCount; i++) {
+              long raw = ptrSize == 8
+                ? Marshal.ReadInt64(buf, offset)
+                : (long)(uint)Marshal.ReadInt32(buf, offset);
+              if (raw > 0 && raw <= uint.MaxValue) {
+                list.Add((uint)raw);
+              }
+              offset += ptrSize;
+            }
+            pids = list.ToArray();
+            return true;
+          } finally {
+            Marshal.FreeHGlobal(buf);
+          }
+        }
+        win32Err = ERROR_MORE_DATA;
+        return false;
+      }
+    }
+
+    public void Dispose() {
+      lock (_sync) {
+        if (!_closed && _hJob != IntPtr.Zero) {
+          _closed = true;
+          IntPtr handle = _hJob;
+          _hJob = IntPtr.Zero;
+          NativeJobRunner.CloseHandle(handle);
+        }
+      }
+    }
+  }
+
+  public static class NativeJobRunner {
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     private const uint CREATE_SUSPENDED = 0x00000004;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     private const uint CREATE_NO_WINDOW = 0x08000000;
+    private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     private const int STARTF_USESTDHANDLES = 0x00000100;
     private const uint HANDLE_FLAG_INHERIT = 0x00000001;
     private const uint WAIT_OBJECT_0 = 0x00000000;
-    private const uint WAIT_TIMEOUT = 0x00000102;
-    private const int ERROR_MORE_DATA = 234;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const uint GENERIC_READ = 0x80000000;
     private const uint FILE_SHARE_READ = 0x00000001;
     private const uint FILE_SHARE_WRITE = 0x00000002;
     private const uint OPEN_EXISTING = 3;
     private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
     private const int MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
+    private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = new IntPtr(0x00020002);
+
+    private const int STATE_SUSPENDED = 0;
+    private const int STATE_RUNNING = 1;
+    private const int STATE_TERMINATING = 2;
+    private const int STATE_COMPLETED_CLEAN = 3;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+    internal static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetInformationJobObject(
+    internal static extern bool SetInformationJobObject(
       IntPtr hJob,
       int JobObjectInfoClass,
       IntPtr lpJobObjectInfo,
@@ -163,7 +285,7 @@ namespace GameFactoryWin32JobHost {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryInformationJobObject(
+    internal static extern bool QueryInformationJobObject(
       IntPtr hJob,
       int JobObjectInfoClass,
       IntPtr lpJobObjectInfo,
@@ -173,11 +295,11 @@ namespace GameFactoryWin32JobHost {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+    internal static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+    internal static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -203,6 +325,30 @@ namespace GameFactoryWin32JobHost {
       IntPtr hTemplateFile
     );
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool InitializeProcThreadAttributeList(
+      IntPtr lpAttributeList,
+      int dwAttributeCount,
+      int dwFlags,
+      ref IntPtr lpSize
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UpdateProcThreadAttribute(
+      IntPtr lpAttributeList,
+      uint dwFlags,
+      IntPtr Attribute,
+      IntPtr lpValue,
+      IntPtr cbSize,
+      IntPtr lpPreviousValue,
+      IntPtr lpReturnSize
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateProcessW(
@@ -214,7 +360,7 @@ namespace GameFactoryWin32JobHost {
       uint dwCreationFlags,
       IntPtr lpEnvironment,
       string lpCurrentDirectory,
-      ref STARTUPINFOW lpStartupInfo,
+      ref STARTUPINFOEXW lpStartupInfo,
       out PROCESS_INFORMATION lpProcessInformation
     );
 
@@ -231,6 +377,9 @@ namespace GameFactoryWin32JobHost {
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -263,11 +412,10 @@ namespace GameFactoryWin32JobHost {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(IntPtr hObject);
+    internal static extern bool CloseHandle(IntPtr hObject);
 
     private static string QuoteArg(string arg) {
-      if (arg == null) return "\"\"";
-      if (arg.Length == 0) return "\"\"";
+      if (string.IsNullOrEmpty(arg)) return "\"\"";
       bool needsQuotes = false;
       for (int i = 0; i < arg.Length; i++) {
         char c = arg[i];
@@ -296,9 +444,7 @@ namespace GameFactoryWin32JobHost {
           sb.Append(c);
         }
       }
-      if (backslashes > 0) {
-        sb.Append('\\', backslashes * 2);
-      }
+      if (backslashes > 0) sb.Append('\\', backslashes * 2);
       sb.Append('"');
       return sb.ToString();
     }
@@ -332,57 +478,45 @@ namespace GameFactoryWin32JobHost {
       return ptr;
     }
 
-    private static bool QueryJobProcessIds(IntPtr hJob, out uint assignedCount, out uint[] pids, out int win32Err) {
-      assignedCount = 0;
-      pids = new uint[0];
-      win32Err = 0;
-      int bufSize = 4096;
-      for (int attempt = 0; attempt < 6; attempt++) {
-        IntPtr buf = Marshal.AllocHGlobal(bufSize);
-        try {
-          uint retLen;
-          bool ok = QueryInformationJobObject(hJob, JobObjectBasicProcessIdList, buf, (uint)bufSize, out retLen);
-          if (!ok) {
-            int err = Marshal.GetLastWin32Error();
-            if (err == ERROR_MORE_DATA) {
-              bufSize *= 2;
-              continue;
-            }
-            win32Err = err;
-            return false;
-          }
-          assignedCount = (uint)Marshal.ReadInt32(buf, 0);
-          uint listCount = (uint)Marshal.ReadInt32(buf, 4);
-          var list = new List<uint>((int)listCount);
-          int offset = 8;
-          int ptrSize = IntPtr.Size;
-          for (uint i = 0; i < listCount; i++) {
-            long raw = ptrSize == 8
-              ? Marshal.ReadInt64(buf, offset)
-              : (long)(uint)Marshal.ReadInt32(buf, offset);
-            if (raw > 0 && raw <= uint.MaxValue) {
-              list.Add((uint)raw);
-            }
-            offset += ptrSize;
-          }
-          pids = list.ToArray();
-          return true;
-        } finally {
-          Marshal.FreeHGlobal(buf);
-        }
+    private const uint STILL_ACTIVE = 259;
+    private const int ERROR_INVALID_PARAMETER = 87;
+
+    private static bool IsPermittedTeardownPid(uint pid) {
+      IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+      if (hProc == IntPtr.Zero) {
+        // ERROR_INVALID_PARAMETER (87) means the PID already exited and is only awaiting kernel
+        // Job list removal (e.g., Git-for-Windows shim child mingw64/bin/git.exe). Any other error
+        // (such as ACCESS_DENIED) fails CLOSED immediately!
+        return Marshal.GetLastWin32Error() == ERROR_INVALID_PARAMETER;
       }
-      win32Err = ERROR_MORE_DATA;
-      return false;
+      try {
+        uint exitCode;
+        if (GetExitCodeProcess(hProc, out exitCode) && exitCode != STILL_ACTIVE) {
+          // Process has already exited (not STILL_ACTIVE); allow bounded <=150ms kernel Job drain.
+          return true;
+        }
+        uint len = 1024;
+        var sb = new StringBuilder((int)len);
+        if (QueryFullProcessImageNameW(hProc, 0, sb, ref len)) {
+          string img = Path.GetFileName(sb.ToString());
+          if (string.Equals(img, "conhost.exe", StringComparison.OrdinalIgnoreCase)) {
+            return true;
+          }
+        }
+        return false;
+      } finally {
+        CloseHandle(hProc);
+      }
     }
 
-    private static bool WaitForJobEmpty(IntPtr hJob, int timeoutMs, out uint[] remainingPids) {
+    private static bool WaitForJobEmpty(JobHandleGuard jobGuard, int timeoutMs, out uint[] remainingPids) {
       remainingPids = new uint[0];
       var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(0, timeoutMs));
       while (true) {
         uint assigned;
         uint[] pids;
         int err;
-        if (!QueryJobProcessIds(hJob, out assigned, out pids, out err)) {
+        if (!jobGuard.QueryProcessIds(out assigned, out pids, out err)) {
           return false;
         }
         remainingPids = pids;
@@ -423,11 +557,8 @@ namespace GameFactoryWin32JobHost {
           case '\r': sb.Append("\\r"); break;
           case '\t': sb.Append("\\t"); break;
           default:
-            if (c < 0x20) {
-              sb.AppendFormat("\\u{0:x4}", (int)c);
-            } else {
-              sb.Append(c);
-            }
+            if (c < 0x20) sb.AppendFormat("\\u{0:x4}", (int)c);
+            else sb.Append(c);
             break;
         }
       }
@@ -440,39 +571,47 @@ namespace GameFactoryWin32JobHost {
       string cwd,
       string[] envEntries,
       int killVerifyTimeoutMs,
+      int startupResumeTimeoutMs,
+      string resumeNonce,
       bool simulateAssignFailure
     ) {
       var outcome = new JobRunOutcome();
-      IntPtr hJob = IntPtr.Zero;
+      JobHandleGuard jobGuard = null;
       IntPtr hStdoutRead = IntPtr.Zero;
       IntPtr hStdoutWrite = IntPtr.Zero;
       IntPtr hStderrRead = IntPtr.Zero;
       IntPtr hStderrWrite = IntPtr.Zero;
       IntPtr hStdinNul = IntPtr.Zero;
       IntPtr envBlock = IntPtr.Zero;
+      IntPtr attrList = IntPtr.Zero;
+      bool attrListInit = false;
+      GCHandle handleListPin = default(GCHandle);
+      bool handleListPinned = false;
       PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
       bool processCreated = false;
+      var resumeGate = new ManualResetEventSlim(false);
 
       try {
-        hJob = CreateJobObjectW(IntPtr.Zero, null);
-        if (hJob == IntPtr.Zero) {
+        IntPtr rawJob = CreateJobObjectW(IntPtr.Zero, null);
+        if (rawJob == IntPtr.Zero) {
           outcome.stage = "create_job";
           outcome.win32Error = Marshal.GetLastWin32Error();
           outcome.errorMessage = "CreateJobObjectW failed: " + new Win32Exception(outcome.win32Error).Message;
           return outcome;
         }
+        jobGuard = new JobHandleGuard(rawJob);
 
         var extInfo = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-        // Strictly KILL_ON_JOB_CLOSE ONLY: NO BREAKAWAY_OK and NO SILENT_BREAKAWAY_OK.
         extInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         int infoSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
         IntPtr infoPtr = Marshal.AllocHGlobal(infoSize);
         try {
           Marshal.StructureToPtr(extInfo, infoPtr, false);
-          if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, infoPtr, (uint)infoSize)) {
+          int cfgErr;
+          if (!jobGuard.SetExtendedLimit(infoPtr, (uint)infoSize, out cfgErr)) {
             outcome.stage = "configure_job";
-            outcome.win32Error = Marshal.GetLastWin32Error();
-            outcome.errorMessage = "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: " + new Win32Exception(outcome.win32Error).Message;
+            outcome.win32Error = cfgErr;
+            outcome.errorMessage = "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: " + new Win32Exception(cfgErr).Message;
             return outcome;
           }
         } finally {
@@ -505,16 +644,52 @@ namespace GameFactoryWin32JobHost {
           hStdinNul = IntPtr.Zero;
         }
 
-        var si = new STARTUPINFOW();
-        si.cb = Marshal.SizeOf(typeof(STARTUPINFOW));
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = hStdinNul;
-        si.hStdOutput = hStdoutWrite;
-        si.hStdError = hStderrWrite;
+        // Restrict inherited handles strictly to child stdio via PROC_THREAD_ATTRIBUTE_HANDLE_LIST!
+        var inheritHandles = new List<IntPtr>();
+        if (hStdinNul != IntPtr.Zero) inheritHandles.Add(hStdinNul);
+        inheritHandles.Add(hStdoutWrite);
+        inheritHandles.Add(hStderrWrite);
+        IntPtr[] handleArr = inheritHandles.ToArray();
+        handleListPin = GCHandle.Alloc(handleArr, GCHandleType.Pinned);
+        handleListPinned = true;
+
+        IntPtr lpSize = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
+        attrList = Marshal.AllocHGlobal(lpSize);
+        if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) {
+          outcome.stage = "init_attr_list";
+          outcome.win32Error = Marshal.GetLastWin32Error();
+          outcome.errorMessage = "InitializeProcThreadAttributeList failed.";
+          return outcome;
+        }
+        attrListInit = true;
+
+        if (!UpdateProcThreadAttribute(
+          attrList,
+          0,
+          PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+          handleListPin.AddrOfPinnedObject(),
+          new IntPtr(handleArr.Length * IntPtr.Size),
+          IntPtr.Zero,
+          IntPtr.Zero
+        )) {
+          outcome.stage = "update_attr_list";
+          outcome.win32Error = Marshal.GetLastWin32Error();
+          outcome.errorMessage = "UpdateProcThreadAttribute(HANDLE_LIST) failed.";
+          return outcome;
+        }
+
+        var siEx = new STARTUPINFOEXW();
+        siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEXW));
+        siEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        siEx.StartupInfo.hStdInput = hStdinNul;
+        siEx.StartupInfo.hStdOutput = hStdoutWrite;
+        siEx.StartupInfo.hStdError = hStderrWrite;
+        siEx.lpAttributeList = attrList;
 
         envBlock = BuildUnicodeEnvBlock(envEntries);
         var cmdLine = new StringBuilder(BuildCommandLine(executable, args));
-        uint creationFlags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        uint creationFlags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
 
         if (!CreateProcessW(
           null,
@@ -525,7 +700,7 @@ namespace GameFactoryWin32JobHost {
           creationFlags,
           envBlock,
           cwd,
-          ref si,
+          ref siEx,
           out pi
         )) {
           outcome.stage = "create_process";
@@ -535,9 +710,9 @@ namespace GameFactoryWin32JobHost {
         }
         processCreated = true;
 
-        // Assign to Job Object STRICTLY BEFORE ResumeThread!
-        if (simulateAssignFailure || !AssignProcessToJobObject(hJob, pi.hProcess)) {
-          int err = simulateAssignFailure ? 5 : Marshal.GetLastWin32Error();
+        int assignErr = 0;
+        if (simulateAssignFailure || !jobGuard.Assign(pi.hProcess, out assignErr)) {
+          int err = simulateAssignFailure ? 5 : assignErr;
           TerminateProcess(pi.hProcess, 1);
           outcome.stage = "assign_job";
           outcome.win32Error = err;
@@ -562,7 +737,6 @@ namespace GameFactoryWin32JobHost {
           outcome.imageName = Path.GetFileName(nameBuf.ToString());
         }
 
-        // Close parent copies of child pipe write ends so EOF works cleanly.
         CloseHandle(hStdoutWrite); hStdoutWrite = IntPtr.Zero;
         CloseHandle(hStderrWrite); hStderrWrite = IntPtr.Zero;
         if (hStdinNul != IntPtr.Zero) { CloseHandle(hStdinNul); hStdinNul = IntPtr.Zero; }
@@ -576,50 +750,126 @@ namespace GameFactoryWin32JobHost {
         stdoutThread.Start();
         stderrThread.Start();
 
+        int state = STATE_SUSPENDED;
+        string controlError = "";
+        int disconnectedFlag = 0;
+        int protocolViolationFlag = 0;
         int terminateFlag = 0;
+
         var controlThread = new Thread(() => {
           try {
             string line;
             while ((line = Console.In.ReadLine()) != null) {
-              if (line.Trim() == "TERMINATE") {
+              string trimmed = line.Trim();
+              if (trimmed.Length == 0) continue;
+              if (trimmed == "TERMINATE") {
                 Interlocked.Exchange(ref terminateFlag, 1);
-                TerminateJobObject(hJob, 1);
-                break;
+                Interlocked.Exchange(ref state, STATE_TERMINATING);
+                resumeGate.Set();
+                jobGuard.Terminate(1);
+                return;
               }
+              if (trimmed.StartsWith("RESUME ", StringComparison.Ordinal)) {
+                string suppliedNonce = trimmed.Substring("RESUME ".Length).Trim();
+                if (suppliedNonce == resumeNonce && Interlocked.CompareExchange(ref state, STATE_RUNNING, STATE_SUSPENDED) == STATE_SUSPENDED) {
+                  resumeGate.Set();
+                  continue;
+                }
+                controlError = "Duplicate, stale, or invalid RESUME command.";
+                Interlocked.Exchange(ref protocolViolationFlag, 1);
+                Interlocked.Exchange(ref terminateFlag, 1);
+                Interlocked.Exchange(ref state, STATE_TERMINATING);
+                resumeGate.Set();
+                jobGuard.Terminate(1);
+                return;
+              }
+              controlError = "Unrecognized control protocol command.";
+              Interlocked.Exchange(ref protocolViolationFlag, 1);
+              Interlocked.Exchange(ref terminateFlag, 1);
+              Interlocked.Exchange(ref state, STATE_TERMINATING);
+              resumeGate.Set();
+              jobGuard.Terminate(1);
+              return;
+            }
+            // EOF (ReadLine() == null): supervisor disconnected/crashed!
+            int prev = Volatile.Read(ref state);
+            if (prev != STATE_COMPLETED_CLEAN) {
+              Interlocked.Exchange(ref disconnectedFlag, 1);
+              Interlocked.Exchange(ref terminateFlag, 1);
+              Interlocked.Exchange(ref state, STATE_TERMINATING);
+              resumeGate.Set();
+              jobGuard.Terminate(1);
             }
           } catch {
-            Interlocked.Exchange(ref terminateFlag, 1);
-            TerminateJobObject(hJob, 1);
+            if (Volatile.Read(ref state) != STATE_COMPLETED_CLEAN) {
+              Interlocked.Exchange(ref disconnectedFlag, 1);
+              Interlocked.Exchange(ref terminateFlag, 1);
+              Interlocked.Exchange(ref state, STATE_TERMINATING);
+              resumeGate.Set();
+              jobGuard.Terminate(1);
+            }
           }
         });
         controlThread.IsBackground = true;
         controlThread.Start();
 
-        // Notify Node parent with authentic OS process identity immediately before resuming child!
+        // Phase 1: emit spawned_suspended and HOLD child suspended until explicit single-use RESUME!
         Console.Out.WriteLine(
-          "{\"type\":\"spawned\",\"pid\":" + outcome.pid +
+          "{\"type\":\"spawned_suspended\",\"pid\":" + outcome.pid +
           ",\"creationTimeMs\":" + outcome.creationTimeMs +
-          ",\"imageName\":\"" + JsonEscape(outcome.imageName) + "\"}"
+          ",\"imageName\":\"" + JsonEscape(outcome.imageName) +
+          "\",\"jobAssigned\":true,\"token\":\"" + JsonEscape(resumeNonce) + "\"}"
         );
         Console.Out.Flush();
 
+        bool signaled = resumeGate.Wait(Math.Max(50, startupResumeTimeoutMs));
+        if (!signaled || Volatile.Read(ref state) != STATE_RUNNING) {
+          Interlocked.Exchange(ref state, STATE_TERMINATING);
+          outcome.resumed = false;
+          outcome.terminationRequested = true;
+          outcome.supervisorDisconnected = Volatile.Read(ref disconnectedFlag) == 1;
+          outcome.protocolViolation = Volatile.Read(ref protocolViolationFlag) == 1;
+          outcome.stage = outcome.protocolViolation
+            ? "protocol_violation_before_resume"
+            : outcome.supervisorDisconnected
+              ? "supervisor_eof_before_resume"
+              : signaled
+                ? "terminated_before_resume"
+                : "startup_resume_timeout";
+          outcome.errorMessage = !string.IsNullOrEmpty(controlError)
+            ? controlError
+            : "Suspended child was terminated before RESUME authorization.";
+          jobGuard.Terminate(1);
+          WaitForSingleObject(pi.hProcess, (uint)Math.Max(500, killVerifyTimeoutMs));
+          CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;
+          CloseHandle(pi.hProcess); pi.hProcess = IntPtr.Zero;
+          uint[] remBeforeResume;
+          outcome.jobEmptyConfirmed = WaitForJobEmpty(jobGuard, killVerifyTimeoutMs, out remBeforeResume);
+          outcome.survivingDescendantPids = remBeforeResume;
+          outcome.ok = true;
+          return outcome;
+        }
+
+        // Phase 2: RESUME authorized once — resume suspended child!
         if (ResumeThread(pi.hThread) == uint.MaxValue) {
           int err = Marshal.GetLastWin32Error();
-          TerminateJobObject(hJob, 1);
+          Interlocked.Exchange(ref state, STATE_TERMINATING);
+          jobGuard.Terminate(1);
           outcome.stage = "resume_thread";
           outcome.win32Error = err;
           outcome.errorMessage = "ResumeThread failed: " + new Win32Exception(err).Message;
           return outcome;
         }
+        outcome.resumed = true;
 
         while (true) {
           uint waitRes = WaitForSingleObject(pi.hProcess, 20);
           if (waitRes == WAIT_OBJECT_0) {
             break;
           }
-          if (Interlocked.CompareExchange(ref terminateFlag, 0, 0) == 1) {
+          if (Volatile.Read(ref state) == STATE_TERMINATING) {
             outcome.terminationRequested = true;
-            TerminateJobObject(hJob, 1);
+            jobGuard.Terminate(1);
             WaitForSingleObject(pi.hProcess, (uint)Math.Max(500, killVerifyTimeoutMs));
             break;
           }
@@ -630,42 +880,79 @@ namespace GameFactoryWin32JobHost {
           outcome.exitCode = unchecked((int)rawExitCode);
         }
 
-        // Release root process handle now that root exited so Job membership reflects strictly live processes.
         CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;
         CloseHandle(pi.hProcess); pi.hProcess = IntPtr.Zero;
 
-        bool wasInterrupted = Interlocked.CompareExchange(ref terminateFlag, 0, 0) == 1;
+        outcome.supervisorDisconnected = Volatile.Read(ref disconnectedFlag) == 1;
+        outcome.protocolViolation = Volatile.Read(ref protocolViolationFlag) == 1;
+        if (outcome.protocolViolation && !string.IsNullOrEmpty(controlError)) {
+          outcome.stage = "protocol_violation";
+          outcome.errorMessage = controlError;
+        }
+
+        bool wasInterrupted = Volatile.Read(ref state) == STATE_TERMINATING || Volatile.Read(ref terminateFlag) == 1;
         if (wasInterrupted) {
           outcome.terminationRequested = true;
-          TerminateJobObject(hJob, 1);
+          jobGuard.Terminate(1);
           uint[] remaining;
-          outcome.jobEmptyConfirmed = WaitForJobEmpty(hJob, killVerifyTimeoutMs, out remaining);
+          outcome.jobEmptyConfirmed = WaitForJobEmpty(jobGuard, killVerifyTimeoutMs, out remaining);
           outcome.survivingDescendantPids = remaining;
         } else {
-          // Normal root exit: allow a brief bounded kernel teardown window (150ms) for Windows
-          // console-host (conhost.exe) / wrapper exit cleanup, then require an empty Job Object.
-          // Any process STILL alive in the Job Object after teardown (including 2-level non-Git
-          // grandchildren whose intermediate parent already exited) triggers TerminateJobObject
-          // and fails closed (descendantsSurvivedParentExit = true)!
-          uint[] remainingAfterTeardown;
-          bool emptyNaturally = WaitForJobEmpty(hJob, 150, out remainingAfterTeardown);
+          // Strict post-exit Job inspection (REAUDIT3-F02-04 D2):
+          // IMMEDIATELY detect any non-conhost.exe descendant (zero 150ms blind window!).
+          // Only allow bounded <=150ms teardown wait when 100% of remaining PIDs are positively conhost.exe.
+          var teardownDeadline = DateTime.UtcNow.AddMilliseconds(150);
+          bool emptyNaturally = false;
+          uint[] survivingNonConhost = new uint[0];
+
+          while (true) {
+            uint assigned;
+            uint[] livePids;
+            int qErr;
+            if (!jobGuard.QueryProcessIds(out assigned, out livePids, out qErr)) {
+              outcome.stage = "query_job_post_exit";
+              outcome.win32Error = qErr;
+              outcome.errorMessage = "QueryInformationJobObject failed after root exit.";
+              jobGuard.Terminate(1);
+              uint[] postErrRem;
+              outcome.jobEmptyConfirmed = WaitForJobEmpty(jobGuard, killVerifyTimeoutMs, out postErrRem);
+              outcome.survivingDescendantPids = postErrRem;
+              break;
+            }
+            if (assigned == 0 && livePids.Length == 0) {
+              emptyNaturally = true;
+              break;
+            }
+            var nonConhost = new List<uint>();
+            foreach (uint p in livePids) {
+              if (p == outcome.pid) continue;
+              if (!IsPermittedTeardownPid(p)) {
+                nonConhost.Add(p);
+              }
+            }
+            if (nonConhost.Count > 0) {
+              survivingNonConhost = nonConhost.ToArray();
+              break;
+            }
+            if (DateTime.UtcNow >= teardownDeadline) {
+              survivingNonConhost = livePids;
+              break;
+            }
+            Thread.Sleep(15);
+          }
+
           if (emptyNaturally) {
+            Interlocked.CompareExchange(ref state, STATE_COMPLETED_CLEAN, STATE_RUNNING);
             outcome.descendantsSurvivedParentExit = false;
             outcome.survivingDescendantPids = new uint[0];
             outcome.jobEmptyConfirmed = true;
-          } else {
-            var surviving = new List<uint>();
-            foreach (uint p in remainingAfterTeardown) {
-              if (p != outcome.pid) {
-                surviving.Add(p);
-              }
-            }
+          } else if (string.IsNullOrEmpty(outcome.stage)) {
             outcome.descendantsSurvivedParentExit = true;
-            outcome.survivingDescendantPids = surviving.Count > 0 ? surviving.ToArray() : remainingAfterTeardown;
+            outcome.survivingDescendantPids = survivingNonConhost;
             outcome.terminationRequested = true;
-            TerminateJobObject(hJob, 1);
+            jobGuard.Terminate(1);
             uint[] postKillRemaining;
-            outcome.jobEmptyConfirmed = WaitForJobEmpty(hJob, killVerifyTimeoutMs, out postKillRemaining);
+            outcome.jobEmptyConfirmed = WaitForJobEmpty(jobGuard, killVerifyTimeoutMs, out postKillRemaining);
           }
         }
 
@@ -680,16 +967,19 @@ namespace GameFactoryWin32JobHost {
           if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
           if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
         }
-        if (hJob != IntPtr.Zero) {
-          // Closing hJob triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE as final kernel guarantee.
-          CloseHandle(hJob);
+        if (jobGuard != null) {
+          jobGuard.Dispose();
         }
+        if (attrListInit) DeleteProcThreadAttributeList(attrList);
+        if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+        if (handleListPinned) handleListPin.Free();
         if (hStdoutWrite != IntPtr.Zero) CloseHandle(hStdoutWrite);
         if (hStderrWrite != IntPtr.Zero) CloseHandle(hStderrWrite);
         if (hStdoutRead != IntPtr.Zero) CloseHandle(hStdoutRead);
         if (hStderrRead != IntPtr.Zero) CloseHandle(hStderrRead);
         if (hStdinNul != IntPtr.Zero) CloseHandle(hStdinNul);
         if (envBlock != IntPtr.Zero) Marshal.FreeHGlobal(envBlock);
+        resumeGate.Dispose();
       }
     }
   }
@@ -716,6 +1006,14 @@ $killVerifyMs = 5000
 if ($null -ne $cfg.killVerifyTimeoutMs) {
   $killVerifyMs = [int]$cfg.killVerifyTimeoutMs
 }
+$startupResumeMs = 15000
+if ($null -ne $cfg.startupResumeTimeoutMs) {
+  $startupResumeMs = [int]$cfg.startupResumeTimeoutMs
+}
+$nonce = ""
+if ($null -ne $cfg.resumeNonce) {
+  $nonce = [string]$cfg.resumeNonce
+}
 $simFail = $false
 if ($null -ne $cfg.simulateAssignFailure) {
   $simFail = [bool]$cfg.simulateAssignFailure
@@ -727,6 +1025,8 @@ $res = [GameFactoryWin32JobHost.NativeJobRunner]::RunContained(
   [string]$cfg.cwd,
   $envArr,
   $killVerifyMs,
+  $startupResumeMs,
+  $nonce,
   $simFail
 )
 
@@ -742,7 +1042,10 @@ $payload = [ordered]@{
   exitCode = $res.exitCode
   stdout = $res.stdout
   stderr = $res.stderr
+  resumed = $res.resumed
   terminationRequested = $res.terminationRequested
+  supervisorDisconnected = $res.supervisorDisconnected
+  protocolViolation = $res.protocolViolation
   descendantsSurvivedParentExit = $res.descendantsSurvivedParentExit
   survivingDescendantPids = @($res.survivingDescendantPids)
   jobEmptyConfirmed = $res.jobEmptyConfirmed
@@ -764,8 +1067,17 @@ export interface WindowsJobObjectExecInput {
   readonly verifyLeaseStillValid?: () => Promise<boolean>;
   readonly onProcessSpawned?: (pid: number) => void;
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
-  /** Test-only hook to exercise fail-closed `AssignProcessToJobObject` failure. */
-  readonly simulateAssignFailure?: boolean;
+  /** Internal test-only hook; production entrypoints restrict execution to approved Git binaries. */
+  readonly _testOnlyAllowNonGitExecutable?: boolean;
+  /** Internal test-only hook to exercise fail-closed `AssignProcessToJobObject` failure. */
+  readonly _testOnlySimulateAssignFailure?: boolean;
+  /** Internal test-only hook invoked after `spawned_suspended` and before `RESUME` decision. */
+  readonly _testOnlyBeforeResumeHook?: (info: {
+    readonly pid: number;
+    readonly sendRawControlLine: (line: string) => void;
+    readonly closeStdin: () => void;
+    readonly killHost: () => void;
+  }) => Promise<void>;
 }
 
 export interface WindowsJobObjectExecResult {
@@ -780,7 +1092,11 @@ export interface WindowsJobObjectExecResult {
   readonly exitCode: number | null;
   readonly stdout: string;
   readonly stderr: string;
+  readonly resumed: boolean;
   readonly terminationRequested: boolean;
+  readonly supervisorDisconnected: boolean;
+  readonly protocolViolation: boolean;
+  readonly controlChannelError: string | null;
   readonly descendantsSurvivedParentExit: boolean;
   readonly survivingDescendantPids: readonly number[];
   readonly jobEmptyConfirmed: boolean;
@@ -788,17 +1104,89 @@ export interface WindowsJobObjectExecResult {
   readonly durationMs: number;
 }
 
+function buildChunkedHostScriptEnv(script: string): {
+  readonly envChunks: Record<string, string>;
+  readonly bootstrapCmd: string;
+} {
+  const b64 = Buffer.from(script, "utf8").toString("base64");
+  if (b64.length > MAX_TOTAL_HOST_SCRIPT_B64_CHARS) {
+    throw new Error(
+      `Win32 Job host script payload (${b64.length} chars) exceeds bounded safety limit (${MAX_TOTAL_HOST_SCRIPT_B64_CHARS}).`
+    );
+  }
+  const envChunks: Record<string, string> = {};
+  let chunkIndex = 0;
+  for (let i = 0; i < b64.length; i += MAX_ENV_CHUNK_CHARS) {
+    envChunks[`GF_JH_${chunkIndex}`] = b64.slice(i, i + MAX_ENV_CHUNK_CHARS);
+    chunkIndex += 1;
+  }
+  const bootstrapCmd = [
+    "$ErrorActionPreference='Stop'",
+    `$n=${chunkIndex}`,
+    "$b=''",
+    "for($i=0;$i -lt $n;$i++){$k='GF_JH_'+$i;$b+=[Environment]::GetEnvironmentVariable($k);Remove-Item \"Env:$k\" -ErrorAction SilentlyContinue}",
+    "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))",
+    "Invoke-Expression $s"
+  ].join(";");
+  return { envChunks, bootstrapCmd };
+}
+
 /**
- * Executes a child process inside an isolated Windows Kernel Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
- * no breakaway flags, `CREATE_SUSPENDED` + `AssignProcessToJobObject` before `ResumeThread`).
+ * Executes an approved Git executable (or explicitly flagged test binary) inside an isolated
+ * Windows Kernel Job Object with a strict two-phase `spawned_suspended` -> single-use `RESUME`
+ * handshake, immediate startup supervision, stdin `EPIPE`/EOF protection, and synchronized
+ * Job handle disposal.
  */
 export async function executeInWindowsJobObject(
   input: WindowsJobObjectExecInput
 ): Promise<WindowsJobObjectExecResult> {
   const startedAtMs = Date.now();
-  const scriptB64 = Buffer.from(WIN32_JOB_HOST_PS_SCRIPT, "utf8").toString("base64");
-  const bootstrapCmd =
-    "$ErrorActionPreference='Stop';$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:GF_JOB_HOST_SCRIPT_B64));Remove-Item Env:GF_JOB_HOST_SCRIPT_B64 -ErrorAction SilentlyContinue;Invoke-Expression $s";
+  const deadlineMs = startedAtMs + Math.max(1, input.timeoutMs);
+
+  const failImmediate = (stage: string, errorMessage: string): WindowsJobObjectExecResult => ({
+    ok: false,
+    stage,
+    win32Error: 0,
+    errorMessage: redactSecretsFromText(errorMessage),
+    interruptReason: null,
+    interruptDetail: "",
+    childPid: null,
+    processIdentity: null,
+    exitCode: null,
+    stdout: "",
+    stderr: "",
+    resumed: false,
+    terminationRequested: false,
+    supervisorDisconnected: false,
+    protocolViolation: false,
+    controlChannelError: null,
+    descendantsSurvivedParentExit: false,
+    survivingDescendantPids: [],
+    jobEmptyConfirmed: false,
+    kernelContainmentUsed: false,
+    durationMs: Math.max(0, Date.now() - startedAtMs)
+  });
+
+  // REAUDIT3-F02-04 (D4): Enforce approved Git executable allowlist at production boundary!
+  if (!isApprovedGitExecutable(input.executable) && input._testOnlyAllowNonGitExecutable !== true) {
+    return failImmediate(
+      "executable_not_allowed",
+      `Refusing to execute non-Git executable "${input.executable}" inside Windows Job Object host.`
+    );
+  }
+
+  let envChunks: Record<string, string>;
+  let bootstrapCmd: string;
+  try {
+    const built = buildChunkedHostScriptEnv(WIN32_JOB_HOST_PS_SCRIPT);
+    envChunks = built.envChunks;
+    bootstrapCmd = built.bootstrapCmd;
+  } catch (error) {
+    return failImmediate(
+      "host_script_limit",
+      error instanceof Error ? error.message : String(error)
+    );
+  }
 
   const hostEnv = {
     ...buildSanitizedSubprocessEnv({
@@ -806,15 +1194,17 @@ export async function executeInWindowsJobObject(
       parentEnv: input.sourceEnv ?? process.env,
       platform: "win32"
     }),
-    GF_JOB_HOST_SCRIPT_B64: scriptB64
+    ...envChunks
   };
 
   const envEntries: string[] = [];
   for (const [k, v] of Object.entries(input.env)) {
-    if (typeof v === "string" && k !== "GF_JOB_HOST_SCRIPT_B64") {
+    if (typeof v === "string" && !k.startsWith("GF_JH_")) {
       envEntries.push(`${k}=${v}`);
     }
   }
+
+  const resumeNonce = randomBytes(16).toString("hex");
 
   let hostProc;
   try {
@@ -829,25 +1219,10 @@ export async function executeInWindowsJobObject(
       }
     );
   } catch (error) {
-    return {
-      ok: false,
-      stage: "spawn_job_host",
-      win32Error: 0,
-      errorMessage: redactSecretsFromText(error instanceof Error ? error.message : String(error)),
-      interruptReason: null,
-      interruptDetail: "",
-      childPid: null,
-      processIdentity: null,
-      exitCode: null,
-      stdout: "",
-      stderr: "",
-      terminationRequested: false,
-      descendantsSurvivedParentExit: false,
-      survivingDescendantPids: [],
-      jobEmptyConfirmed: false,
-      kernelContainmentUsed: false,
-      durationMs: Math.max(0, Date.now() - startedAtMs)
-    };
+    return failImmediate(
+      "spawn_job_host",
+      error instanceof Error ? error.message : String(error)
+    );
   }
 
   const configPayload = JSON.stringify({
@@ -856,7 +1231,9 @@ export async function executeInWindowsJobObject(
     cwd: input.cwd,
     envEntries,
     killVerifyTimeoutMs: input.killVerifyTimeoutMs,
-    simulateAssignFailure: input.simulateAssignFailure === true
+    startupResumeTimeoutMs: Math.max(200, Math.min(input.timeoutMs, 30_000)),
+    resumeNonce,
+    simulateAssignFailure: input._testOnlySimulateAssignFailure === true
   });
 
   return await new Promise<WindowsJobObjectExecResult>((resolvePromise) => {
@@ -865,10 +1242,14 @@ export async function executeInWindowsJobObject(
     let hostStderr = "";
     let spawnedPid: number | null = null;
     let spawnedIdentity: ProcessIdentity | null = null;
+    let spawnedSuspendedSeen = false;
+    let resumeSent = false;
     let parsedResult: Record<string, unknown> | null = null;
     let interruptReason: "timeout" | "aborted" | "lease_expired" | null = null;
     let interruptDetail = "";
     let terminationSignaled = false;
+    let controlChannelError: string | null = null;
+    let hostProtocolError: string | null = null;
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let leaseTimer: ReturnType<typeof setInterval> | undefined;
     let hostWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
@@ -892,6 +1273,58 @@ export async function executeInWindowsJobObject(
       }
     };
 
+    const armHostWatchdog = (): void => {
+      if (hostWatchdogTimer !== undefined) {
+        return;
+      }
+      hostWatchdogTimer = setTimeout(() => {
+        try {
+          hostProc.kill("SIGKILL");
+        } catch {
+          // Ignore.
+        }
+      }, Math.max(2_000, input.killVerifyTimeoutMs + 2_000));
+      hostWatchdogTimer.unref?.();
+    };
+
+    const handleStdinError = (err: Error | null | undefined): void => {
+      if (err === null || err === undefined) {
+        return;
+      }
+      if (controlChannelError === null) {
+        controlChannelError = redactSecretsFromText(err.message);
+      }
+      armHostWatchdog();
+      if (!settled && parsedResult === null) {
+        try {
+          hostProc.kill("SIGKILL");
+        } catch {
+          // Ignore.
+        }
+      }
+    };
+
+    // REAUDIT3-F02-02 (C4): Register permanent error listener on hostProc.stdin BEFORE any write!
+    hostProc.stdin?.on("error", handleStdinError);
+
+    const safeWriteStdinLine = (line: string): boolean => {
+      if (hostProc.stdin === null || hostProc.stdin.destroyed || !hostProc.stdin.writable) {
+        handleStdinError(new Error("Control channel stdin is closed or destroyed."));
+        return false;
+      }
+      try {
+        hostProc.stdin.write(`${line}\n`, (err) => {
+          if (err) {
+            handleStdinError(err);
+          }
+        });
+        return true;
+      } catch (err) {
+        handleStdinError(err instanceof Error ? err : new Error(String(err)));
+        return false;
+      }
+    };
+
     const sendTerminateToHost = (
       reasonCode: "timeout" | "aborted" | "lease_expired",
       detail: string
@@ -910,22 +1343,8 @@ export async function executeInWindowsJobObject(
         clearInterval(leaseTimer);
         leaseTimer = undefined;
       }
-      try {
-        if (hostProc.stdin !== null && !hostProc.stdin.destroyed && hostProc.stdin.writable) {
-          hostProc.stdin.write("TERMINATE\n");
-        }
-      } catch {
-        // If stdin pipe closed, host close will trigger KILL_ON_JOB_CLOSE.
-      }
-      // Bounded watchdog: if host doesn't exit cleanly after TerminateJobObject, kill host (which triggers KILL_ON_JOB_CLOSE).
-      hostWatchdogTimer = setTimeout(() => {
-        try {
-          hostProc.kill("SIGKILL");
-        } catch {
-          // Ignore.
-        }
-      }, Math.max(2_000, input.killVerifyTimeoutMs + 2_000));
-      hostWatchdogTimer.unref?.();
+      safeWriteStdinLine("TERMINATE");
+      armHostWatchdog();
     };
 
     const onAbort = (): void => {
@@ -935,90 +1354,207 @@ export async function executeInWindowsJobObject(
       );
     };
 
-    const startSupervisionTimers = (): void => {
-      if (input.abortSignal !== undefined) {
-        if (input.abortSignal.aborted) {
-          onAbort();
-          return;
-        }
+    // REAUDIT3-F02-01 (C1/C2): Start abort, timeout, and lease supervision IMMEDIATELY upon host spawn
+    // (zero startup-window blind spot during PowerShell + Add-Type initialization!).
+    if (input.abortSignal !== undefined) {
+      if (input.abortSignal.aborted) {
+        onAbort();
+      } else {
         input.abortSignal.addEventListener("abort", onAbort, { once: true });
       }
-      timeoutTimer = setTimeout(() => {
-        sendTerminateToHost(
-          "timeout",
-          `Supervised subprocess exceeded timeout (${input.timeoutMs}ms): ${input.executable} ${input.args.join(" ")}`
-        );
-      }, input.timeoutMs);
-      timeoutTimer.unref?.();
+    }
 
-      if (input.verifyLeaseStillValid !== undefined) {
-        leaseTimer = setInterval(() => {
-          if (leaseCheckInFlight || settled || interruptReason !== null) {
-            return;
-          }
-          leaseCheckInFlight = true;
-          Promise.resolve()
-            .then(() => input.verifyLeaseStillValid!())
-            .then((valid) => {
-              leaseCheckInFlight = false;
-              if (!valid) {
-                sendTerminateToHost(
-                  "lease_expired",
-                  `Lease fencing became invalid while executing ${input.executable} ${input.args.join(" ")}`
-                );
-              }
-            })
-            .catch((err) => {
-              leaseCheckInFlight = false;
-              const detail = err instanceof Error ? err.message : String(err);
+    timeoutTimer = setTimeout(() => {
+      sendTerminateToHost(
+        "timeout",
+        `Supervised subprocess exceeded timeout (${input.timeoutMs}ms): ${input.executable} ${input.args.join(" ")}`
+      );
+    }, Math.max(1, input.timeoutMs));
+    timeoutTimer.unref?.();
+
+    if (input.verifyLeaseStillValid !== undefined) {
+      leaseTimer = setInterval(() => {
+        if (leaseCheckInFlight || settled || interruptReason !== null) {
+          return;
+        }
+        leaseCheckInFlight = true;
+        Promise.resolve()
+          .then(() => input.verifyLeaseStillValid!())
+          .then((valid) => {
+            leaseCheckInFlight = false;
+            if (!valid) {
               sendTerminateToHost(
                 "lease_expired",
-                `Lease fencing check failed: ${redactSecretsFromText(detail)}`
+                `Lease fencing became invalid while executing ${input.executable} ${input.args.join(" ")}`
               );
-            });
-        }, input.leaseCheckIntervalMs);
-        leaseTimer.unref?.();
+            }
+          })
+          .catch((err) => {
+            leaseCheckInFlight = false;
+            const detail = err instanceof Error ? err.message : String(err);
+            sendTerminateToHost(
+              "lease_expired",
+              `Lease fencing check failed: ${redactSecretsFromText(detail)}`
+            );
+          });
+      }, input.leaseCheckIntervalMs);
+      leaseTimer.unref?.();
+    }
+
+    const handleSpawnedSuspended = async (msg: Record<string, unknown>): Promise<void> => {
+      if (spawnedSuspendedSeen) {
+        hostProtocolError = "Duplicate spawned_suspended message from Job host.";
+        sendTerminateToHost("aborted", hostProtocolError);
+        return;
       }
+      spawnedSuspendedSeen = true;
+
+      const pidNum = typeof msg["pid"] === "number" && Number.isInteger(msg["pid"]) && msg["pid"] > 0 ? msg["pid"] : null;
+      const creationMs =
+        typeof msg["creationTimeMs"] === "number" && Number.isFinite(msg["creationTimeMs"]) && msg["creationTimeMs"] > 0
+          ? msg["creationTimeMs"]
+          : null;
+      const img =
+        typeof msg["imageName"] === "string" && msg["imageName"].trim().length > 0
+          ? msg["imageName"].trim()
+          : null;
+      const jobAssigned = msg["jobAssigned"] === true;
+      const echoedToken = typeof msg["token"] === "string" ? msg["token"] : null;
+
+      spawnedPid = pidNum;
+      if (pidNum !== null) {
+        spawnedIdentity = {
+          pid: pidNum,
+          parentPid: hostProc.pid ?? null,
+          imageName: img,
+          creationTimeMs: creationMs
+        };
+      }
+
+      // Validate protocol integrity + authentic OS identity BEFORE authorizing RESUME!
+      if (
+        pidNum === null ||
+        creationMs === null ||
+        img === null ||
+        !jobAssigned ||
+        echoedToken !== resumeNonce
+      ) {
+        hostProtocolError = "Invalid spawned_suspended handshake (missing identity, Job confirmation, or nonce mismatch).";
+        sendTerminateToHost("aborted", hostProtocolError);
+        return;
+      }
+
+      try {
+        input.onProcessSpawned?.(pidNum);
+      } catch {
+        // Observer errors must not break supervision.
+      }
+
+      if (input._testOnlyBeforeResumeHook !== undefined) {
+        try {
+          await input._testOnlyBeforeResumeHook({
+            pid: pidNum,
+            sendRawControlLine: (line) => {
+              safeWriteStdinLine(line);
+            },
+            closeStdin: () => {
+              try {
+                hostProc.stdin?.end();
+              } catch {
+                // Ignore.
+              }
+            },
+            killHost: () => {
+              try {
+                hostProc.kill("SIGKILL");
+              } catch {
+                // Ignore.
+              }
+            }
+          });
+        } catch (err) {
+          hostProtocolError = redactSecretsFromText(err instanceof Error ? err.message : String(err));
+          sendTerminateToHost("aborted", hostProtocolError);
+          return;
+        }
+      }
+
+      // Re-verify abort, timeout, control channel, and lease fencing at the closest boundary before RESUME!
+      if (settled || interruptReason !== null || controlChannelError !== null) {
+        return;
+      }
+      if (input.abortSignal?.aborted === true) {
+        onAbort();
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        sendTerminateToHost(
+          "timeout",
+          `Supervised subprocess timed out before RESUME (${input.timeoutMs}ms).`
+        );
+        return;
+      }
+      if (input.verifyLeaseStillValid !== undefined) {
+        let validAtResume = false;
+        try {
+          validAtResume = await input.verifyLeaseStillValid();
+        } catch {
+          validAtResume = false;
+        }
+        if (!validAtResume) {
+          sendTerminateToHost(
+            "lease_expired",
+            `Lease fencing invalid at pre-RESUME boundary for ${input.executable} ${input.args.join(" ")}.`
+          );
+          return;
+        }
+      }
+
+      if (settled || interruptReason !== null || controlChannelError !== null || resumeSent) {
+        return;
+      }
+      if (Boolean(input.abortSignal?.aborted)) {
+        onAbort();
+        return;
+      }
+      if (Date.now() >= deadlineMs) {
+        sendTerminateToHost(
+          "timeout",
+          `Supervised subprocess timed out immediately prior to RESUME (${input.timeoutMs}ms).`
+        );
+        return;
+      }
+
+      // Authorize single-use RESUME!
+      resumeSent = true;
+      safeWriteStdinLine(`RESUME ${resumeNonce}`);
     };
 
     const handleHostLine = (rawLine: string): void => {
       const line = rawLine.trim();
-      if (line.length === 0 || !line.startsWith("{")) {
+      if (line.length === 0) {
+        return;
+      }
+      if (!line.startsWith("{")) {
+        hostProtocolError = `Unexpected non-JSON control output from Windows Job host.`;
+        sendTerminateToHost("aborted", hostProtocolError);
         return;
       }
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        hostProtocolError = `Malformed JSON control output from Windows Job host.`;
+        sendTerminateToHost("aborted", hostProtocolError);
         return;
       }
-      if (msg["type"] === "spawned") {
-        const pidNum = typeof msg["pid"] === "number" && msg["pid"] > 0 ? msg["pid"] : null;
-        const creationMs =
-          typeof msg["creationTimeMs"] === "number" && Number.isFinite(msg["creationTimeMs"]) && msg["creationTimeMs"] > 0
-            ? msg["creationTimeMs"]
-            : null;
-        const img =
-          typeof msg["imageName"] === "string" && msg["imageName"].trim().length > 0
-            ? msg["imageName"].trim()
-            : null;
-        spawnedPid = pidNum;
-        if (pidNum !== null) {
-          spawnedIdentity = {
-            pid: pidNum,
-            parentPid: hostProc.pid ?? null,
-            imageName: img,
-            creationTimeMs: creationMs
-          };
-          startSupervisionTimers();
-          try {
-            input.onProcessSpawned?.(pidNum);
-          } catch {
-            // Observer errors must not break supervision.
-          }
-        }
+      if (msg["type"] === "spawned_suspended") {
+        void handleSpawnedSuspended(msg);
       } else if (msg["type"] === "result") {
         parsedResult = msg;
+      } else {
+        hostProtocolError = `Unknown control message type "${String(msg["type"])}" from Windows Job host.`;
+        sendTerminateToHost("aborted", hostProtocolError);
       }
     };
 
@@ -1051,17 +1587,24 @@ export async function executeInWindowsJobObject(
       }
       const durationMs = Math.max(0, Date.now() - startedAtMs);
 
-      if (parsedResult === null) {
+      if (parsedResult === null || hostProtocolError !== null || controlChannelError !== null) {
+        const errMsg =
+          errorOverride ??
+          hostProtocolError ??
+          controlChannelError ??
+          (hostStderr.trim().length > 0
+            ? `Windows Job Object host failed: ${hostStderr.trim()}`
+            : "Windows Job Object host exited without returning a valid containment result.");
         resolvePromise({
           ok: false,
-          stage: "host_protocol_error",
+          stage:
+            controlChannelError !== null
+              ? "control_channel_error"
+              : hostProtocolError !== null
+                ? "host_protocol_error"
+                : "host_protocol_error",
           win32Error: 0,
-          errorMessage: redactSecretsFromText(
-            errorOverride ??
-              (hostStderr.trim().length > 0
-                ? `Windows Job Object host failed: ${hostStderr.trim()}`
-                : "Windows Job Object host exited without returning a containment result.")
-          ),
+          errorMessage: redactSecretsFromText(errMsg),
           interruptReason,
           interruptDetail,
           childPid: spawnedPid,
@@ -1069,7 +1612,11 @@ export async function executeInWindowsJobObject(
           exitCode: null,
           stdout: "",
           stderr: redactSecretsFromText(hostStderr),
+          resumed: resumeSent,
           terminationRequested: terminationSignaled,
+          supervisorDisconnected: false,
+          protocolViolation: hostProtocolError !== null,
+          controlChannelError,
           descendantsSurvivedParentExit: false,
           survivingDescendantPids: [],
           jobEmptyConfirmed: false,
@@ -1098,9 +1645,11 @@ export async function executeInWindowsJobObject(
         typeof parsedResult["imageName"] === "string" && parsedResult["imageName"].trim().length > 0
           ? parsedResult["imageName"].trim()
           : spawnedIdentity?.imageName ?? null;
+      const protocolViolation = parsedResult["protocolViolation"] === true;
+      const supervisorDisconnected = parsedResult["supervisorDisconnected"] === true;
 
       resolvePromise({
-        ok: parsedResult["ok"] === true,
+        ok: parsedResult["ok"] === true && !protocolViolation && !supervisorDisconnected,
         stage: typeof parsedResult["stage"] === "string" ? parsedResult["stage"] : "",
         win32Error: typeof parsedResult["win32Error"] === "number" ? parsedResult["win32Error"] : 0,
         errorMessage:
@@ -1122,8 +1671,12 @@ export async function executeInWindowsJobObject(
         exitCode: typeof parsedResult["exitCode"] === "number" ? parsedResult["exitCode"] : null,
         stdout: typeof parsedResult["stdout"] === "string" ? parsedResult["stdout"] : "",
         stderr: typeof parsedResult["stderr"] === "string" ? parsedResult["stderr"] : "",
+        resumed: parsedResult["resumed"] === true,
         terminationRequested:
           terminationSignaled || parsedResult["terminationRequested"] === true,
+        supervisorDisconnected,
+        protocolViolation,
+        controlChannelError,
         descendantsSurvivedParentExit: parsedResult["descendantsSurvivedParentExit"] === true,
         survivingDescendantPids: rawSurviving,
         jobEmptyConfirmed: parsedResult["jobEmptyConfirmed"] === true,
@@ -1139,22 +1692,7 @@ export async function executeInWindowsJobObject(
       finalize();
     });
 
-    // Startup timeout safety net in case PowerShell/Add-Type hangs before emitting `spawned`.
-    const startupGuard = setTimeout(() => {
-      if (spawnedPid === null && !settled) {
-        sendTerminateToHost(
-          "timeout",
-          `Windows Job Object host startup exceeded timeout (${Math.max(input.timeoutMs, 15_000)}ms).`
-        );
-      }
-    }, Math.max(input.timeoutMs, 15_000));
-    startupGuard.unref?.();
-    hostProc.once("close", () => clearTimeout(startupGuard));
-
-    try {
-      hostProc.stdin?.write(`${configPayload}\n`);
-    } catch (err) {
-      finalize(err instanceof Error ? err.message : String(err));
-    }
+    // Send initial config line immediately over protected stdin!
+    safeWriteStdinLine(configPayload);
   });
 }

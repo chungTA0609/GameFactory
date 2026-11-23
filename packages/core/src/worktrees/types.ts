@@ -58,6 +58,40 @@ export interface UnityProcessDetector {
   findActiveUnityProcesses(targetPath: string): Promise<UnityProcessProbeResult>;
 }
 
+/**
+ * REAUDIT3-F01-01: Control-Plane verified file ownership record persisted in the external
+ * slot lockfile. Binds exact path, byte length, SHA-256 digest, filesystem identity (dev/ino),
+ * and authenticated Control-Plane receipt metadata so rollback refuses deletion if an operator
+ * later modifies or replaces the file or if bare unverified strings were supplied.
+ */
+export interface VerifiedTaskOwnedFileRecord {
+  readonly repoRelativePath: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly dev: number;
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly recordedAtMs: number;
+  readonly provenanceSource: "control_plane_tool" | "worker_artifact_receipt";
+  readonly receiptId: string;
+  readonly issuedBy: string;
+}
+
+/**
+ * REAUDIT3-F01-01: Authentic Control-Plane receipt proving that a specific tool/artifact write
+ * for `(taskId, attemptId, fencingToken)` produced the exact file digests being registered.
+ */
+export interface ControlPlaneFileOwnershipReceipt {
+  readonly receiptId: string;
+  readonly source: "control_plane_tool" | "worker_artifact_receipt";
+  readonly issuedBy: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly fencingToken: number;
+  /** Exact lowercase 64-hex SHA-256 digest per repository-relative path being recorded. */
+  readonly fileDigests: Readonly<Record<string, string>>;
+}
+
 export interface WorktreeSlotLockFile {
   readonly slotId: string;
   readonly projectId?: string;
@@ -78,8 +112,10 @@ export interface WorktreeSlotLockFile {
   readonly preTaskUntrackedPaths?: readonly string[];
   /** UTC epoch ms recorded when the attempt began in this worktree. */
   readonly preparedAtMs?: number;
-  /** Control-Plane attested repository-relative paths created by this task attempt. */
+  /** Legacy bare path list (NOT sufficient on its own for wildcard rollback authorization under REAUDIT3-F01-01). */
   readonly recordedTaskOwnedPaths?: readonly string[];
+  /** REAUDIT3-F01-01: Control-Plane verified task-owned file records with SHA-256 digests and receipts. */
+  readonly recordedTaskOwnedFiles?: readonly VerifiedTaskOwnedFileRecord[];
 }
 
 export interface FixedWorktreeManagerConfig {

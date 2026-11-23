@@ -14,6 +14,7 @@ export type {
   CommitGuardrailHook,
   CommitTaskChangesInput,
   CommitTaskChangesResult,
+  ControlPlaneFileOwnershipReceipt,
   EnsureSlotInitializedInput,
   FeatureBranchHandoffCoordinatorConfig,
   FeatureBranchHandoffInput,
@@ -57,6 +58,7 @@ export type {
   UnityProcessDetector,
   UnityProcessInfo,
   UnityProcessProbeResult,
+  VerifiedTaskOwnedFileRecord,
   WorktreeCheckoutInspectorConfig,
   WorktreeClusterInspection,
   WorktreeSlotCheckoutState,
@@ -106,7 +108,6 @@ export {
 
 export {
   executeInWindowsJobObject,
-  WIN32_JOB_HOST_PS_SCRIPT,
   type WindowsJobObjectExecInput,
   type WindowsJobObjectExecResult
 } from "./win32-job-host.js";

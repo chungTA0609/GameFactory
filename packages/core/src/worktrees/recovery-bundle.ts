@@ -36,6 +36,7 @@ import type {
   RestoreRecoveryBundleInput,
   RestoreRecoveryBundleResult,
   RollbackTaskProvenance,
+  VerifiedTaskOwnedFileRecord,
   WorktreeSlotLockFile
 } from "./types.js";
 import { executeWithP3I003WindowsRetry } from "./windows-retry.js";
@@ -401,7 +402,7 @@ function verifyControlPlaneSlotLockProvenance(params: {
       readonly valid: true;
       readonly preparedAtMs: number;
       readonly preTaskUntrackedPaths: readonly string[];
-      readonly recordedTaskOwnedPaths: readonly string[];
+      readonly recordedTaskOwnedFiles: readonly VerifiedTaskOwnedFileRecord[];
     }
   | { readonly valid: false; readonly reason: string } {
   const lock = params.slotLockFile;
@@ -424,7 +425,7 @@ function verifyControlPlaneSlotLockProvenance(params: {
     };
   }
   if (
-    lock.beforeTaskRef === undefined ||
+    typeof lock.beforeTaskRef !== "string" ||
     lock.beforeTaskRef.trim().toLowerCase() !== params.beforeTaskRef.trim().toLowerCase()
   ) {
     return {
@@ -432,43 +433,70 @@ function verifyControlPlaneSlotLockProvenance(params: {
       reason: `slot lockfile beforeTaskRef (${lock.beforeTaskRef ?? "missing"}) does not match "${params.beforeTaskRef}"`
     };
   }
-  if (params.binding !== undefined) {
-    if (lock.projectId !== undefined && lock.projectId !== params.binding.projectId) {
-      return { valid: false, reason: "slot lockfile projectId mismatch" };
-    }
-    if (
-      lock.featureRecordId !== undefined &&
-      lock.featureRecordId !== params.binding.featureRecordId
-    ) {
-      return { valid: false, reason: "slot lockfile featureRecordId mismatch" };
-    }
-    if (
-      lock.specRevisionId !== undefined &&
-      lock.specRevisionId !== params.binding.specRevisionId
-    ) {
-      return { valid: false, reason: "slot lockfile specRevisionId mismatch" };
-    }
-    if (params.binding.leaseId !== undefined && lock.leaseId !== params.binding.leaseId) {
-      return {
-        valid: false,
-        reason: `slot lockfile leaseId "${lock.leaseId}" does not match active lease "${params.binding.leaseId}"`
-      };
-    }
-    if (params.binding.holderId !== undefined && lock.holderId !== params.binding.holderId) {
-      return {
-        valid: false,
-        reason: `slot lockfile holderId "${lock.holderId}" does not match active holder "${params.binding.holderId}"`
-      };
-    }
-    if (
-      params.binding.fencingToken !== undefined &&
-      lock.fencingToken !== params.binding.fencingToken
-    ) {
-      return {
-        valid: false,
-        reason: `slot lockfile fencingToken (${lock.fencingToken}) does not match active fencingToken (${params.binding.fencingToken})`
-      };
-    }
+  if (typeof lock.leaseId !== "string" || lock.leaseId.trim().length === 0) {
+    return { valid: false, reason: "slot lockfile is missing required leaseId" };
+  }
+  if (typeof lock.holderId !== "string" || lock.holderId.trim().length === 0) {
+    return { valid: false, reason: "slot lockfile is missing required holderId" };
+  }
+  if (
+    typeof lock.fencingToken !== "number" ||
+    !Number.isInteger(lock.fencingToken) ||
+    lock.fencingToken <= 0
+  ) {
+    return { valid: false, reason: "slot lockfile is missing a valid positive fencingToken" };
+  }
+  if (params.binding === undefined) {
+    return {
+      valid: false,
+      reason: "missing Control-Plane rollback binding (projectId/featureRecordId/specRevisionId required)"
+    };
+  }
+  // REAUDIT3-F01-01: ALL identity fields are strictly mandatory — missing/undefined fields MUST fail closed!
+  if (typeof lock.projectId !== "string" || lock.projectId !== params.binding.projectId) {
+    return {
+      valid: false,
+      reason: `slot lockfile projectId (${lock.projectId ?? "missing"}) does not match "${params.binding.projectId}"`
+    };
+  }
+  if (
+    typeof lock.featureRecordId !== "string" ||
+    lock.featureRecordId !== params.binding.featureRecordId
+  ) {
+    return {
+      valid: false,
+      reason: `slot lockfile featureRecordId (${lock.featureRecordId ?? "missing"}) does not match "${params.binding.featureRecordId}"`
+    };
+  }
+  if (
+    typeof lock.specRevisionId !== "string" ||
+    lock.specRevisionId !== params.binding.specRevisionId
+  ) {
+    return {
+      valid: false,
+      reason: `slot lockfile specRevisionId (${lock.specRevisionId ?? "missing"}) does not match "${params.binding.specRevisionId}"`
+    };
+  }
+  if (params.binding.leaseId !== undefined && lock.leaseId !== params.binding.leaseId) {
+    return {
+      valid: false,
+      reason: `slot lockfile leaseId "${lock.leaseId}" does not match active lease "${params.binding.leaseId}"`
+    };
+  }
+  if (params.binding.holderId !== undefined && lock.holderId !== params.binding.holderId) {
+    return {
+      valid: false,
+      reason: `slot lockfile holderId "${lock.holderId}" does not match active holder "${params.binding.holderId}"`
+    };
+  }
+  if (
+    params.binding.fencingToken !== undefined &&
+    lock.fencingToken !== params.binding.fencingToken
+  ) {
+    return {
+      valid: false,
+      reason: `slot lockfile fencingToken (${lock.fencingToken}) does not match active fencingToken (${params.binding.fencingToken})`
+    };
   }
   if (lock.preTaskCleanVerified !== true) {
     return {
@@ -491,7 +519,7 @@ function verifyControlPlaneSlotLockProvenance(params: {
     valid: true,
     preparedAtMs: lock.preparedAtMs,
     preTaskUntrackedPaths: lock.preTaskUntrackedPaths ?? [],
-    recordedTaskOwnedPaths: lock.recordedTaskOwnedPaths ?? []
+    recordedTaskOwnedFiles: lock.recordedTaskOwnedFiles ?? []
   };
 }
 
@@ -759,8 +787,27 @@ export async function validateRollbackInventoryScopeAndProvenance(params: {
     ].map((p) => pathKey(p))
   );
 
-  // Control-Plane recorded paths from the verified lockfile ONLY (never untrusted bare caller knownTaskOwnedPaths).
-  const cpOwnedSet = new Set(cpProvenance.recordedTaskOwnedPaths.map((p) => pathKey(p)));
+  // Control-Plane verified per-file ownership records ONLY (REAUDIT3-F01-01):
+  // NEVER trust bare caller knownTaskOwnedPaths or unverified string path lists!
+  const cpOwnedByKey = new Map<string, VerifiedTaskOwnedFileRecord>();
+  for (const rec of cpProvenance.recordedTaskOwnedFiles) {
+    if (
+      rec !== null &&
+      typeof rec === "object" &&
+      typeof rec.repoRelativePath === "string" &&
+      typeof rec.sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(rec.sha256) &&
+      typeof rec.receiptId === "string" &&
+      rec.receiptId.trim().length > 0 &&
+      typeof rec.issuedBy === "string" &&
+      rec.issuedBy.trim().length > 0 &&
+      typeof rec.byteLength === "number" &&
+      Number.isInteger(rec.byteLength) &&
+      rec.byteLength >= 0
+    ) {
+      cpOwnedByKey.set(pathKey(rec.repoRelativePath), rec);
+    }
+  }
 
   // Effective start-time lower bound: max of Control-Plane preparedAtMs and any stricter caller taskStartedAtMs.
   const effectiveStartFloorMs =
@@ -789,20 +836,28 @@ export async function validateRollbackInventoryScopeAndProvenance(params: {
       continue;
     }
 
-    // Exact file ownership check:
-    // A clean-start worktree alone does NOT prove every later file in a wildcard directory was created
-    // by the task (an operator could drop a file into an allowed directory). Require EITHER:
+    // Exact per-file ownership check (REAUDIT3-F01-01):
+    // Require EITHER:
     //  (1) exact-file rule in persisted authoritative task.scope, OR
-    //  (2) Control-Plane recordedTaskOwnedPaths attribution on the verified lockfile!
+    //  (2) verified Control-Plane ownership record on the lockfile whose exact (sha256, byteLength, dev, ino)
+    //      still matches the live file on disk (so an operator file or operator-overwritten file is NEVER deleted!).
     const exactFileAuthorized = matchesExactFileScopeRuleOrUnityMeta(
       authoritativeRules,
       inspected.repoRelativePath
     );
-    const cpAttributed = cpOwnedSet.has(key);
+    const cpRecord = cpOwnedByKey.get(key);
+    const cpReceiptMatchesLiveFile =
+      cpRecord !== undefined &&
+      cpRecord.sha256 === inspected.sha256 &&
+      cpRecord.byteLength === inspected.byteLength &&
+      (cpRecord.ino <= 0 || cpRecord.ino === inspected.ino) &&
+      (cpRecord.dev <= 0 || cpRecord.dev === inspected.dev);
 
-    if (!exactFileAuthorized && !cpAttributed) {
+    if (!exactFileAuthorized && !cpReceiptMatchesLiveFile) {
       unverifiedPaths.push(
-        `${inspected.repoRelativePath} (matched only wildcard/directory scope without Control-Plane per-file ownership attribution; preserving potential operator file)`
+        cpRecord !== undefined
+          ? `${inspected.repoRelativePath} (live file digest/identity diverged from Control-Plane ownership receipt "${cpRecord.receiptId}"; preserving file)`
+          : `${inspected.repoRelativePath} (matched only wildcard/directory scope without verified Control-Plane ownership receipt; preserving potential operator file)`
       );
       continue;
     }
@@ -845,28 +900,40 @@ export async function writeDurableBufferWithP3I003Retry(
       ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
       : "w";
 
-  await executeWithP3I003WindowsRetry(
-    () => {
-      const fd = openSync(filePath, openFlags, 0o600);
-      try {
-        let offset = 0;
-        while (offset < buffer.length) {
-          const written = writeSync(fd, buffer, offset, buffer.length - offset);
-          if (written <= 0) {
-            throw new Error(`Short write while persisting "${filePath}".`);
+  try {
+    await executeWithP3I003WindowsRetry(
+      () => {
+        const fd = openSync(filePath, openFlags, 0o600);
+        try {
+          let offset = 0;
+          while (offset < buffer.length) {
+            const written = writeSync(fd, buffer, offset, buffer.length - offset);
+            if (written <= 0) {
+              throw new Error(`Short write while persisting "${filePath}".`);
+            }
+            offset += written;
           }
-          offset += written;
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
         }
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
+      },
+      {
+        operation,
+        ...(canRetryBeforeAttempt !== undefined ? { canRetryBeforeAttempt } : {})
       }
-    },
-    {
-      operation,
-      ...(canRetryBeforeAttempt !== undefined ? { canRetryBeforeAttempt } : {})
+    );
+  } catch (error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (options?.exclusiveCreate === true && code === "EEXIST") {
+      throw new WorktreeError(
+        "WT_RESTORE_CONFLICT",
+        `Refusing to overwrite existing file "${filePath}" during exclusive creation (OS error: ${error instanceof Error ? error.message : String(error)}).`,
+        { blockedPaths: [filePath] }
+      );
     }
-  );
+    throw error;
+  }
 
   return { sha256: expectedSha256, byteLength: buffer.length };
 }
@@ -1489,6 +1556,23 @@ export async function restoreRecoveryEvidenceBundle(
     }
 
     const trustedArchivePath = resolve(trustedBundleDir!, entry.archiveFileName);
+    let archiveStat;
+    try {
+      archiveStat = lstatSync(trustedArchivePath);
+    } catch (error) {
+      throw new WorktreeError(
+        "WT_RECOVERY_EVIDENCE_FAILED",
+        `Archived restore file "${entry.archiveFileName}" is missing or unreadable in "${trustedBundleDir!}" (${error instanceof Error ? error.message : String(error)}).`,
+        { worktreePath: targetRootAbs }
+      );
+    }
+    if (archiveStat.isSymbolicLink() || !archiveStat.isFile()) {
+      throw new WorktreeError(
+        "WT_RECOVERY_EVIDENCE_FAILED",
+        `Archived restore file "${entry.archiveFileName}" must be a regular non-symlink file.`,
+        { worktreePath: targetRootAbs }
+      );
+    }
     if (!isWithinWorktreeCanonical(trustedBundleDir!, trustedArchivePath)) {
       throw new WorktreeError(
         "WT_RECOVERY_EVIDENCE_FAILED",
