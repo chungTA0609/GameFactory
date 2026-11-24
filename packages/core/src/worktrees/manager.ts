@@ -1,12 +1,18 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
-  writeFileSync
+  writeFileSync,
+  writeSync
 } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -53,8 +59,8 @@ import {
 } from "../guardrails/index.js";
 import {
   captureAndVerifyLosslessRecoveryBundle,
+  computeControlPlaneOwnershipMac,
   deleteVerifiedUntrackedFilesSafely,
-  inspectRegularWorktreeFile,
   isProtectedRollbackPath,
   validateRollbackInventoryScopeAndProvenance,
   verifyPersistedFileSha256Strict,
@@ -68,6 +74,7 @@ import type {
   CommitTaskChangesInput,
   CommitTaskChangesResult,
   ControlPlaneFileOwnershipReceipt,
+  CreateControlPlaneTaskOwnedFileInput,
   EnsureSlotInitializedInput,
   FixedWorktreeManagerConfig,
   GitCommandRunner,
@@ -239,6 +246,13 @@ export function resolveUnityProjectRelativePath(
  *   processes, active/recovery-blocked leases, and uncertain ownership.
  */
 export class FixedWorktreeManager {
+  /**
+   * REAUDIT4-F01-01: Ephemeral in-memory Control-Plane-private HMAC key (never serialized to disk,
+   * never exposed to workers or callers). Authenticates `VerifiedTaskOwnedFileRecord` entries created
+   * exclusively by `createControlPlaneTaskOwnedFile`; after a process restart or lockfile tampering,
+   * wildcard untracked deletion fails closed safely.
+   */
+  readonly #provenanceMacKey: Buffer = randomBytes(32);
   readonly #config: {
     readonly repoRoot: string;
     readonly worktreesRoot: string;
@@ -960,49 +974,26 @@ export class FixedWorktreeManager {
   }
 
   /**
-   * Records verified per-file Control-Plane ownership records onto the active slot lockfile
-   * (REAUDIT3-F01-01). Rejects bare path strings: requires a Control-Plane provenance receipt
-   * carrying exact per-file SHA-256 digests, verifies full Control-Plane lockfile identity,
-   * active fenced lease, persisted `task.scope`, non-protected path, existing regular non-symlink
-   * file strictly inside the worktree, post-preparation timestamp, and exact live SHA-256 match!
+   * REAUDIT4-F01-01: Control-Plane-performed exclusive (`O_CREAT | O_EXCL`) creation of a brand-new
+   * task-owned file inside the isolated secondary worktree.
+   *
+   * Security guarantees:
+   * - Verifies active lease fencing, persisted task identity, persisted `task.scope`, strict
+   *   Control-Plane lockfile binding, non-protected path, and symlink/junction-free parent chain.
+   * - Uses OS-atomic `O_WRONLY | O_CREAT | O_EXCL`, making it IMPOSSIBLE to overwrite or claim
+   *   ownership of an existing operator file (`EEXIST` -> `WT_RESTORE_CONFLICT`).
+   * - Captures exact `(dev, ino, mtimeMs, byteLength)` via `fstatSync(fd)` on the created file
+   *   descriptor and signs the lockfile entry with the Control Plane's private ephemeral HMAC key
+   *   (`#provenanceMacKey`) so neither callers nor on-disk lockfile editors can forge ownership.
    */
-  public async recordVerifiedTaskOwnedPaths(input: {
-    readonly slot: PrepareTaskWorktreeInput["slot"];
-    readonly paths: readonly string[];
-    readonly receipt: ControlPlaneFileOwnershipReceipt;
-  }): Promise<readonly VerifiedTaskOwnedFileRecord[]> {
+  public async createControlPlaneTaskOwnedFile(
+    input: CreateControlPlaneTaskOwnedFileInput
+  ): Promise<VerifiedTaskOwnedFileRecord> {
     if (input.slot.slotId !== this.slotId) {
       throw new WorktreeError(
         "WT_INVALID_SLOT",
         `Bound slot "${input.slot.slotId}" does not match manager slot "${this.slotId}".`,
         { slotId: input.slot.slotId, taskId: input.slot.lease.taskId, attemptId: input.slot.lease.attemptId }
-      );
-    }
-
-    const receipt = input.receipt;
-    if (
-      receipt === null ||
-      receipt === undefined ||
-      typeof receipt.receiptId !== "string" ||
-      receipt.receiptId.trim().length === 0 ||
-      typeof receipt.issuedBy !== "string" ||
-      receipt.issuedBy.trim().length === 0 ||
-      receipt.taskId !== input.slot.lease.taskId ||
-      receipt.attemptId !== input.slot.lease.attemptId ||
-      receipt.fencingToken !== input.slot.lease.fencingToken ||
-      receipt.fileDigests === null ||
-      receipt.fileDigests === undefined ||
-      typeof receipt.fileDigests !== "object"
-    ) {
-      throw new WorktreeError(
-        "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
-        `Cannot record task-owned paths for slot "${this.slotId}": missing or mismatched Control-Plane file ownership receipt.`,
-        {
-          slotId: this.slotId,
-          worktreePath: this.worktreePath,
-          taskId: input.slot.lease.taskId,
-          attemptId: input.slot.lease.attemptId
-        }
       );
     }
 
@@ -1018,14 +1009,14 @@ export class FixedWorktreeManager {
     ) {
       throw new WorktreeError(
         "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
-        `Cannot record task-owned paths: persisted task "${input.slot.lease.taskId}" is missing or has inconsistent project/feature/specRevision identity.`,
+        `Cannot create Control-Plane task-owned file: persisted task "${input.slot.lease.taskId}" is missing or has inconsistent project/feature/specRevision identity.`,
         { slotId: this.slotId, worktreePath: this.worktreePath, taskId: input.slot.lease.taskId }
       );
     }
     if (taskRecord.scope.length === 0) {
       throw new WorktreeError(
         "WT_ROLLBACK_SCOPE_VIOLATION",
-        `Cannot record task-owned paths: persisted task "${input.slot.lease.taskId}" has an empty scope.`,
+        `Cannot create Control-Plane task-owned file: persisted task "${input.slot.lease.taskId}" has an empty scope.`,
         { slotId: this.slotId, worktreePath: this.worktreePath, taskId: input.slot.lease.taskId }
       );
     }
@@ -1051,7 +1042,7 @@ export class FixedWorktreeManager {
     ) {
       throw new WorktreeError(
         "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
-        `Cannot record task-owned paths for slot "${this.slotId}": Control-Plane slot lockfile is missing or fails strict identity binding.`,
+        `Cannot create Control-Plane task-owned file for slot "${this.slotId}": Control-Plane slot lockfile is missing or fails strict identity binding.`,
         {
           slotId: this.slotId,
           worktreePath: this.worktreePath,
@@ -1061,96 +1052,186 @@ export class FixedWorktreeManager {
       );
     }
 
+    const norm = normalizeRepoRelativePath(input.repoRelativePath);
+    if (
+      norm.length === 0 ||
+      norm.startsWith("/") ||
+      WINDOWS_DRIVE_PATTERN.test(norm) ||
+      CONTROL_CHAR_PATTERN.test(norm) ||
+      norm.split("/").some((seg) => seg === "" || seg === "." || seg === ".." || seg.includes(":"))
+    ) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
+        `Refusing unsafe repository-relative path "${input.repoRelativePath}".`,
+        { slotId: this.slotId, worktreePath: this.worktreePath }
+      );
+    }
+    if (isProtectedRollbackPath(norm) || isExcludedCacheOrSecretPath(norm)) {
+      throw new WorktreeError(
+        "WT_EXCLUDED_CACHE_PATH",
+        `Refusing to create protected/excluded path "${norm}" as task-owned rollback target.`,
+        { slotId: this.slotId, taskId: input.slot.lease.taskId, blockedPaths: [norm] }
+      );
+    }
+
     const projectedScope = resolveScopedAllowlistForUnityProject(
       taskRecord.scope,
       this.#config.unityProjectRelativePath
     );
     const compiledRules = compileScopeAllowlist(projectedScope, {
-      label: "record_verified_task_owned_scope"
+      label: "create_cp_task_owned_scope"
     });
-    const inPersistedScope = (normPath: string): boolean => {
-      if (compiledRules.some((rule) => matchScopeRule(rule, normPath))) {
+    const inPersistedScope = (p: string): boolean => {
+      if (compiledRules.some((rule) => matchScopeRule(rule, p))) {
         return true;
       }
-      if (normPath.toLowerCase().endsWith(".meta")) {
-        const base = normPath.slice(0, -5);
+      if (p.toLowerCase().endsWith(".meta")) {
+        const base = p.slice(0, -5);
         return base.length > 0 && compiledRules.some((rule) => matchScopeRule(rule, base));
       }
       return false;
     };
+    if (!inPersistedScope(norm)) {
+      throw new WorktreeError(
+        "WT_ROLLBACK_SCOPE_VIOLATION",
+        `Refusing to create out-of-scope path "${norm}" (outside persisted authoritative task.scope).`,
+        { slotId: this.slotId, taskId: input.slot.lease.taskId, blockedPaths: [norm] }
+      );
+    }
 
-    const digestMap = new Map<string, string>();
-    const toKey = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
-    for (const [rawKey, digest] of Object.entries(receipt.fileDigests)) {
-      if (typeof digest === "string" && /^[a-f0-9]{64}$/i.test(digest.trim())) {
-        digestMap.set(toKey(normalizeRepoRelativePath(rawKey)), digest.trim().toLowerCase());
+    // Walk and create missing parent directories segment-by-segment, rejecting any symlink/junction/escape!
+    const rootAbs = resolve(this.worktreePath);
+    const rootReal = realpathSync.native(rootAbs);
+    const rootRealCmp = process.platform === "win32" ? rootReal.toLowerCase() : rootReal;
+    const segments = norm.split("/");
+    const parentSegments = segments.slice(0, -1);
+    let cursor = rootAbs;
+    for (const seg of parentSegments) {
+      cursor = resolve(cursor, seg);
+      let segStat = null;
+      try {
+        segStat = lstatSync(cursor);
+      } catch (err) {
+        if ((err as { readonly code?: unknown }).code !== "ENOENT") {
+          throw err;
+        }
+      }
+      if (segStat === null) {
+        mkdirSync(cursor);
+        segStat = lstatSync(cursor);
+      }
+      if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+        throw new WorktreeError(
+          "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
+          `Refusing Control-Plane file creation through symlink/junction or non-directory "${seg}" for "${norm}".`,
+          { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
+        );
+      }
+      const curReal = realpathSync.native(cursor);
+      const curRealCmp = process.platform === "win32" ? curReal.toLowerCase() : curReal;
+      const relCur = relative(rootRealCmp, curRealCmp);
+      if (relCur.length === 0 || relCur.startsWith("..") || isAbsolute(relCur)) {
+        throw new WorktreeError(
+          "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
+          `Parent directory "${seg}" for "${norm}" canonically escapes worktree "${this.worktreePath}".`,
+          { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
+        );
       }
     }
 
-    const merged = new Map<string, VerifiedTaskOwnedFileRecord>();
-    for (const existing of existingLock.recordedTaskOwnedFiles ?? []) {
-      const norm = normalizeRepoRelativePath(existing.repoRelativePath);
-      merged.set(toKey(norm), existing);
+    const absTarget = resolve(rootAbs, norm);
+    // Reject any pre-existing symlink/file BEFORE opening and enforce OS-atomic O_CREAT | O_EXCL!
+    try {
+      const existingTarget = lstatSync(absTarget);
+      throw new WorktreeError(
+        existingTarget.isSymbolicLink() ? "WT_ROLLBACK_PROVENANCE_UNCERTAIN" : "WT_RESTORE_CONFLICT",
+        `Refusing Control-Plane exclusive file creation for "${norm}": path already exists (never claims ownership of pre-existing or operator-created files).`,
+        { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
+      );
+    } catch (err) {
+      if (err instanceof WorktreeError) {
+        throw err;
+      }
+      if ((err as { readonly code?: unknown }).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    const bytes = typeof input.content === "string" ? Buffer.from(input.content, "utf8") : Buffer.from(input.content);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+
+    let fd: number;
+    try {
+      fd = openSync(absTarget, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+    } catch (err) {
+      if ((err as { readonly code?: unknown }).code === "EEXIST") {
+        throw new WorktreeError(
+          "WT_RESTORE_CONFLICT",
+          `Refusing Control-Plane exclusive file creation for "${norm}": file already exists on disk (O_EXCL conflict).`,
+          { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
+        );
+      }
+      throw err;
+    }
+
+    let createdStat;
+    try {
+      let offset = 0;
+      while (offset < bytes.length) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset);
+        if (written <= 0) {
+          throw new Error(`Short write while creating "${norm}".`);
+        }
+        offset += written;
+      }
+      fsyncSync(fd);
+      createdStat = fstatSync(fd);
+    } finally {
+      closeSync(fd);
     }
 
     const nowMs = Date.now();
-    for (const rawPath of input.paths) {
-      const norm = normalizeRepoRelativePath(rawPath);
-      if (isProtectedRollbackPath(norm) || isExcludedCacheOrSecretPath(norm)) {
-        throw new WorktreeError(
-          "WT_EXCLUDED_CACHE_PATH",
-          `Refusing to record protected/excluded path "${norm}" as task-owned rollback target.`,
-          { slotId: this.slotId, taskId: input.slot.lease.taskId, blockedPaths: [norm] }
-        );
-      }
-      if (!inPersistedScope(norm)) {
-        throw new WorktreeError(
-          "WT_ROLLBACK_SCOPE_VIOLATION",
-          `Refusing to record out-of-scope path "${norm}" (outside persisted authoritative task.scope).`,
-          { slotId: this.slotId, taskId: input.slot.lease.taskId, blockedPaths: [norm] }
-        );
-      }
+    const receiptId = `cp-excl-${randomUUID()}`;
+    const issuedBy = `FixedWorktreeManager:${this.slotId}`;
+    const unsignedRecord: Omit<VerifiedTaskOwnedFileRecord, "ownershipMac"> = {
+      repoRelativePath: norm,
+      sha256,
+      byteLength: bytes.length,
+      dev: createdStat.dev,
+      ino: createdStat.ino,
+      mtimeMs: createdStat.mtimeMs,
+      recordedAtMs: nowMs,
+      provenanceSource: "control_plane_exclusive_create",
+      receiptId,
+      issuedBy
+    };
+    const ownershipMac = computeControlPlaneOwnershipMac(
+      this.#provenanceMacKey,
+      {
+        projectId: existingLock.projectId,
+        featureRecordId: existingLock.featureRecordId,
+        specRevisionId: existingLock.specRevisionId,
+        slotId: existingLock.slotId,
+        taskId: existingLock.taskId,
+        attemptId: existingLock.attemptId,
+        beforeTaskRef: existingLock.beforeTaskRef,
+        leaseId: existingLock.leaseId,
+        holderId: existingLock.holderId,
+        fencingToken: existingLock.fencingToken
+      },
+      unsignedRecord
+    );
+    const verifiedRecord: VerifiedTaskOwnedFileRecord = {
+      ...unsignedRecord,
+      ownershipMac
+    };
 
-      const expectedSha = digestMap.get(toKey(norm));
-      if (expectedSha === undefined) {
-        throw new WorktreeError(
-          "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
-          `Refusing to record "${norm}": Control-Plane ownership receipt "${receipt.receiptId}" does not contain a valid SHA-256 digest for this path.`,
-          { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
-        );
-      }
-
-      // Verify path exists inside worktree, is a regular non-symlink/non-junction file, and capture OS identity + SHA-256.
-      const inspected = inspectRegularWorktreeFile(this.worktreePath, norm, this.slotId);
-      if (inspected.mtimeMs < existingLock.preparedAtMs - 2_000) {
-        throw new WorktreeError(
-          "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
-          `Refusing to record "${norm}": file mtime (${new Date(inspected.mtimeMs).toISOString()}) predates Control-Plane preparation (${new Date(existingLock.preparedAtMs).toISOString()}).`,
-          { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
-        );
-      }
-      if (inspected.sha256 !== expectedSha) {
-        throw new WorktreeError(
-          "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
-          `Refusing to record "${norm}": live file SHA-256 (${inspected.sha256}) does not match Control-Plane receipt digest (${expectedSha}).`,
-          { slotId: this.slotId, worktreePath: this.worktreePath, blockedPaths: [norm] }
-        );
-      }
-
-      merged.set(toKey(inspected.repoRelativePath), {
-        repoRelativePath: inspected.repoRelativePath,
-        sha256: inspected.sha256,
-        byteLength: inspected.byteLength,
-        dev: inspected.dev,
-        ino: inspected.ino,
-        mtimeMs: inspected.mtimeMs,
-        recordedAtMs: nowMs,
-        provenanceSource: receipt.source,
-        receiptId: receipt.receiptId.trim(),
-        issuedBy: receipt.issuedBy.trim()
-      });
+    const toKey = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+    const merged = new Map<string, VerifiedTaskOwnedFileRecord>();
+    for (const existing of existingLock.recordedTaskOwnedFiles ?? []) {
+      merged.set(toKey(normalizeRepoRelativePath(existing.repoRelativePath)), existing);
     }
-
+    merged.set(toKey(norm), verifiedRecord);
     const updatedFiles = [...merged.values()].sort((a, b) =>
       a.repoRelativePath < b.repoRelativePath ? -1 : a.repoRelativePath > b.repoRelativePath ? 1 : 0
     );
@@ -1158,7 +1239,31 @@ export class FixedWorktreeManager {
       ...existingLock,
       recordedTaskOwnedFiles: updatedFiles
     });
-    return updatedFiles;
+    return verifiedRecord;
+  }
+
+  /**
+   * REAUDIT4-F01-01: Caller-supplied plain-object receipts (`ControlPlaneFileOwnershipReceipt`)
+   * are NEVER trusted as Control-Plane creation authority and ALWAYS fail closed without modifying
+   * the external slot lockfile. Matching taskId, attemptId, fencingToken, SHA-256, `issuedBy`,
+   * or `source` does NOT prove task creation and cannot authorize deletion of operator files.
+   */
+  public async recordVerifiedTaskOwnedPaths(input: {
+    readonly slot: PrepareTaskWorktreeInput["slot"];
+    readonly paths: readonly string[];
+    readonly receipt?: ControlPlaneFileOwnershipReceipt;
+  }): Promise<never> {
+    throw new WorktreeError(
+      "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
+      `Refusing self-asserted file ownership registration for slot "${input.slot.slotId}": caller-supplied receipts (regardless of taskId, attemptId, fencingToken, SHA-256, issuedBy, or source) cannot grant rollback deletion authority. Automated wildcard untracked deletion requires Control-Plane-performed exclusive file creation (createControlPlaneTaskOwnedFile); otherwise rollback fails closed for manual review.`,
+      {
+        slotId: input.slot.slotId,
+        worktreePath: this.worktreePath,
+        taskId: input.slot.lease.taskId,
+        attemptId: input.slot.lease.attemptId,
+        blockedPaths: [...input.paths]
+      }
+    );
   }
 
   async #inspectHeadCommitForAttempt(params: {
@@ -1763,7 +1868,8 @@ export class FixedWorktreeManager {
         projectId: input.projectId,
         featureRecordId: input.featureRecordId,
         specRevisionId: input.specRevisionId
-      }
+      },
+      controlPlaneProvenanceMacKey: this.#provenanceMacKey
     });
 
     // Durably preserve & SHA-256 verify external diff + full untracked contents + manifest BEFORE any mutation!
@@ -2335,7 +2441,8 @@ export class FixedWorktreeManager {
           leaseId: input.slot.lease.leaseId,
           holderId: input.slot.lease.holderId,
           fencingToken: input.slot.lease.fencingToken
-        }
+        },
+        controlPlaneProvenanceMacKey: this.#provenanceMacKey
       });
 
       // Phase A.5 — Durably capture & SHA-256 verify external `.recovery-diffs/` lossless bundle BEFORE any mutation!

@@ -59,10 +59,11 @@ export interface UnityProcessDetector {
 }
 
 /**
- * REAUDIT3-F01-01: Control-Plane verified file ownership record persisted in the external
- * slot lockfile. Binds exact path, byte length, SHA-256 digest, filesystem identity (dev/ino),
- * and authenticated Control-Plane receipt metadata so rollback refuses deletion if an operator
- * later modifies or replaces the file or if bare unverified strings were supplied.
+ * REAUDIT4-F01-01: Control-Plane authenticated file ownership record persisted in the external
+ * slot lockfile. Created EXCLUSIVELY by Control-Plane-performed `O_CREAT | O_EXCL` file creation
+ * (`FixedWorktreeManager.createControlPlaneTaskOwnedFile`) and authenticated with an in-memory
+ * Control-Plane-only HMAC-SHA256 (`ownershipMac`) binding full task/attempt/fencing/file identity.
+ * Untrusted callers and lockfile edits on disk cannot forge `ownershipMac`.
  */
 export interface VerifiedTaskOwnedFileRecord {
   readonly repoRelativePath: string;
@@ -72,14 +73,17 @@ export interface VerifiedTaskOwnedFileRecord {
   readonly ino: number;
   readonly mtimeMs: number;
   readonly recordedAtMs: number;
-  readonly provenanceSource: "control_plane_tool" | "worker_artifact_receipt";
+  readonly provenanceSource: "control_plane_exclusive_create";
   readonly receiptId: string;
   readonly issuedBy: string;
+  /** Constant-time verified HMAC-SHA256 computed with the Control Plane's private ephemeral key. */
+  readonly ownershipMac: string;
 }
 
 /**
- * REAUDIT3-F01-01: Authentic Control-Plane receipt proving that a specific tool/artifact write
- * for `(taskId, attemptId, fencingToken)` produced the exact file digests being registered.
+ * Legacy caller-supplied receipt shape. Under `REAUDIT4-F01-01`, plain caller-supplied objects
+ * matching this shape are NEVER trusted as Control-Plane creation authority and are rejected
+ * fail-closed by `FixedWorktreeManager.recordVerifiedTaskOwnedPaths`.
  */
 export interface ControlPlaneFileOwnershipReceipt {
   readonly receiptId: string;
@@ -88,8 +92,18 @@ export interface ControlPlaneFileOwnershipReceipt {
   readonly taskId: string;
   readonly attemptId: string;
   readonly fencingToken: number;
-  /** Exact lowercase 64-hex SHA-256 digest per repository-relative path being recorded. */
+  /** Exact lowercase 64-hex SHA-256 digest per repository-relative path. */
   readonly fileDigests: Readonly<Record<string, string>>;
+}
+
+/**
+ * REAUDIT4-F01-01: Input for Control-Plane-performed exclusive (`O_CREAT | O_EXCL`) creation
+ * of a brand-new task-owned file inside the isolated worktree slot.
+ */
+export interface CreateControlPlaneTaskOwnedFileInput {
+  readonly slot: PrepareTaskWorktreeInput["slot"];
+  readonly repoRelativePath: string;
+  readonly content: Buffer | string;
 }
 
 export interface WorktreeSlotLockFile {

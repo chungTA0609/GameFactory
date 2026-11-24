@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import { redactSecretsFromText } from "../config/secrets.js";
 import type { ProcessIdentity } from "./types.js";
@@ -7,8 +9,149 @@ import type { ProcessIdentity } from "./types.js";
 const MAX_ENV_CHUNK_CHARS = 12_000;
 const MAX_TOTAL_HOST_SCRIPT_B64_CHARS = 65_536;
 
-function isApprovedGitExecutable(executable: string): boolean {
-  return /^(?:.*[/\\])?git(?:\.exe)?$/i.test(executable.trim());
+function normalizeWinPathKey(p: string): string {
+  return p.replaceAll("/", "\\").toLowerCase();
+}
+
+function isNodeTestRunnerContext(): boolean {
+  return (
+    process.execArgv.includes("--test") ||
+    (typeof process.env["NODE_TEST_CONTEXT"] === "string" &&
+      process.env["NODE_TEST_CONTEXT"].length > 0)
+  );
+}
+
+function collectTrustedPathGitExecutables(
+  sourceEnv?: Readonly<Record<string, string | undefined>>
+): readonly string[] {
+  const env = sourceEnv ?? process.env;
+  const rawPath = env["Path"] ?? env["PATH"] ?? process.env["Path"] ?? process.env["PATH"] ?? "";
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+
+  const registerIfValidGit = (candidatePath: string): void => {
+    try {
+      if (!existsSync(candidatePath)) {
+        return;
+      }
+      const lstat = lstatSync(candidatePath);
+      if (lstat.isSymbolicLink() || !lstat.isFile()) {
+        return;
+      }
+      const canonical = realpathSync.native(candidatePath);
+      if (basename(canonical).toLowerCase() !== "git.exe") {
+        return;
+      }
+      const key = normalizeWinPathKey(canonical);
+      if (!seen.has(key)) {
+        seen.add(key);
+        ordered.push(canonical);
+      }
+    } catch {
+      // Ignore inaccessible PATH entry.
+    }
+  };
+
+  for (const rawEntry of rawPath.split(";")) {
+    const dir = rawEntry.trim().replace(/^"|"$/g, "");
+    // Strictly require absolute PATH entries (NEVER search cwd or relative PATH entries!).
+    if (dir.length === 0 || !isAbsolute(dir) || !/^[A-Za-z]:[\\/]/.test(dir)) {
+      continue;
+    }
+    const candidate = resolve(dir, "git.exe");
+    if (!existsSync(candidate)) {
+      continue;
+    }
+    registerIfValidGit(candidate);
+
+    // Also trust canonical sibling Git install directories (e.g. Git\cmd\git.exe <-> Git\mingw64\bin\git.exe).
+    const normDir = normalizeWinPathKey(dir).replace(/\\+$/, "");
+    let gitRoot: string | null = null;
+    if (normDir.endsWith("\\cmd") || normDir.endsWith("\\bin")) {
+      gitRoot = dirname(dir);
+    } else if (
+      normDir.endsWith("\\mingw64\\bin") ||
+      normDir.endsWith("\\mingw32\\bin") ||
+      normDir.endsWith("\\usr\\bin")
+    ) {
+      gitRoot = dirname(dirname(dir));
+    }
+    if (gitRoot !== null) {
+      for (const rel of [
+        "cmd\\git.exe",
+        "bin\\git.exe",
+        "mingw64\\bin\\git.exe",
+        "mingw32\\bin\\git.exe",
+        "usr\\bin\\git.exe"
+      ]) {
+        registerIfValidGit(resolve(gitRoot, rel));
+      }
+    }
+  }
+
+  return ordered;
+}
+
+/**
+ * REAUDIT4-F02-02: Resolves and verifies that `executable` refers to a trusted canonical Windows
+ * `git.exe` installation discovered via absolute `PATH` entries. Rejects non-Git executables
+ * (`cmd.exe`, `powershell.exe`, `node.exe`), relative paths, cwd-hijacked `git.exe`, and arbitrary
+ * renamed binaries merely named `git.exe`!
+ */
+export function resolveApprovedGitExecutablePath(
+  executable: string,
+  sourceEnv?: Readonly<Record<string, string | undefined>>
+): { readonly ok: true; readonly resolvedPath: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = executable.trim();
+  if (trimmed.length === 0) {
+    return { ok: false, reason: "Empty executable path." };
+  }
+
+  const trustedList = collectTrustedPathGitExecutables(sourceEnv);
+  if (trustedList.length === 0) {
+    return {
+      ok: false,
+      reason: "No trusted git.exe installation found in absolute PATH directories."
+    };
+  }
+
+  if (/^git(?:\.exe)?$/i.test(trimmed)) {
+    return { ok: true, resolvedPath: trustedList[0]! };
+  }
+
+  if (!isAbsolute(trimmed) || !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: `Refusing non-canonical or relative executable "${trimmed}".`
+    };
+  }
+
+  try {
+    if (!existsSync(trimmed)) {
+      return { ok: false, reason: `Executable "${trimmed}" does not exist.` };
+    }
+    const stat = lstatSync(trimmed);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { ok: false, reason: `Executable "${trimmed}" is a symlink or not a regular file.` };
+    }
+    const canonical = realpathSync.native(trimmed);
+    if (basename(canonical).toLowerCase() !== "git.exe") {
+      return { ok: false, reason: `Executable "${canonical}" is not git.exe.` };
+    }
+    const trustedKeys = new Set(trustedList.map(normalizeWinPathKey));
+    if (!trustedKeys.has(normalizeWinPathKey(canonical))) {
+      return {
+        ok: false,
+        reason: `Refusing untrusted binary "${canonical}": not part of a trusted PATH Git installation.`
+      };
+    }
+    return { ok: true, resolvedPath: canonical };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Failed to verify Git executable "${trimmed}": ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
 }
 
 /**
@@ -498,8 +641,9 @@ namespace GameFactoryWin32JobHost {
         uint len = 1024;
         var sb = new StringBuilder((int)len);
         if (QueryFullProcessImageNameW(hProc, 0, sb, ref len)) {
-          string img = Path.GetFileName(sb.ToString());
-          if (string.Equals(img, "conhost.exe", StringComparison.OrdinalIgnoreCase)) {
+          string fullPath = sb.ToString();
+          string expectedConhost = Path.Combine(Environment.SystemDirectory, "conhost.exe");
+          if (string.Equals(fullPath, expectedConhost, StringComparison.OrdinalIgnoreCase)) {
             return true;
           }
         }
@@ -590,6 +734,15 @@ namespace GameFactoryWin32JobHost {
       PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
       bool processCreated = false;
       var resumeGate = new ManualResetEventSlim(false);
+      var gateSync = new object();
+      bool gateDisposed = false;
+      Action signalResumeGate = () => {
+        lock (gateSync) {
+          if (!gateDisposed) {
+            resumeGate.Set();
+          }
+        }
+      };
 
       try {
         IntPtr rawJob = CreateJobObjectW(IntPtr.Zero, null);
@@ -765,21 +918,21 @@ namespace GameFactoryWin32JobHost {
               if (trimmed == "TERMINATE") {
                 Interlocked.Exchange(ref terminateFlag, 1);
                 Interlocked.Exchange(ref state, STATE_TERMINATING);
-                resumeGate.Set();
+                signalResumeGate();
                 jobGuard.Terminate(1);
                 return;
               }
               if (trimmed.StartsWith("RESUME ", StringComparison.Ordinal)) {
                 string suppliedNonce = trimmed.Substring("RESUME ".Length).Trim();
                 if (suppliedNonce == resumeNonce && Interlocked.CompareExchange(ref state, STATE_RUNNING, STATE_SUSPENDED) == STATE_SUSPENDED) {
-                  resumeGate.Set();
+                  signalResumeGate();
                   continue;
                 }
                 controlError = "Duplicate, stale, or invalid RESUME command.";
                 Interlocked.Exchange(ref protocolViolationFlag, 1);
                 Interlocked.Exchange(ref terminateFlag, 1);
                 Interlocked.Exchange(ref state, STATE_TERMINATING);
-                resumeGate.Set();
+                signalResumeGate();
                 jobGuard.Terminate(1);
                 return;
               }
@@ -787,7 +940,7 @@ namespace GameFactoryWin32JobHost {
               Interlocked.Exchange(ref protocolViolationFlag, 1);
               Interlocked.Exchange(ref terminateFlag, 1);
               Interlocked.Exchange(ref state, STATE_TERMINATING);
-              resumeGate.Set();
+              signalResumeGate();
               jobGuard.Terminate(1);
               return;
             }
@@ -797,7 +950,7 @@ namespace GameFactoryWin32JobHost {
               Interlocked.Exchange(ref disconnectedFlag, 1);
               Interlocked.Exchange(ref terminateFlag, 1);
               Interlocked.Exchange(ref state, STATE_TERMINATING);
-              resumeGate.Set();
+              signalResumeGate();
               jobGuard.Terminate(1);
             }
           } catch {
@@ -805,7 +958,7 @@ namespace GameFactoryWin32JobHost {
               Interlocked.Exchange(ref disconnectedFlag, 1);
               Interlocked.Exchange(ref terminateFlag, 1);
               Interlocked.Exchange(ref state, STATE_TERMINATING);
-              resumeGate.Set();
+              signalResumeGate();
               jobGuard.Terminate(1);
             }
           }
@@ -979,7 +1132,10 @@ namespace GameFactoryWin32JobHost {
         if (hStderrRead != IntPtr.Zero) CloseHandle(hStderrRead);
         if (hStdinNul != IntPtr.Zero) CloseHandle(hStdinNul);
         if (envBlock != IntPtr.Zero) Marshal.FreeHGlobal(envBlock);
-        resumeGate.Dispose();
+        lock (gateSync) {
+          gateDisposed = true;
+          resumeGate.Dispose();
+        }
       }
     }
   }
@@ -1067,12 +1223,16 @@ export interface WindowsJobObjectExecInput {
   readonly verifyLeaseStillValid?: () => Promise<boolean>;
   readonly onProcessSpawned?: (pid: number) => void;
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
-  /** Internal test-only hook; production entrypoints restrict execution to approved Git binaries. */
-  readonly _testOnlyAllowNonGitExecutable?: boolean;
-  /** Internal test-only hook to exercise fail-closed `AssignProcessToJobObject` failure. */
-  readonly _testOnlySimulateAssignFailure?: boolean;
-  /** Internal test-only hook invoked after `spawned_suspended` and before `RESUME` decision. */
-  readonly _testOnlyBeforeResumeHook?: (info: {
+}
+
+/**
+ * Internal-only test harness input (NEVER re-exported from `worktrees/index.ts` or `@game-factory/core`
+ * and guarded at runtime by `isNodeTestRunnerContext()`).
+ */
+export interface WindowsJobObjectTestExecInput extends WindowsJobObjectExecInput {
+  readonly allowNonGitExecutableInTest?: boolean;
+  readonly simulateAssignFailureInTest?: boolean;
+  readonly beforeResumeHookInTest?: (info: {
     readonly pid: number;
     readonly sendRawControlLine: (line: string) => void;
     readonly closeStdin: () => void;
@@ -1124,7 +1284,8 @@ function buildChunkedHostScriptEnv(script: string): {
     "$ErrorActionPreference='Stop'",
     `$n=${chunkIndex}`,
     "$b=''",
-    "for($i=0;$i -lt $n;$i++){$k='GF_JH_'+$i;$b+=[Environment]::GetEnvironmentVariable($k);Remove-Item \"Env:$k\" -ErrorAction SilentlyContinue}",
+    "for($i=0;$i -lt $n;$i++){$k='GF_JH_'+$i;$v=[Environment]::GetEnvironmentVariable($k);if([string]::IsNullOrEmpty($v)){throw ('Missing chunk '+$k)};$b+=$v;Remove-Item \"Env:$k\" -ErrorAction SilentlyContinue}",
+    `if($b.Length -ne ${b64.length}){throw 'Chunked Job host payload length mismatch'}`,
     "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))",
     "Invoke-Expression $s"
   ].join(";");
@@ -1132,18 +1293,76 @@ function buildChunkedHostScriptEnv(script: string): {
 }
 
 /**
- * Executes an approved Git executable (or explicitly flagged test binary) inside an isolated
- * Windows Kernel Job Object with a strict two-phase `spawned_suspended` -> single-use `RESUME`
- * handshake, immediate startup supervision, stdin `EPIPE`/EOF protection, and synchronized
- * Job handle disposal.
+ * Production entrypoint (REAUDIT4-F02-02): strictly enforces `resolveApprovedGitExecutablePath`
+ * with ZERO bypass flags, ZERO test hooks, and fail-closed pre-aborted short-circuiting.
  */
-export async function executeInWindowsJobObject(
+export async function executeGitInWindowsJobObject(
   input: WindowsJobObjectExecInput
+): Promise<WindowsJobObjectExecResult> {
+  return runWin32JobHostInternal(input, {
+    allowNonGitExecutableInTest: false,
+    simulateAssignFailureInTest: false
+  });
+}
+
+/**
+ * Unexported-from-index internal test harness for exercising Windows Kernel Job Object
+ * containment with test-owned Node subprocesses under `node --test` ONLY (REAUDIT4-F02-02).
+ * Refuses execution outside the Node test runner context!
+ */
+export async function executeInWindowsJobObjectForTest(
+  input: WindowsJobObjectTestExecInput
+): Promise<WindowsJobObjectExecResult> {
+  if (!isNodeTestRunnerContext()) {
+    return {
+      ok: false,
+      stage: "test_harness_outside_test_runner",
+      win32Error: 0,
+      errorMessage: "executeInWindowsJobObjectForTest is strictly restricted to the Node test runner.",
+      interruptReason: null,
+      interruptDetail: "",
+      childPid: null,
+      processIdentity: null,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      resumed: false,
+      terminationRequested: false,
+      supervisorDisconnected: false,
+      protocolViolation: false,
+      controlChannelError: null,
+      descendantsSurvivedParentExit: false,
+      survivingDescendantPids: [],
+      jobEmptyConfirmed: false,
+      kernelContainmentUsed: false,
+      durationMs: 0
+    };
+  }
+  return runWin32JobHostInternal(input, {
+    allowNonGitExecutableInTest: input.allowNonGitExecutableInTest === true,
+    simulateAssignFailureInTest: input.simulateAssignFailureInTest === true,
+    ...(input.beforeResumeHookInTest !== undefined
+      ? { beforeResumeHookInTest: input.beforeResumeHookInTest }
+      : {})
+  });
+}
+
+async function runWin32JobHostInternal(
+  input: WindowsJobObjectExecInput,
+  internalOpts: {
+    readonly allowNonGitExecutableInTest: boolean;
+    readonly simulateAssignFailureInTest: boolean;
+    readonly beforeResumeHookInTest?: WindowsJobObjectTestExecInput["beforeResumeHookInTest"];
+  }
 ): Promise<WindowsJobObjectExecResult> {
   const startedAtMs = Date.now();
   const deadlineMs = startedAtMs + Math.max(1, input.timeoutMs);
 
-  const failImmediate = (stage: string, errorMessage: string): WindowsJobObjectExecResult => ({
+  const failImmediate = (
+    stage: string,
+    errorMessage: string,
+    overrides?: Partial<WindowsJobObjectExecResult>
+  ): WindowsJobObjectExecResult => ({
     ok: false,
     stage,
     win32Error: 0,
@@ -1164,14 +1383,34 @@ export async function executeInWindowsJobObject(
     survivingDescendantPids: [],
     jobEmptyConfirmed: false,
     kernelContainmentUsed: false,
-    durationMs: Math.max(0, Date.now() - startedAtMs)
+    durationMs: Math.max(0, Date.now() - startedAtMs),
+    ...overrides
   });
 
-  // REAUDIT3-F02-04 (D4): Enforce approved Git executable allowlist at production boundary!
-  if (!isApprovedGitExecutable(input.executable) && input._testOnlyAllowNonGitExecutable !== true) {
+  // REAUDIT4-F02-02: Enforce trusted canonical Git executable allowlist unconditionally in production!
+  let resolvedExecutable = input.executable;
+  if (!internalOpts.allowNonGitExecutableInTest) {
+    const check = resolveApprovedGitExecutablePath(input.executable, input.sourceEnv);
+    if (!check.ok) {
+      return failImmediate(
+        "executable_not_allowed",
+        `Refusing to execute unapproved executable "${input.executable}" inside Windows Job Object host: ${check.reason}`
+      );
+    }
+    resolvedExecutable = check.resolvedPath;
+  }
+
+  // REAUDIT4-F02-03 (E2): Short-circuit BEFORE spawning PowerShell if AbortSignal is already aborted!
+  if (input.abortSignal?.aborted === true) {
     return failImmediate(
-      "executable_not_allowed",
-      `Refusing to execute non-Git executable "${input.executable}" inside Windows Job Object host.`
+      "aborted_before_spawn",
+      `AbortSignal was already aborted before starting Windows Job Object host for ${resolvedExecutable}.`,
+      {
+        interruptReason: "aborted",
+        interruptDetail: `AbortSignal already aborted before host startup for ${resolvedExecutable} ${input.args.join(" ")}`,
+        jobEmptyConfirmed: true,
+        kernelContainmentUsed: true
+      }
     );
   }
 
@@ -1226,14 +1465,14 @@ export async function executeInWindowsJobObject(
   }
 
   const configPayload = JSON.stringify({
-    executable: input.executable,
+    executable: resolvedExecutable,
     args: [...input.args],
     cwd: input.cwd,
     envEntries,
     killVerifyTimeoutMs: input.killVerifyTimeoutMs,
     startupResumeTimeoutMs: Math.max(200, Math.min(input.timeoutMs, 30_000)),
     resumeNonce,
-    simulateAssignFailure: input._testOnlySimulateAssignFailure === true
+    simulateAssignFailure: internalOpts.simulateAssignFailureInTest === true
   });
 
   return await new Promise<WindowsJobObjectExecResult>((resolvePromise) => {
@@ -1450,9 +1689,9 @@ export async function executeInWindowsJobObject(
         // Observer errors must not break supervision.
       }
 
-      if (input._testOnlyBeforeResumeHook !== undefined) {
+      if (internalOpts.beforeResumeHookInTest !== undefined) {
         try {
-          await input._testOnlyBeforeResumeHook({
+          await internalOpts.beforeResumeHookInTest({
             pid: pidNum,
             sendRawControlLine: (line) => {
               safeWriteStdinLine(line);
@@ -1525,9 +1764,10 @@ export async function executeInWindowsJobObject(
         return;
       }
 
-      // Authorize single-use RESUME!
-      resumeSent = true;
-      safeWriteStdinLine(`RESUME ${resumeNonce}`);
+      // Authorize single-use RESUME only if control channel write succeeded!
+      if (safeWriteStdinLine(`RESUME ${resumeNonce}`)) {
+        resumeSent = true;
+      }
     };
 
     const handleHostLine = (rawLine: string): void => {
@@ -1612,15 +1852,22 @@ export async function executeInWindowsJobObject(
           exitCode: null,
           stdout: "",
           stderr: redactSecretsFromText(hostStderr),
-          resumed: resumeSent,
-          terminationRequested: terminationSignaled,
-          supervisorDisconnected: false,
-          protocolViolation: hostProtocolError !== null,
+          resumed: parsedResult !== null ? parsedResult["resumed"] === true : resumeSent,
+          terminationRequested:
+            terminationSignaled || (parsedResult !== null && parsedResult["terminationRequested"] === true),
+          supervisorDisconnected:
+            parsedResult !== null && parsedResult["supervisorDisconnected"] === true,
+          protocolViolation:
+            hostProtocolError !== null ||
+            (parsedResult !== null && parsedResult["protocolViolation"] === true),
           controlChannelError,
-          descendantsSurvivedParentExit: false,
+          descendantsSurvivedParentExit:
+            parsedResult !== null && parsedResult["descendantsSurvivedParentExit"] === true,
           survivingDescendantPids: [],
-          jobEmptyConfirmed: false,
-          kernelContainmentUsed: false,
+          jobEmptyConfirmed:
+            parsedResult !== null && parsedResult["jobEmptyConfirmed"] === true,
+          kernelContainmentUsed:
+            parsedResult !== null && parsedResult["kernelContainmentUsed"] === true,
           durationMs
         });
         return;
@@ -1628,8 +1875,8 @@ export async function executeInWindowsJobObject(
 
       const rawSurviving = Array.isArray(parsedResult["survivingDescendantPids"])
         ? (parsedResult["survivingDescendantPids"] as unknown[]).filter(
-            (n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0
-          )
+          (n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0
+        )
         : [];
       const pidNum =
         typeof parsedResult["pid"] === "number" && parsedResult["pid"] > 0
@@ -1637,8 +1884,8 @@ export async function executeInWindowsJobObject(
           : spawnedPid;
       const creationMs =
         typeof parsedResult["creationTimeMs"] === "number" &&
-        Number.isFinite(parsedResult["creationTimeMs"]) &&
-        parsedResult["creationTimeMs"] > 0
+          Number.isFinite(parsedResult["creationTimeMs"]) &&
+          parsedResult["creationTimeMs"] > 0
           ? parsedResult["creationTimeMs"]
           : spawnedIdentity?.creationTimeMs ?? null;
       const imageName =
@@ -1662,11 +1909,11 @@ export async function executeInWindowsJobObject(
         processIdentity:
           pidNum !== null
             ? {
-                pid: pidNum,
-                parentPid: hostProc.pid ?? null,
-                imageName,
-                creationTimeMs: creationMs
-              }
+              pid: pidNum,
+              parentPid: hostProc.pid ?? null,
+              imageName,
+              creationTimeMs: creationMs
+            }
             : null,
         exitCode: typeof parsedResult["exitCode"] === "number" ? parsedResult["exitCode"] : null,
         stdout: typeof parsedResult["stdout"] === "string" ? parsedResult["stdout"] : "",

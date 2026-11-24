@@ -4,7 +4,7 @@ import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import { redactSecretsFromText } from "../config/secrets.js";
 import { WorktreeError } from "./errors.js";
 import {
-  executeInWindowsJobObject,
+  executeGitInWindowsJobObject,
   type WindowsJobObjectExecInput,
   type WindowsJobObjectExecResult
 } from "./win32-job-host.js";
@@ -632,7 +632,6 @@ export async function terminateOwnedProcessTree(
  */
 export class SupervisedGitProcessRunner implements GitCommandRunner {
   readonly #gitExecutable: string;
-  readonly #customGitExecutableProvided: boolean;
   readonly #platform: NodeJS.Platform;
   readonly #sourceEnv: Readonly<Record<string, string | undefined>> | undefined;
   readonly #useWindowsJobObject: boolean;
@@ -671,7 +670,6 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
 
   public constructor(deps: SupervisedGitProcessRunnerDeps = {}) {
     this.#gitExecutable = deps.gitExecutable ?? "git";
-    this.#customGitExecutableProvided = deps.gitExecutable !== undefined;
     this.#platform = deps.platform ?? process.platform;
     this.#sourceEnv = deps.sourceEnv;
     this.#usesCustomSinglePidProbeOnly =
@@ -684,7 +682,7 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         deps.isPidAlive === undefined &&
         deps.inspectProcessTree === undefined &&
         deps.readProcessIdentity === undefined);
-    this.#executeInJobObject = deps.executeInJobObject ?? executeInWindowsJobObject;
+    this.#executeInJobObject = deps.executeInJobObject ?? executeGitInWindowsJobObject;
 
     this.#spawnProcess =
       deps.spawnProcess ??
@@ -894,7 +892,6 @@ export class SupervisedGitProcessRunner implements GitCommandRunner {
         timeoutMs,
         killVerifyTimeoutMs,
         leaseCheckIntervalMs,
-        ...(this.#customGitExecutableProvided ? { _testOnlyAllowNonGitExecutable: true } : {}),
         ...(input.abortSignal !== undefined ? { abortSignal: input.abortSignal } : {}),
         ...(input.verifyLeaseStillValid !== undefined
           ? { verifyLeaseStillValid: input.verifyLeaseStillValid }

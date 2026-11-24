@@ -29,8 +29,10 @@ export function getControlPlaneBoundaryInfo(): ControlPlaneBoundaryInfo {
 export * from "./config/index.js";
 export * from "./repositories/index.js";
 export * from "./workflow/index.js";
+export * from "./workflow/recovery.js";
 export * from "./scheduler/index.js";
 export * from "./worktrees/index.js";
+export type { WindowsWorktreeLivenessVerifierOptions } from "./worktrees/process-guard.js";
 export * from "./guardrails/index.js";
 export * from "./context/index.js";
 export * from "./budget/index.js";

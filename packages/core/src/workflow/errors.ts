@@ -1,5 +1,12 @@
 import type { SpecApprovalDecision, TaskState } from "../repositories/types.js";
 
+/**
+ * Shared truthful actor-authority boundary constant matching `SPEC_ACTOR_AUTH_BOUNDARY`
+ * in `spec-governance.ts` (avoiding circular repository <-> workflow imports).
+ */
+export const SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY = "trusted_local_cli_unauthenticated" as const;
+export type SourceBaselineActorAuthBoundary = typeof SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY;
+
 export type WorkflowErrorCode =
   | "WF_INVALID_TRANSITION"
   | "WF_STALE_STATE"
@@ -32,6 +39,19 @@ export type WorkflowErrorCode =
   | "WF_ACTIVE_LEASE_CONFLICT"
   | "WF_DEPENDENCY_NOT_READY"
   | "WF_PER_TASK_UNAPPROVED_EXPOSURE"
+  | "WF_BASELINE_SCHEMA_UNAVAILABLE"
+  | "WF_BASELINE_UNVERIFIED"
+  | "WF_BASELINE_INVALIDATED"
+  | "WF_BASELINE_ALREADY_VERIFIED"
+  | "WF_BASELINE_PROPOSAL_ALREADY_REJECTED"
+  | "WF_BASELINE_CONFLICTING_DECISION"
+  | "WF_BASELINE_CONTAMINATED"
+  | "WF_BASELINE_REMEDIATION_SUMMARY_REQUIRED"
+  | "WF_BASELINE_REJECTION_REASON_REQUIRED"
+  | "WF_BASELINE_QUARANTINE_REASON_REQUIRED"
+  | "WF_SOURCE_IDENTITY_MISMATCH"
+  | "WF_STALE_BASELINE"
+  | "WF_STALE_SUPERSEDED_REVISION"
   | "WF_INVALID_INPUT"
   | "WF_ENTITY_NOT_FOUND";
 
@@ -54,6 +74,11 @@ export interface WorkflowErrorDetails {
   readonly blockingLeaseIds?: readonly string[];
   readonly fromState?: TaskState;
   readonly toState?: TaskState;
+  readonly baselineId?: string;
+  readonly baselineCommitSha?: string;
+  readonly baselineTreeSha?: string;
+  readonly verdict?: string;
+  readonly idempotencyKey?: string;
 }
 
 export class WorkflowError extends Error {

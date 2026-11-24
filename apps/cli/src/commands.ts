@@ -19,12 +19,15 @@ import {
   aggregateCostTelemetry,
   applyMigrations,
   ArtifactStoreError,
+  assertHumanReviewActor,
   assertNoSymlinkInAncestorsAndTarget,
   assertPathAbsentAndNotSymlink,
   assertRegularNonSymlinkFile,
   canonicalizePathSafely,
   captureRegularFileIdentity,
+  ChildProcessGitRunner,
   createFactoryRepositories,
+  createGitSourceBaselineInspector,
   createMultiProjectCoordinatorFromFactoryConfig,
   createPostgresDatabaseFromConfig,
   DagScheduler,
@@ -35,6 +38,7 @@ import {
   type FileIdentitySnapshot,
   type VersionedPricingTable,
   FactoryConfigError,
+  FixedWorktreeManager,
   inspectPathLstat,
   isCanonicalPathInsideOrEqual,
   isCanonicalPathStrictlyInside,
@@ -51,6 +55,8 @@ import {
   resolveUnityProjectRelativePath,
   SchedulerError,
   SecretStoreRegistry,
+  SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY,
+  SourceBaselineVerificationService,
   SpecRevisionGovernanceService,
   unlinkRegularFileIfIdentityMatches,
   validateRelativeStorageRef,
@@ -58,12 +64,22 @@ import {
   WorkflowError,
   WorktreeError,
   type AndroidReleaseSignResult,
+  type BootstrapFeatureBranchInput,
+  type BootstrapFeatureBranchResult,
+  type DiagnoseRevisionBaselineInput,
+  type DiagnoseRevisionBaselineResult,
   type DiskSpecArtifactPaths,
   type FactoryConfig,
   type FactoryRepositories,
   type PostgresDatabase,
   type ProjectRecord,
-  type SpecRevisionGovernanceStatus
+  type QuarantineActiveBaselineInput,
+  type QuarantineActiveBaselineResult,
+  type SourceBaselineGitInspector,
+  type SourceBaselineVerificationMethod,
+  type SpecRevisionGovernanceStatus,
+  type VerifyBaselineProposalInput,
+  type VerifyBaselineProposalResult
 } from "@game-factory/core";
 import { defaultToolAllowlistForHandler } from "@game-factory/worker";
 import { CliArgError, getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
@@ -2890,6 +2906,532 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
 
     return finalSignResult.status === "PASS" ? 0 : finalSignResult.status === "BLOCKED" ? 2 : 1;
   });
+}
+
+export interface SpecBaselineCliActionsDeps {
+  readonly resolveProjectAndRevision: (
+    projectKey: string,
+    featureId: string,
+    specRevision?: string
+  ) => Promise<{
+    readonly project: ProjectRecord;
+    readonly featureRecordId: string;
+    readonly specRevisionId: string;
+    readonly specRevision: string;
+    readonly snapshotHash: string;
+  }>;
+  readonly bootstrapFeatureBranch?: (
+    input: BootstrapFeatureBranchInput
+  ) => Promise<BootstrapFeatureBranchResult>;
+  readonly baselineService: Pick<
+    SourceBaselineVerificationService,
+    "diagnoseRevisionBaseline" | "verifyBaselineProposal" | "quarantineBaseline"
+  >;
+  readonly createGitInspector?: (repoRoot: string) => SourceBaselineGitInspector;
+}
+
+function parseBaselineVerificationMethodFlag(raw: string | undefined): SourceBaselineVerificationMethod {
+  if (raw === "verified_clean_base" || raw === "verified_remediation_commit") {
+    return raw;
+  }
+  throw new WorkflowError(
+    "WF_INVALID_INPUT",
+    `Invalid --method "${raw ?? ""}": expected "verified_clean_base" or "verified_remediation_commit".`
+  );
+}
+
+function parseCommaSeparatedIds(raw: string | undefined): readonly string[] | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const items = raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+export async function runSpecBootstrapBaselineAction(
+  args: ParsedCliArgs,
+  deps: SpecBaselineCliActionsDeps,
+  writeOutput: (asJson: boolean, payload: unknown, textFormatter: () => string) => void = writeJsonOrText
+): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const specRevisionKey = getStringFlag(args, "revision");
+  const expectedHash = getStringFlag(args, "hash");
+  const actor = getStringFlag(args, "actor");
+  const originRef = getStringFlag(args, "origin-ref");
+  const expectedOriginCommit = getStringFlag(args, "expected-origin-commit");
+  const expectedOriginTree = getStringFlag(args, "expected-origin-tree");
+  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    specRevisionKey === undefined ||
+    expectedHash === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      "Usage: factory spec bootstrap-baseline --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <human-actor> [--origin-ref <ref>] [--expected-origin-commit <sha>] [--expected-origin-tree <sha>] [--idempotency-key <key>] [--json]\n"
+    );
+    return 1;
+  }
+
+  // Human-only governance guard (rejects AI/bot/system actors before any Git/DB side effects)
+  const humanActor = assertHumanReviewActor(actor);
+
+  if (deps.bootstrapFeatureBranch === undefined) {
+    throw new WorkflowError(
+      "WF_INVALID_INPUT",
+      "Bootstrap feature branch service is not configured."
+    );
+  }
+
+  const resolved = await deps.resolveProjectAndRevision(projectKey, featureId, specRevisionKey);
+  const result = await deps.bootstrapFeatureBranch({
+    projectId: resolved.project.id,
+    featureRecordId: resolved.featureRecordId,
+    featureId,
+    specRevisionId: resolved.specRevisionId,
+    expectedSpecRevision: specRevisionKey,
+    expectedSnapshotHash: expectedHash,
+    actor: humanActor,
+    ...(originRef !== undefined ? { originRef } : {}),
+    ...(expectedOriginCommit !== undefined ? { expectedOriginCommitSha: expectedOriginCommit } : {}),
+    ...(expectedOriginTree !== undefined ? { expectedOriginTreeSha: expectedOriginTree } : {}),
+    ...(explicitIdempotencyKey !== undefined ? { idempotencyKey: explicitIdempotencyKey } : {})
+  });
+
+  writeOutput(
+    asJson,
+    { ...result, actorAuthBoundary: SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY },
+    () =>
+      [
+        `Bootstrapped feature branch "${result.featureBranch}" for "${result.specRevision}" (status=${result.baselineVerificationStatus}, production BLOCKED until human verify-baseline)`,
+        `  branch_created:     ${result.created ? "yes" : "no (existing branch inspected)"}`,
+        `  baseline_commit:    ${result.evidenceBundle.baselineCommitSha}`,
+        `  baseline_tree:      ${result.evidenceBundle.baselineTreeSha}`,
+        `  origin_base_ref:    ${result.evidenceBundle.originBaseRef} (${result.evidenceBundle.originCommitSha})`,
+        `  unity_source_files: ${result.evidenceBundle.unitySourceFileCount}`,
+        `  diff_from_origin:   ${result.evidenceBundle.diffFromOriginPaths.length} path(s)`,
+        `  audit_event_id:     ${result.evidenceBundle.auditEventId}`,
+        `  actor_auth_model:   ${SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY}`,
+        `  next_required_step: inspect diff & run \`factory spec verify-baseline --project ${projectKey} --feature ${featureId} --revision ${result.specRevision} --hash ${result.snapshotHash} --decision verify --baseline-commit ${result.evidenceBundle.baselineCommitSha} --baseline-tree ${result.evidenceBundle.baselineTreeSha} --method verified_clean_base --actor <human>\``
+      ].join("\n")
+  );
+  return 0;
+}
+
+const VERIFY_BASELINE_DIAGNOSE_FORBIDDEN_FLAGS = [
+  "decision",
+  "hash",
+  "baseline-commit",
+  "baseline-tree",
+  "method",
+  "remediation-summary",
+  "reason",
+  "note",
+  "resolved-invalidation-ids",
+  "idempotency-key",
+  "actor"
+] as const;
+
+function assertVerifyBaselineFlagConsistency(args: ParsedCliArgs): void {
+  const diagnose = getBooleanFlag(args, "diagnose");
+  const decisionRaw = getStringFlag(args, "decision");
+  const methodRaw = getStringFlag(args, "method");
+  const hasRemediationSummary = args.flags.has("remediation-summary");
+  const hasReasonOrNote = args.flags.has("reason") || args.flags.has("note");
+  const hasResolvedInvalidationIds = args.flags.has("resolved-invalidation-ids");
+
+  if (diagnose) {
+    const prohibited = VERIFY_BASELINE_DIAGNOSE_FORBIDDEN_FLAGS.filter((flag) =>
+      args.flags.has(flag)
+    );
+    if (prohibited.length > 0) {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        `Read-only --diagnose cannot be combined with mutation option(s): ${prohibited.map((f) => `--${f}`).join(", ")}.`
+      );
+    }
+    return;
+  }
+
+  if (decisionRaw !== undefined && decisionRaw !== "verify" && decisionRaw !== "reject") {
+    throw new WorkflowError(
+      "WF_INVALID_INPUT",
+      `Invalid --decision "${decisionRaw}": expected "verify" or "reject".`
+    );
+  }
+
+  if (decisionRaw === "verify") {
+    if (hasReasonOrNote) {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        'Option "--reason"/"--note" is not allowed with --decision verify (use --remediation-summary with --method verified_remediation_commit instead).'
+      );
+    }
+    if (methodRaw === "verified_clean_base" && hasRemediationSummary) {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        'Option "--remediation-summary" is not allowed with --method verified_clean_base.'
+      );
+    }
+  }
+
+  if (decisionRaw === "reject") {
+    if (hasRemediationSummary) {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        'Option "--remediation-summary" is not allowed with --decision reject.'
+      );
+    }
+    if (hasResolvedInvalidationIds) {
+      throw new WorkflowError(
+        "WF_INVALID_INPUT",
+        'Option "--resolved-invalidation-ids" is not allowed with --decision reject.'
+      );
+    }
+  }
+}
+
+export async function runSpecVerifyBaselineAction(
+  args: ParsedCliArgs,
+  deps: SpecBaselineCliActionsDeps,
+  writeOutput: (asJson: boolean, payload: unknown, textFormatter: () => string) => void = writeJsonOrText
+): Promise<number> {
+  assertVerifyBaselineFlagConsistency(args);
+
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const specRevisionKey = getStringFlag(args, "revision");
+  const expectedHash = getStringFlag(args, "hash");
+  const diagnose = getBooleanFlag(args, "diagnose");
+  const decisionRaw = getStringFlag(args, "decision");
+  const commitSha = getStringFlag(args, "baseline-commit");
+  const treeSha = getStringFlag(args, "baseline-tree");
+  const methodRaw = getStringFlag(args, "method");
+  const actor = getStringFlag(args, "actor");
+  const remediationSummary = getStringFlag(args, "remediation-summary");
+  const reason = getStringFlag(args, "reason", "note");
+  const resolvedInvalidationIds = parseCommaSeparatedIds(
+    getStringFlag(args, "resolved-invalidation-ids")
+  );
+  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (projectKey === undefined || featureId === undefined) {
+    process.stderr.write(
+      'Usage: factory spec verify-baseline --project <key> --feature <feature-id> [--revision <spec-revision>] (--diagnose | --hash <snapshot-hash> --decision verify|reject --baseline-commit <40-hex> --baseline-tree <40-hex> --method verified_clean_base|verified_remediation_commit --actor <human-actor> [--remediation-summary "<text>"] [--reason "<text>"] [--resolved-invalidation-ids <id1,id2>] [--idempotency-key <key>]) [--json]\n'
+    );
+    return 1;
+  }
+
+  if (diagnose) {
+    const resolved = await deps.resolveProjectAndRevision(projectKey, featureId, specRevisionKey);
+    const gitInspector = deps.createGitInspector?.(resolved.project.repoRoot);
+    const diagInput: DiagnoseRevisionBaselineInput = {
+      projectId: resolved.project.id,
+      featureId,
+      specRevision: resolved.specRevision,
+      ...(gitInspector !== undefined ? { gitInspector } : {})
+    };
+    const diag: DiagnoseRevisionBaselineResult =
+      await deps.baselineService.diagnoseRevisionBaseline(diagInput);
+
+    writeOutput(
+      asJson,
+      { ...diag, actorAuthBoundary: diag.actorAuthBoundary ?? SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY },
+      () => {
+        const v = diag.verification;
+        const lines = [
+          `Source Baseline Diagnosis (READ-ONLY; 0 writes / 0 backfill)`,
+          `  feature:              ${v.featureId} (branch=${v.featureBranch})`,
+          `  spec_revision:        ${v.specRevision} (${v.specRevisionId})`,
+          `  verdict:              ${v.verdict}`,
+          `  execution_allowed:    ${v.allowed ? "YES" : "NO (BLOCKED)"}`,
+          `  reason:               ${v.reason}`,
+          `  baseline_id:          ${v.baseline?.id ?? "none"}`,
+          `  head_commit:          ${v.headCommitSha ?? "unresolvable"}`,
+          `  rejected_proposals:   ${diag.rejectedProposals.length}`,
+          `  quarantine_events:    ${diag.quarantineEvents.length}`,
+          `  missing_active_revs:  ${diag.missingActiveRevisions.length}`,
+          `  actor_auth_model:     ${diag.actorAuthBoundary ?? SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY}`
+        ];
+        return lines.join("\n");
+      }
+    );
+    return diag.verification.allowed ? 0 : 2;
+  }
+
+  if (
+    specRevisionKey === undefined ||
+    expectedHash === undefined ||
+    (decisionRaw !== "verify" && decisionRaw !== "reject") ||
+    commitSha === undefined ||
+    treeSha === undefined ||
+    methodRaw === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      'Usage: factory spec verify-baseline --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --decision verify|reject --baseline-commit <40-hex> --baseline-tree <40-hex> --method verified_clean_base|verified_remediation_commit --actor <human-actor> [--remediation-summary "<text>"] [--reason "<text>"] [--resolved-invalidation-ids <id1,id2>] [--idempotency-key <key>] [--json]\n'
+    );
+    return 1;
+  }
+
+  // Human-only governance guard BEFORE touching DB or Git
+  const humanActor = assertHumanReviewActor(actor);
+  const method = parseBaselineVerificationMethodFlag(methodRaw);
+
+  if (decisionRaw === "reject" && (reason === undefined || reason.trim().length === 0)) {
+    throw new WorkflowError(
+      "WF_BASELINE_REJECTION_REASON_REQUIRED",
+      'Rejecting a source baseline proposal requires a non-empty --reason "<explanation>".',
+      { featureId, specRevision: specRevisionKey }
+    );
+  }
+  if (
+    decisionRaw === "verify" &&
+    method === "verified_remediation_commit" &&
+    (remediationSummary === undefined || remediationSummary.trim().length === 0)
+  ) {
+    throw new WorkflowError(
+      "WF_BASELINE_REMEDIATION_SUMMARY_REQUIRED",
+      '--method verified_remediation_commit requires a non-empty --remediation-summary "<text>".',
+      { featureId, specRevision: specRevisionKey }
+    );
+  }
+
+  const resolved = await deps.resolveProjectAndRevision(projectKey, featureId, specRevisionKey);
+  const gitInspector = deps.createGitInspector?.(resolved.project.repoRoot);
+  const proposalInput: VerifyBaselineProposalInput = {
+    projectId: resolved.project.id,
+    featureId,
+    specRevision: specRevisionKey,
+    expectedSnapshotHash: expectedHash,
+    decision: decisionRaw,
+    baselineCommitSha: commitSha,
+    baselineTreeSha: treeSha,
+    verificationMethod: method,
+    actor: humanActor,
+    ...(remediationSummary !== undefined ? { remediationSummary } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(resolvedInvalidationIds !== undefined ? { resolvedInvalidationIds } : {}),
+    idempotencyKey:
+      explicitIdempotencyKey ??
+      `cli:spec-verify-baseline:${resolved.project.id}:${featureId}:${specRevisionKey}:${decisionRaw}:${humanActor}:${randomUUID()}`,
+    ...(gitInspector !== undefined ? { gitInspector } : {})
+  };
+
+  const result: VerifyBaselineProposalResult =
+    await deps.baselineService.verifyBaselineProposal(proposalInput);
+  const authBoundary = result.actorAuthBoundary ?? SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY;
+
+  if (result.decision === "reject") {
+    writeOutput(asJson, { ...result, actorAuthBoundary: authBoundary }, () =>
+      [
+        `Recorded human baseline proposal REJECTED for "${result.rejection.specRevision}" (audit-only; UNIQUE(spec_revision_id) preserved)`,
+        `  rejection_event_id: ${result.rejection.id}`,
+        `  rejected_commit:    ${result.rejection.baselineCommitSha}`,
+        `  rejected_tree:      ${result.rejection.baselineTreeSha}`,
+        `  actor:              ${result.rejection.actor} (${authBoundary})`,
+        `  reason:             ${result.rejection.reason}`,
+        `  idempotent_replay:  ${result.idempotentReplay ? "yes" : "no"}`
+      ].join("\n")
+    );
+    return 0;
+  }
+
+  writeOutput(asJson, { ...result, actorAuthBoundary: authBoundary }, () =>
+    [
+      `Recorded immutable human SOURCE BASELINE VERIFIED for "${result.baseline.specRevision}"`,
+      `  baseline_id:        ${result.baseline.id}`,
+      `  baseline_commit:    ${result.baseline.baselineCommitSha}`,
+      `  baseline_tree:      ${result.baseline.baselineTreeSha}`,
+      `  verification_method:${result.baseline.verificationMethod}`,
+      `  actor:              ${result.baseline.actor} (${authBoundary})`,
+      `  idempotent_replay:  ${result.idempotentReplay ? "yes" : "no"}`
+    ].join("\n")
+  );
+  return 0;
+}
+
+export async function runSpecInvalidateBaselineAction(
+  args: ParsedCliArgs,
+  deps: SpecBaselineCliActionsDeps,
+  writeOutput: (asJson: boolean, payload: unknown, textFormatter: () => string) => void = writeJsonOrText
+): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const specRevisionKey = getStringFlag(args, "revision");
+  const baselineId = getStringFlag(args, "baseline-id");
+  const reason = getStringFlag(args, "reason", "note");
+  const actor = getStringFlag(args, "actor");
+  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    specRevisionKey === undefined ||
+    baselineId === undefined ||
+    reason === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      'Usage: factory spec invalidate-baseline --project <key> --feature <feature-id> --revision <spec-revision> --baseline-id <uuid> --reason "<non-empty reason>" --actor <human-actor> [--idempotency-key <key>] [--json]\n'
+    );
+    return 1;
+  }
+
+  const humanActor = assertHumanReviewActor(actor);
+  const resolved = await deps.resolveProjectAndRevision(projectKey, featureId, specRevisionKey);
+  const quarantineInput: QuarantineActiveBaselineInput = {
+    projectId: resolved.project.id,
+    featureId,
+    specRevision: specRevisionKey,
+    baselineId,
+    actor: humanActor,
+    reason,
+    idempotencyKey:
+      explicitIdempotencyKey ??
+      `cli:spec-invalidate-baseline:${resolved.project.id}:${featureId}:${specRevisionKey}:${baselineId}:${humanActor}:${randomUUID()}`
+  };
+
+  const result: QuarantineActiveBaselineResult =
+    await deps.baselineService.quarantineBaseline(quarantineInput);
+  const authBoundary = result.actorAuthBoundary ?? SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY;
+
+  writeOutput(asJson, { ...result, actorAuthBoundary: authBoundary }, () =>
+    [
+      `Recorded emergency SOURCE BASELINE QUARANTINE / INVALIDATION for "${result.baseline.specRevision}" (A2 row preserved immutably)`,
+      `  quarantine_event_id:${result.quarantineEvent.id}`,
+      `  baseline_id:        ${result.baseline.id}`,
+      `  actor:              ${result.quarantineEvent.actor} (${authBoundary})`,
+      `  reason:             ${result.quarantineEvent.reason}`,
+      `  idempotent_replay:  ${result.idempotentReplay ? "yes" : "no"}`,
+      `  cancellation_status:${result.cancellationStatus}${result.cancellationError !== null ? ` (${result.cancellationError})` : ""}`
+    ].join("\n")
+  );
+  return 0;
+}
+
+function buildBaselineCliDepsFromRuntime(ctx: RuntimeContext): SpecBaselineCliActionsDeps {
+  const git = new ChildProcessGitRunner();
+  const baselineService = new SourceBaselineVerificationService({
+    db: ctx.db,
+    projects: ctx.repos.projects,
+    specRevisions: ctx.repos.specRevisions,
+    sourceBaselines: ctx.repos.sourceBaselines
+  });
+
+  return {
+    async resolveProjectAndRevision(projectKey, featureId, specRevision) {
+      const project = await ctx.repos.projects.getProjectByKey(projectKey);
+      if (project === undefined) {
+        throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
+      }
+      const feature = await ctx.repos.projects.getFeatureByKey(project.id, featureId);
+      if (feature === undefined) {
+        throw new WorkflowError(
+          "WF_ENTITY_NOT_FOUND",
+          `Feature "${featureId}" not found under project "${projectKey}".`
+        );
+      }
+      const rev =
+        specRevision !== undefined
+          ? await ctx.repos.specRevisions.getSpecRevisionByKey(feature.id, specRevision)
+          : feature.activeSpecRevisionId !== null
+            ? await ctx.repos.specRevisions.getSpecRevisionById(feature.activeSpecRevisionId)
+            : undefined;
+      if (rev === undefined) {
+        throw new WorkflowError(
+          "WF_ENTITY_NOT_FOUND",
+          specRevision !== undefined
+            ? `Spec revision "${specRevision}" not found for feature "${featureId}".`
+            : `Feature "${featureId}" has no active spec revision.`
+        );
+      }
+      return {
+        project,
+        featureRecordId: feature.id,
+        specRevisionId: rev.id,
+        specRevision: rev.specRevision,
+        snapshotHash: rev.snapshotHash
+      };
+    },
+    async bootstrapFeatureBranch(input) {
+      const project = await ctx.repos.projects.getProjectById(input.projectId);
+      if (project === undefined) {
+        throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${input.projectId}" not found.`);
+      }
+      const worktreesRoot = ctx.config.paths.worktreesRoot;
+      if (worktreesRoot === undefined || worktreesRoot.trim().length === 0) {
+        throw new WorkflowError(
+          "WF_INVALID_INPUT",
+          "Configured paths.worktreesRoot is required before running `factory spec bootstrap-baseline`."
+        );
+      }
+      const unityProjectRelativePath = resolveUnityProjectRelativePath(
+        project.repoRoot,
+        project.unityProjectPath
+      );
+      const worktreeManager = new FixedWorktreeManager(
+        {
+          repoRoot: project.repoRoot,
+          worktreesRoot,
+          baseBranch: ctx.config.paths.gitBaseBranch ?? "main",
+          featureBranchPattern: ctx.config.paths.gitFeatureBranchPattern,
+          unityProjectRelativePath
+        },
+        {
+          db: ctx.db,
+          repos: ctx.repos,
+          workflow: ctx.workflow,
+          git
+        }
+      );
+      return worktreeManager.bootstrapFeatureBranchForBaseline(input);
+    },
+    baselineService,
+    createGitInspector(repoRoot) {
+      return createGitSourceBaselineInspector(git, repoRoot);
+    }
+  };
+}
+
+export async function handleSpecBootstrapBaselineCommand(args: ParsedCliArgs): Promise<number> {
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDb(args, async (ctx) =>
+    runSpecBootstrapBaselineAction(args, buildBaselineCliDepsFromRuntime(ctx))
+  );
+}
+
+export async function handleSpecVerifyBaselineCommand(args: ParsedCliArgs): Promise<number> {
+  assertVerifyBaselineFlagConsistency(args);
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined && !getBooleanFlag(args, "diagnose")) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDb(args, async (ctx) =>
+    runSpecVerifyBaselineAction(args, buildBaselineCliDepsFromRuntime(ctx))
+  );
+}
+
+export async function handleSpecInvalidateBaselineCommand(args: ParsedCliArgs): Promise<number> {
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDb(args, async (ctx) =>
+    runSpecInvalidateBaselineAction(args, buildBaselineCliDepsFromRuntime(ctx))
+  );
 }
 
 export function formatCliError(error: unknown): string {

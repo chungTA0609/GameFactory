@@ -3,6 +3,7 @@ export type CliArgErrorCode =
   | "CLI_MISSING_OPTION_VALUE"
   | "CLI_INVALID_OPTION_VALUE"
   | "CLI_INVALID_OPTION_SYNTAX"
+  | "CLI_DUPLICATE_OPTION"
   | "CLI_UNSUPPORTED_COMMAND_OPTION";
 
 export class CliArgError extends Error {
@@ -34,10 +35,11 @@ export const BOOLEAN_CLI_FLAGS: ReadonlySet<string> = new Set([
   "skip-db",
   "dry-run",
   "commit",
-  "breakdown"
+  "breakdown",
+  "diagnose"
 ]);
 
-/** Known value-taking CLI options across P0/P1 commands (including documented aliases). */
+/** Known value-taking CLI options across P0/P1/P4 commands (including documented aliases). */
 export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "config",
   "unity-project",
@@ -67,6 +69,15 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "note",
   "review-note",
   "idempotency-key",
+  "origin-ref",
+  "expected-origin-commit",
+  "expected-origin-tree",
+  "baseline-commit",
+  "baseline-tree",
+  "method",
+  "remediation-summary",
+  "resolved-invalidation-ids",
+  "baseline-id",
   "task",
   "attempt",
   "artifact",
@@ -144,6 +155,12 @@ export function parseCliArgs(
       const inlineValue = eqIdx > 0 ? body.slice(eqIdx + 1) : undefined;
 
       if (booleanFlags.has(flagName)) {
+        if (flags.has(flagName)) {
+          throw new CliArgError(
+            "CLI_DUPLICATE_OPTION",
+            `Duplicate option "--${flagName}" is not allowed.`
+          );
+        }
         if (inlineValue === undefined) {
           flags.set(flagName, true);
         } else {
@@ -163,6 +180,12 @@ export function parseCliArgs(
       }
 
       if (valueFlags.has(flagName)) {
+        if (flags.has(flagName)) {
+          throw new CliArgError(
+            "CLI_DUPLICATE_OPTION",
+            `Duplicate option "--${flagName}" is not allowed.`
+          );
+        }
         if (inlineValue !== undefined) {
           if (inlineValue.trim().length === 0) {
             throw new CliArgError(
@@ -207,6 +230,12 @@ export function parseCliArgs(
 
     const mappedShort = shortBooleanAliases.get(token);
     if (mappedShort !== undefined) {
+      if (flags.has(mappedShort)) {
+        throw new CliArgError(
+          "CLI_DUPLICATE_OPTION",
+          `Duplicate option "${token}" ("--${mappedShort}") is not allowed.`
+        );
+      }
       flags.set(mappedShort, true);
       continue;
     }

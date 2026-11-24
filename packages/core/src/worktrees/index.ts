@@ -15,6 +15,7 @@ export type {
   CommitTaskChangesInput,
   CommitTaskChangesResult,
   ControlPlaneFileOwnershipReceipt,
+  CreateControlPlaneTaskOwnedFileInput,
   EnsureSlotInitializedInput,
   FeatureBranchHandoffCoordinatorConfig,
   FeatureBranchHandoffInput,
@@ -107,7 +108,8 @@ export {
 } from "./supervised-git-runner.js";
 
 export {
-  executeInWindowsJobObject,
+  executeGitInWindowsJobObject,
+  resolveApprovedGitExecutablePath,
   type WindowsJobObjectExecInput,
   type WindowsJobObjectExecResult
 } from "./win32-job-host.js";

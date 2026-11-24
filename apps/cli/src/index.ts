@@ -37,12 +37,19 @@ import {
   handleRunNextCommand,
   handleSchedulerStatusCommand,
   handleSpecApproveCommand,
+  handleSpecBootstrapBaselineCommand,
   handleSpecGenerateCommand,
   handleSpecInspectCommand,
+  handleSpecInvalidateBaselineCommand,
   handleSpecRejectCommand,
+  handleSpecVerifyBaselineCommand,
   handleTasksImportCommand,
   handleTasksListOrStatusCommand,
-  handleUsageCommand
+  handleUsageCommand,
+  runSpecBootstrapBaselineAction,
+  runSpecInvalidateBaselineAction,
+  runSpecVerifyBaselineAction,
+  type SpecBaselineCliActionsDeps
 } from "./commands.js";
 
 export {
@@ -86,6 +93,13 @@ export {
   type CliArgErrorCode,
   type ParseCliArgsOptions,
   type ParsedCliArgs
+};
+
+export {
+  runSpecBootstrapBaselineAction,
+  runSpecInvalidateBaselineAction,
+  runSpecVerifyBaselineAction,
+  type SpecBaselineCliActionsDeps
 };
 
 export const CLI_VERSION = "0.1.0";
@@ -141,6 +155,9 @@ function formatHelp(): string {
     "  factory spec inspect [options]      Inspect a draft/persisted immutable spec revision, 4-file hashes, and approval state",
     "  factory spec approve [options]      Record mandatory human approval bound to exact revision & snapshot hash",
     "  factory spec reject [options]       Record explicit human rejection with mandatory reason (blocks production, 0 LLM)",
+    "  factory spec bootstrap-baseline [o] Bootstrap feature branch from origin base & emit UNVERIFIED evidence bundle (human-only)",
+    "  factory spec verify-baseline [opt]  Diagnose (--diagnose) or record human verify/reject source baseline decision",
+    "  factory spec invalidate-baseline    Emergency decoupled quarantine/invalidation of a verified source baseline (human-only)",
     "  factory run [next] [options]        Dispatch & execute next ready task via deterministic rule-based router (Asset/CI/Antigravity/Codex)",
     "  factory run deterministic [options] Dispatch & execute next 0-LLM deterministic task (Asset Pipeline / Android Build + Static Check)",
     "  factory review [options]            Record Human Review decision (approve | rework/reject --note | block --note)",
@@ -304,6 +321,53 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "tasks",
     "guardrails-policy",
     "guardrail-policy",
+    "idempotency-key"
+  ]),
+  "spec bootstrap-baseline": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "origin-ref",
+    "expected-origin-commit",
+    "expected-origin-tree",
+    "idempotency-key"
+  ]),
+  "spec verify-baseline": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "diagnose",
+    "decision",
+    "baseline-commit",
+    "baseline-tree",
+    "method",
+    "actor",
+    "remediation-summary",
+    "reason",
+    "note",
+    "resolved-invalidation-ids",
+    "idempotency-key"
+  ]),
+  "spec invalidate-baseline": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "baseline-id",
+    "reason",
+    "note",
+    "actor",
     "idempotency-key"
   ]),
   run: new Set([
@@ -508,6 +572,36 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       assertExactPositionalCount(parsed, 2, "spec reject");
       assertAllowedFlagsForCommand(parsed, "spec reject", COMMAND_ALLOWED_FLAGS["spec reject"]!);
       return await handleSpecRejectCommand(parsed);
+    }
+
+    if (cmd === "spec" && subcmd === "bootstrap-baseline") {
+      assertExactPositionalCount(parsed, 2, "spec bootstrap-baseline");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "spec bootstrap-baseline",
+        COMMAND_ALLOWED_FLAGS["spec bootstrap-baseline"]!
+      );
+      return await handleSpecBootstrapBaselineCommand(parsed);
+    }
+
+    if (cmd === "spec" && subcmd === "verify-baseline") {
+      assertExactPositionalCount(parsed, 2, "spec verify-baseline");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "spec verify-baseline",
+        COMMAND_ALLOWED_FLAGS["spec verify-baseline"]!
+      );
+      return await handleSpecVerifyBaselineCommand(parsed);
+    }
+
+    if (cmd === "spec" && subcmd === "invalidate-baseline") {
+      assertExactPositionalCount(parsed, 2, "spec invalidate-baseline");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "spec invalidate-baseline",
+        COMMAND_ALLOWED_FLAGS["spec invalidate-baseline"]!
+      );
+      return await handleSpecInvalidateBaselineCommand(parsed);
     }
 
     if (cmd === "run" && subcmd === "deterministic") {

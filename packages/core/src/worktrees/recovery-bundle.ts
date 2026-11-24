@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   closeSync,
   constants as fsConstants,
@@ -384,6 +384,90 @@ export interface ControlPlaneRollbackBinding {
   readonly fencingToken?: number;
 }
 
+export interface ControlPlaneOwnershipMacContext {
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly slotId: string;
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly beforeTaskRef: string;
+  readonly leaseId: string;
+  readonly holderId: string;
+  readonly fencingToken: number;
+}
+
+/**
+ * REAUDIT4-F01-01: Computes an HMAC-SHA256 authentication tag over a Control-Plane-created
+ * file ownership record bound to the exact project/feature/spec/slot/task/attempt/lease/fencing
+ * generation and file `(repoRelativePath, sha256, byteLength, dev, ino, mtimeMs, receiptId, issuedBy)`.
+ * Uses a private in-memory Control-Plane key never exposed to workers or persisted on disk.
+ */
+export function computeControlPlaneOwnershipMac(
+  macKey: Buffer,
+  ctx: ControlPlaneOwnershipMacContext,
+  record: Omit<VerifiedTaskOwnedFileRecord, "ownershipMac">
+): string {
+  const payload = JSON.stringify([
+    "gf-cp-file-ownership-v1",
+    ctx.projectId,
+    ctx.featureRecordId,
+    ctx.specRevisionId,
+    ctx.slotId,
+    ctx.taskId,
+    ctx.attemptId,
+    ctx.beforeTaskRef.toLowerCase(),
+    ctx.leaseId,
+    ctx.holderId,
+    ctx.fencingToken,
+    record.repoRelativePath,
+    record.sha256,
+    record.byteLength,
+    record.dev,
+    record.ino,
+    Math.trunc(record.mtimeMs),
+    record.recordedAtMs,
+    record.provenanceSource,
+    record.receiptId,
+    record.issuedBy
+  ]);
+  return createHmac("sha256", macKey).update(payload, "utf8").digest("hex");
+}
+
+export function verifyControlPlaneOwnershipMac(
+  macKey: Buffer | undefined,
+  ctx: ControlPlaneOwnershipMacContext,
+  record: VerifiedTaskOwnedFileRecord
+): boolean {
+  if (
+    macKey === undefined ||
+    macKey.length < 32 ||
+    record.provenanceSource !== "control_plane_exclusive_create" ||
+    typeof record.ownershipMac !== "string" ||
+    !/^[a-f0-9]{64}$/.test(record.ownershipMac)
+  ) {
+    return false;
+  }
+  const expectedHex = computeControlPlaneOwnershipMac(macKey, ctx, {
+    repoRelativePath: record.repoRelativePath,
+    sha256: record.sha256,
+    byteLength: record.byteLength,
+    dev: record.dev,
+    ino: record.ino,
+    mtimeMs: record.mtimeMs,
+    recordedAtMs: record.recordedAtMs,
+    provenanceSource: record.provenanceSource,
+    receiptId: record.receiptId,
+    issuedBy: record.issuedBy
+  });
+  const actualBuf = Buffer.from(record.ownershipMac, "hex");
+  const expectedBuf = Buffer.from(expectedHex, "hex");
+  if (actualBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
 /**
  * Verifies that `slotLockFile` is a genuine, strictly bound Control-Plane pre-task preparation
  * record matching slot, task, attempt, beforeTaskRef, project/feature/specRevision, and (in fenced
@@ -403,6 +487,7 @@ function verifyControlPlaneSlotLockProvenance(params: {
       readonly preparedAtMs: number;
       readonly preTaskUntrackedPaths: readonly string[];
       readonly recordedTaskOwnedFiles: readonly VerifiedTaskOwnedFileRecord[];
+      readonly macContext: ControlPlaneOwnershipMacContext;
     }
   | { readonly valid: false; readonly reason: string } {
   const lock = params.slotLockFile;
@@ -519,7 +604,19 @@ function verifyControlPlaneSlotLockProvenance(params: {
     valid: true,
     preparedAtMs: lock.preparedAtMs,
     preTaskUntrackedPaths: lock.preTaskUntrackedPaths ?? [],
-    recordedTaskOwnedFiles: lock.recordedTaskOwnedFiles ?? []
+    recordedTaskOwnedFiles: lock.recordedTaskOwnedFiles ?? [],
+    macContext: {
+      projectId: lock.projectId,
+      featureRecordId: lock.featureRecordId,
+      specRevisionId: lock.specRevisionId,
+      slotId: lock.slotId,
+      taskId: lock.taskId,
+      attemptId: lock.attemptId,
+      beforeTaskRef: lock.beforeTaskRef,
+      leaseId: lock.leaseId,
+      holderId: lock.holderId,
+      fencingToken: lock.fencingToken
+    }
   };
 }
 
@@ -547,6 +644,8 @@ export async function validateRollbackInventoryScopeAndProvenance(params: {
   readonly taskProvenance?: RollbackTaskProvenance;
   readonly slotLockFile?: WorktreeSlotLockFile | null;
   readonly controlPlaneBinding?: ControlPlaneRollbackBinding;
+  /** REAUDIT4-F01-01: Control-Plane-private HMAC key required to authenticate wildcard ownership records. */
+  readonly controlPlaneProvenanceMacKey?: Buffer;
 }): Promise<ValidatedRollbackInventory> {
   const headRes = await params.git.exec(["rev-parse", "HEAD"], params.worktreePath);
   if (headRes.exitCode !== 0) {
@@ -787,8 +886,8 @@ export async function validateRollbackInventoryScopeAndProvenance(params: {
     ].map((p) => pathKey(p))
   );
 
-  // Control-Plane verified per-file ownership records ONLY (REAUDIT3-F01-01):
-  // NEVER trust bare caller knownTaskOwnedPaths or unverified string path lists!
+  // Control-Plane cryptographically authenticated per-file ownership records ONLY (REAUDIT4-F01-01):
+  // NEVER trust bare caller knownTaskOwnedPaths, unauthenticated caller receipts, or tampered lockfile entries!
   const cpOwnedByKey = new Map<string, VerifiedTaskOwnedFileRecord>();
   for (const rec of cpProvenance.recordedTaskOwnedFiles) {
     if (
@@ -803,7 +902,12 @@ export async function validateRollbackInventoryScopeAndProvenance(params: {
       rec.issuedBy.trim().length > 0 &&
       typeof rec.byteLength === "number" &&
       Number.isInteger(rec.byteLength) &&
-      rec.byteLength >= 0
+      rec.byteLength >= 0 &&
+      verifyControlPlaneOwnershipMac(
+        params.controlPlaneProvenanceMacKey,
+        cpProvenance.macContext,
+        rec
+      )
     ) {
       cpOwnedByKey.set(pathKey(rec.repoRelativePath), rec);
     }

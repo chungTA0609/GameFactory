@@ -32,6 +32,7 @@ import {
   toLeaseClaimToken,
   toResourceLeaseToken
 } from "../dist/index.js";
+import { executeInWindowsJobObjectForTest } from "../dist/worktrees/win32-job-host.js";
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const FEATURE_ID = "22222222-2222-4222-8222-222222222222";
@@ -345,7 +346,12 @@ test("P4-T04 (A1): SupervisedGitProcessRunner handles success, nonzero exit, and
     // Scenarios 3, 6, 7: Controlled test-owned child process exceeds timeout -> real taskkill /PID <pid> /T /F + verified PID exit!
     let spawnedPid = null;
     const nodeSleepRunner = new SupervisedGitProcessRunner({
-      gitExecutable: process.execPath
+      gitExecutable: process.execPath,
+      executeInJobObject: (input) =>
+        executeInWindowsJobObjectForTest({
+          ...input,
+          allowNonGitExecutableInTest: true
+        })
     });
     const timeoutRes = await nodeSleepRunner.execSupervised({
       args: ["-e", "setTimeout(() => {}, 30000)"],

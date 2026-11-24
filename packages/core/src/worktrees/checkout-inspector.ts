@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { buildSanitizedSubprocessEnv } from "@game-factory/contracts";
 import type {
@@ -84,8 +84,11 @@ function tokenizeCommandLineStrict(commandLine: string): {
   for (let i = 0; i < commandLine.length; i += 1) {
     const ch = commandLine[i]!;
     if (quote !== null) {
-      if (quote === '"' && ch === "\\" && commandLine[i + 1] === '"') {
-        // Count preceding backslashes to handle Win32 CommandLineToArgvW `\"` escaping accurately.
+      if (quote === '"' && ch === "\\") {
+        // Win32 CommandLineToArgvW consecutive-backslash quoting rules (REAUDIT4-F02-03 E3):
+        // 2n backslashes followed by `"` -> n literal backslashes + closing quote;
+        // 2n+1 backslashes followed by `"` -> n literal backslashes + literal `"`;
+        // k backslashes NOT followed by `"` -> k literal backslashes.
         let slashCount = 1;
         while (i + slashCount < commandLine.length && commandLine[i + slashCount] === "\\") {
           slashCount += 1;
@@ -100,6 +103,9 @@ function tokenizeCommandLineStrict(commandLine: string): {
           i += slashCount - 1;
           continue;
         }
+        current += "\\".repeat(slashCount);
+        i += slashCount - 1;
+        continue;
       }
       if (ch === quote) {
         quote = null;
@@ -361,7 +367,18 @@ export function analyzeGitCommandWorktreeAttribution(
 
     if (token === "--config-env") {
       const next = tokens[i + 1];
-      if (next !== undefined && next.toLowerCase().startsWith("core.worktree=")) {
+      if (next === undefined) {
+        return {
+          parseReliable: false,
+          reason: "Trailing --config-env without config argument.",
+          resolvedWorkTreePath: null,
+          candidateWorkTreePaths,
+          explicitGitDirPaths,
+          bareGitDirOnly: false,
+          hasUnresolvedTarget: true
+        };
+      }
+      if (next.toLowerCase().startsWith("core.worktree=")) {
         hasUnresolvedConfigEnvWorkTree = true;
       }
       i += 1;
@@ -391,33 +408,44 @@ export function analyzeGitCommandWorktreeAttribution(
       : null;
   if (envGitDirRaw !== null) {
     sawAnyGitDir = true;
-    explicitGitDirRaws.push(envGitDirRaw);
   }
 
-  // REAUDIT3-F02-03 (E1): Resolve ALL --git-dir / GIT_DIR values (including relative paths!)
-  // relative to effectiveCwd after chained -C options; NEVER silently discard a relative --git-dir!
+  // REAUDIT3-F02-03 (E1) + REAUDIT4-F02-03 (E5): Resolve ALL --git-dir / GIT_DIR values (including
+  // relative paths!) against effectiveCwd after chained -C options, preserving real Git precedence
+  // (CLI --git-dir takes precedence over GIT_DIR env for effectiveResolvedGitDir while BOTH are
+  // recorded in explicitGitDirPaths so neither can cause a false negative!).
   let hasUnresolvedTarget = sawUnresolvedRelativeC || hasUnresolvedConfigEnvWorkTree;
-  let effectiveResolvedGitDir: string | null = null;
-  for (const rawGd of explicitGitDirRaws) {
+  let envResolvedGitDir: string | null = null;
+  let cliResolvedGitDir: string | null = null;
+
+  const resolveRawGitDir = (rawGd: string): string | null => {
     const trimmedGd = rawGd.trim();
     if (trimmedGd.length === 0 || isDriveRelativeWindowsPath(trimmedGd)) {
       hasUnresolvedTarget = true;
-      effectiveResolvedGitDir = null;
-      continue;
+      return null;
     }
     if (isAbsoluteWindowsOrPosixPath(trimmedGd)) {
       const absGd = resolve(trimmedGd);
       explicitGitDirPaths.push(absGd);
-      effectiveResolvedGitDir = absGd;
-    } else if (effectiveCwd !== null && !sawUnresolvedRelativeC) {
+      return absGd;
+    }
+    if (effectiveCwd !== null && !sawUnresolvedRelativeC) {
       const absGd = resolve(effectiveCwd, trimmedGd);
       explicitGitDirPaths.push(absGd);
-      effectiveResolvedGitDir = absGd;
-    } else {
-      hasUnresolvedTarget = true;
-      effectiveResolvedGitDir = null;
+      return absGd;
     }
+    hasUnresolvedTarget = true;
+    return null;
+  };
+
+  if (envGitDirRaw !== null) {
+    envResolvedGitDir = resolveRawGitDir(envGitDirRaw);
   }
+  for (const rawGd of explicitGitDirRaws) {
+    cliResolvedGitDir = resolveRawGitDir(rawGd);
+  }
+  const effectiveResolvedGitDir: string | null =
+    explicitGitDirRaws.length > 0 ? cliResolvedGitDir : envResolvedGitDir;
 
   // Resolve effective worktree precedence: --work-tree > GIT_WORK_TREE > -c core.worktree > -C.
   let resolvedWorkTreePath: string | null = null;
@@ -505,39 +533,123 @@ export function extractExplicitAbsoluteGitTargetPaths(
   return [analysis.resolvedWorkTreePath];
 }
 
-function inspectProtectedWorktreeGitMetadata(targetPath: string): {
+interface ResolvedGitWorktreeMetadata {
+  readonly worktreeRoot: string;
   readonly worktreeGitDir: string | null;
   readonly commonGitDir: string | null;
-} {
+  readonly primaryRepoRoot: string | null;
+  /** True when a `.git` entry exists on disk but could not be parsed reliably (fail closed). */
+  readonly hasUnreadableDotGit: boolean;
+}
+
+function resolveCommonDirFromGitDir(gitDirAbs: string): string | null {
   try {
-    const dotGitPath = resolve(targetPath, ".git");
-    if (!existsSync(dotGitPath)) {
-      return { worktreeGitDir: null, commonGitDir: null };
-    }
-    const stat = lstatSync(dotGitPath);
-    if (stat.isDirectory()) {
-      return { worktreeGitDir: dotGitPath, commonGitDir: dotGitPath };
-    }
-    if (stat.isFile()) {
-      const content = readFileSync(dotGitPath, "utf8");
-      const match = /^gitdir:\s*(.+)$/im.exec(content);
-      if (match !== null && match[1] !== undefined) {
-        const worktreeGitDir = resolve(targetPath, match[1].trim());
-        let commonGitDir: string | null = null;
-        const commonDirFile = resolve(worktreeGitDir, "commondir");
-        if (existsSync(commonDirFile) && lstatSync(commonDirFile).isFile()) {
-          const commonRel = readFileSync(commonDirFile, "utf8").trim();
-          if (commonRel.length > 0) {
-            commonGitDir = resolve(worktreeGitDir, commonRel);
-          }
-        }
-        return { worktreeGitDir, commonGitDir };
+    const commonDirFile = resolve(gitDirAbs, "commondir");
+    if (existsSync(commonDirFile) && lstatSync(commonDirFile).isFile()) {
+      const commonRel = readFileSync(commonDirFile, "utf8").trim();
+      if (commonRel.length > 0) {
+        return resolve(gitDirAbs, commonRel);
       }
     }
   } catch {
-    // Non-fatal metadata lookup; primary path checks still apply.
+    // Non-fatal lookup.
   }
-  return { worktreeGitDir: null, commonGitDir: null };
+  return null;
+}
+
+/**
+ * Inspects a directory (walking upward to locate `.git` if invoked inside a subdirectory) to resolve
+ * canonical worktree root, worktree-specific Git directory, `$GIT_COMMON_DIR`, and primary repo root
+ * (REAUDIT4-F02-01).
+ */
+function inspectGitWorktreeMetadata(dirPath: string): ResolvedGitWorktreeMetadata {
+  const startAbs = resolve(dirPath);
+  if (!existsSync(startAbs)) {
+    return {
+      worktreeRoot: startAbs,
+      worktreeGitDir: null,
+      commonGitDir: null,
+      primaryRepoRoot: null,
+      hasUnreadableDotGit: false
+    };
+  }
+
+  let cursor = startAbs;
+  for (let depth = 0; depth < 64; depth += 1) {
+    const dotGitPath = resolve(cursor, ".git");
+    if (existsSync(dotGitPath)) {
+      try {
+        const stat = lstatSync(dotGitPath);
+        if (stat.isDirectory()) {
+          return {
+            worktreeRoot: cursor,
+            worktreeGitDir: dotGitPath,
+            commonGitDir: dotGitPath,
+            primaryRepoRoot: cursor,
+            hasUnreadableDotGit: false
+          };
+        }
+        if (stat.isFile()) {
+          const content = readFileSync(dotGitPath, "utf8");
+          const match = /^gitdir:\s*(.+)$/im.exec(content);
+          if (match !== null && match[1] !== undefined && match[1].trim().length > 0) {
+            const worktreeGitDir = resolve(cursor, match[1].trim());
+            const commonGitDir = resolveCommonDirFromGitDir(worktreeGitDir) ?? worktreeGitDir;
+            const primaryRepoRoot =
+              basename(commonGitDir).toLowerCase() === ".git" ? dirname(commonGitDir) : null;
+            return {
+              worktreeRoot: cursor,
+              worktreeGitDir,
+              commonGitDir,
+              primaryRepoRoot,
+              hasUnreadableDotGit: false
+            };
+          }
+          return {
+            worktreeRoot: cursor,
+            worktreeGitDir: null,
+            commonGitDir: null,
+            primaryRepoRoot: null,
+            hasUnreadableDotGit: true
+          };
+        }
+        return {
+          worktreeRoot: cursor,
+          worktreeGitDir: null,
+          commonGitDir: null,
+          primaryRepoRoot: null,
+          hasUnreadableDotGit: true
+        };
+      } catch {
+        return {
+          worktreeRoot: cursor,
+          worktreeGitDir: null,
+          commonGitDir: null,
+          primaryRepoRoot: null,
+          hasUnreadableDotGit: true
+        };
+      }
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+
+  return {
+    worktreeRoot: startAbs,
+    worktreeGitDir: null,
+    commonGitDir: null,
+    primaryRepoRoot: null,
+    hasUnreadableDotGit: false
+  };
+}
+
+function isEqualOrAncestorNormalized(possibleAncestor: string, target: string): boolean {
+  const normAnc = normalizeForPathCompare(possibleAncestor);
+  const normTgt = normalizeForPathCompare(target);
+  return normAnc === normTgt || normTgt.startsWith(`${normAnc}\\`);
 }
 
 export interface WindowsGitProcessDetectorDeps {
@@ -616,13 +728,21 @@ export class WindowsGitProcessDetector implements GitProcessDetector {
     }
 
     const normalizedTarget = normalizeForPathCompare(targetPath);
-    const gitMeta = inspectProtectedWorktreeGitMetadata(targetPath);
+    const gitMeta = inspectGitWorktreeMetadata(targetPath);
 
     try {
       const processes =
         this.#listGitProcesses !== undefined
           ? await this.#listGitProcesses()
           : await this.#queryLiveWindowsGitProcesses();
+
+      if (gitMeta.hasUnreadableDotGit && processes.length > 0) {
+        return {
+          probeReliable: false,
+          activeProcesses: processes,
+          reason: `Protected worktree "${targetPath}" has an unreadable or malformed .git entry while active Git process(es) exist; failing closed.`
+        };
+      }
 
       const confirmedTargetProcesses: GitProcessInfo[] = [];
       const unattributableProcesses: GitProcessInfo[] = [];
@@ -648,19 +768,12 @@ export class WindowsGitProcessDetector implements GitProcessDetector {
           normWorktreeGitDir !== null &&
           allMentionedAbsPaths.some((explicitPath) => {
             const normExplicit = normalizeForPathCompare(explicitPath);
-            // Only count as direct linked-worktree gitdir match if equal to or inside worktreeGitDir
-            // (a parent like commonGitDir `<repo>/.git` is classified separately below!).
+            // Direct linked-worktree gitdir match if equal to or inside worktreeGitDir.
             return (
               normExplicit === normWorktreeGitDir ||
               normExplicit.startsWith(`${normWorktreeGitDir}\\`)
             );
           });
-        const overlapsCommonGitDirDirectly =
-          normCommonGitDir !== null &&
-          !overlapsLinkedWorktreeGitDir &&
-          analysis.explicitGitDirPaths.some((explicitGd) =>
-            pathsOverlapNormalized(explicitGd, gitMeta.commonGitDir!)
-          );
         const matchesTargetSubstring =
           cmdLine.trim().length > 0 &&
           (cmdNormalized.includes(normalizedTarget) ||
@@ -671,9 +784,68 @@ export class WindowsGitProcessDetector implements GitProcessDetector {
           continue;
         }
 
-        // An explicit `--git-dir` pointing to the shared common `.git` directory of this linked
-        // worktree can mutate shared refs/objects/metadata -> CANNOT be dismissed as disjoint!
-        if (overlapsCommonGitDirDirectly) {
+        // REAUDIT4-F02-01: Detect ANY shared repository / $GIT_COMMON_DIR / primary-repo overlap!
+        // Covers:
+        // 1. Explicit `--git-dir` / `GIT_DIR` overlapping commonGitDir or worktreeGitDir (or whose `commondir` matches commonGitDir).
+        // 2. Candidate worktree path that is an ancestor of worktreeGitDir or commonGitDir (e.g. `git -C <repoRoot> gc`).
+        // 3. Candidate worktree path equal to or inside primaryRepoRoot (e.g. `git -C <repoRoot>/Assets fetch`).
+        // 4. Candidate worktree path whose discovered `.git` / `commondir` shares the same commonGitDir or worktreeGitDir!
+        let touchesSharedGitMetadata = false;
+        if (normCommonGitDir !== null || normWorktreeGitDir !== null) {
+          for (const explicitGd of analysis.explicitGitDirPaths) {
+            if (
+              (gitMeta.commonGitDir !== null &&
+                pathsOverlapNormalized(explicitGd, gitMeta.commonGitDir)) ||
+              (gitMeta.worktreeGitDir !== null &&
+                pathsOverlapNormalized(explicitGd, gitMeta.worktreeGitDir))
+            ) {
+              touchesSharedGitMetadata = true;
+              break;
+            }
+            const candidateGdCommon = resolveCommonDirFromGitDir(explicitGd);
+            if (
+              candidateGdCommon !== null &&
+              gitMeta.commonGitDir !== null &&
+              pathsOverlapNormalized(candidateGdCommon, gitMeta.commonGitDir)
+            ) {
+              touchesSharedGitMetadata = true;
+              break;
+            }
+          }
+
+          if (!touchesSharedGitMetadata) {
+            for (const candWt of analysis.candidateWorkTreePaths) {
+              if (
+                (gitMeta.worktreeGitDir !== null &&
+                  isEqualOrAncestorNormalized(candWt, gitMeta.worktreeGitDir)) ||
+                (gitMeta.commonGitDir !== null &&
+                  isEqualOrAncestorNormalized(candWt, gitMeta.commonGitDir)) ||
+                (gitMeta.primaryRepoRoot !== null &&
+                  pathsOverlapNormalized(candWt, gitMeta.primaryRepoRoot))
+              ) {
+                touchesSharedGitMetadata = true;
+                break;
+              }
+              const candMeta = inspectGitWorktreeMetadata(candWt);
+              if (candMeta.hasUnreadableDotGit) {
+                touchesSharedGitMetadata = true;
+                break;
+              }
+              if (
+                gitMeta.commonGitDir !== null &&
+                ((candMeta.commonGitDir !== null &&
+                  pathsOverlapNormalized(candMeta.commonGitDir, gitMeta.commonGitDir)) ||
+                  (candMeta.worktreeGitDir !== null &&
+                    pathsOverlapNormalized(candMeta.worktreeGitDir, gitMeta.commonGitDir)))
+              ) {
+                touchesSharedGitMetadata = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (touchesSharedGitMetadata) {
           unattributableProcesses.push(proc);
           continue;
         }
@@ -682,7 +854,7 @@ export class WindowsGitProcessDetector implements GitProcessDetector {
         // 1. Global option parsing succeeded with zero syntax/quote errors,
         // 2. There are ZERO unresolved relative `-C` / `--git-dir` / `--work-tree` / `-c core.worktree` / env overrides,
         // 3. It has a provably resolved absolute working-tree path (NEVER bare `--git-dir` alone!), AND
-        // 4. Both the resolved working-tree path and any explicit `--git-dir` are strictly disjoint from targetPath and its linked Git metadata.
+        // 4. Both the resolved working-tree path and any explicit/implicit Git metadata are strictly disjoint from targetPath and its shared repository.
         if (
           analysis.parseReliable &&
           !analysis.hasUnresolvedTarget &&

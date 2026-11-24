@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -29,16 +30,29 @@ import {
   WorkflowEngine,
   WorktreeError,
   analyzeGitCommandWorktreeAttribution,
-  executeInWindowsJobObject,
+  executeGitInWindowsJobObject,
   extractExplicitAbsoluteGitTargetPaths,
   formatFeatureBranchLeaseKey,
   probeLocalPidLiveness,
   processIdentitiesMatch,
+  resolveApprovedGitExecutablePath,
   restoreRecoveryEvidenceBundle,
   terminateOwnedProcessTree,
   toLeaseClaimToken,
   toResourceLeaseToken
 } from "../dist/index.js";
+import { executeInWindowsJobObjectForTest } from "../dist/worktrees/win32-job-host.js";
+
+function createTestNodeJobRunner() {
+  return new SupervisedGitProcessRunner({
+    gitExecutable: process.execPath,
+    executeInJobObject: (input) =>
+      executeInWindowsJobObjectForTest({
+        ...input,
+        allowNonGitExecutableInTest: true
+      })
+  });
+}
 
 const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const FEATURE_ID = "22222222-2222-4222-8222-222222222222";
@@ -663,25 +677,16 @@ test("F01 (A1-A2-A9-A10): Lossless recovery bundle archives & byte-for-byte rest
       actor: "w-f01"
     });
 
-    mkdirSync(join(sandbox.slot1Path, "Assets", "Scripts", "Nested Dir", "Deep"), { recursive: true });
     writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// edited tracked\n", "utf8");
-    writeFileSync(join(sandbox.slot1Path, textRel), textBytes);
-    writeFileSync(join(sandbox.slot1Path, binRel), binBytes);
-    await manager.recordVerifiedTaskOwnedPaths({
+    await manager.createControlPlaneTaskOwnedFile({
       slot: slotBinding,
-      paths: [textRel, binRel],
-      receipt: {
-        receiptId: "rcpt-f01-fenced-1",
-        source: "control_plane_tool",
-        issuedBy: "control-plane-fs-tool",
-        taskId: slotBinding.lease.taskId,
-        attemptId: slotBinding.lease.attemptId,
-        fencingToken: slotBinding.lease.fencingToken,
-        fileDigests: {
-          [textRel]: sha256Buffer(textBytes),
-          [binRel]: sha256Buffer(binBytes)
-        }
-      }
+      repoRelativePath: textRel,
+      content: textBytes
+    });
+    await manager.createControlPlaneTaskOwnedFile({
+      slot: slotBinding,
+      repoRelativePath: binRel,
+      content: binBytes
     });
 
     const fencedRes = await manager.rollbackFailedTaskUnderFencedLease({
@@ -740,22 +745,10 @@ test("F01 (A1-A2-A9-A10): Lossless recovery bundle archives & byte-for-byte rest
       taskRunId: RUN1_ID,
       actor: "w-off"
     });
-    mkdirSync(join(sandbox.slot1Path, "Assets", "Scripts", "Offline"), { recursive: true });
-    writeFileSync(join(sandbox.slot1Path, offlineBinRel), offlineBinBytes);
-    await manager.recordVerifiedTaskOwnedPaths({
+    await manager.createControlPlaneTaskOwnedFile({
       slot: offSlot,
-      paths: [offlineBinRel],
-      receipt: {
-        receiptId: "rcpt-f01-offline-1",
-        source: "control_plane_tool",
-        issuedBy: "control-plane-fs-tool",
-        taskId: offSlot.lease.taskId,
-        attemptId: offSlot.lease.attemptId,
-        fencingToken: offSlot.lease.fencingToken,
-        fileDigests: {
-          [offlineBinRel]: sha256Buffer(offlineBinBytes)
-        }
-      }
+      repoRelativePath: offlineBinRel,
+      content: offlineBinBytes
     });
     // Release lease so offline operator rollback runs unleased while retaining pre-task Control-Plane lockfile.
     await leaseManager.releaseClaimedLease(toLeaseClaimToken(leaseOff), "w-off");
@@ -1036,9 +1029,7 @@ test("F02 (B1-B2-B10 Windows OS): Real parent exiting with live descendant fails
   const createdPids = [];
 
   try {
-    const nodeRunner = new SupervisedGitProcessRunner({
-      gitExecutable: process.execPath
-    });
+    const nodeRunner = createTestNodeJobRunner();
 
     // B1: Parent spawns a detached long-lived descendant and exits cleanly (code 0) while descendant stays alive!
     // Parent PID exit MUST NOT falsely report clean completion while descendant is alive!
@@ -1960,21 +1951,10 @@ test("REAUDIT-F01-01: Persisted task.scope is authoritative ceiling; caller prov
       const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
       await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-narrow" });
       const otherInWildcard = join(sandbox.slot1Path, "Assets", "Scripts", "NarrowBlocked.cs");
-      writeFileSync(otherInWildcard, "// narrow\n", "utf8");
-      await mgr.recordVerifiedTaskOwnedPaths({
+      await mgr.createControlPlaneTaskOwnedFile({
         slot,
-        paths: ["Assets/Scripts/NarrowBlocked.cs"],
-        receipt: {
-          receiptId: "rcpt-narrow-1",
-          source: "control_plane_tool",
-          issuedBy: "control-plane-fs-tool",
-          taskId: slot.lease.taskId,
-          attemptId: slot.lease.attemptId,
-          fencingToken: slot.lease.fencingToken,
-          fileDigests: {
-            "Assets/Scripts/NarrowBlocked.cs": sha256Buffer(Buffer.from("// narrow\n", "utf8"))
-          }
-        }
+        repoRelativePath: "Assets/Scripts/NarrowBlocked.cs",
+        content: "// narrow\n"
       });
       const res = await mgr.rollbackFailedTaskUnderFencedLease({
         slot,
@@ -2259,9 +2239,7 @@ test("REAUDIT-F02-02 (Windows Kernel Job Object): 2-level non-Git grandchild aft
   const scratch = mkdtempSync(join(tmpdir(), "gf-p4t04-job-"));
   const createdPids = [];
   try {
-    const nodeRunner = new SupervisedGitProcessRunner({
-      gitExecutable: process.execPath
-    });
+    const nodeRunner = createTestNodeJobRunner();
 
     // 1. REAL 2-level non-Git grandchild: P -> C -> G where C exits immediately, P exits cleanly (code 0),
     //    and G attempts to write sentinelFile after 450ms!
@@ -2324,10 +2302,10 @@ test("REAUDIT-F02-02 (Windows Kernel Job Object): 2-level non-Git grandchild aft
     const assignFailRunner = new SupervisedGitProcessRunner({
       gitExecutable: process.execPath,
       executeInJobObject: (input) =>
-        executeInWindowsJobObject({
+        executeInWindowsJobObjectForTest({
           ...input,
-          _testOnlyAllowNonGitExecutable: true,
-          _testOnlySimulateAssignFailure: true
+          allowNonGitExecutableInTest: true,
+          simulateAssignFailureInTest: true
         })
     });
     const assignRes = await assignFailRunner.execSupervised({
@@ -2806,96 +2784,67 @@ test("REAUDIT3-F01-01 (Part B): recordVerifiedTaskOwnedPaths enforces receipt/di
     const validRel = "Assets/Scripts/TaskGen.cs";
     const validBytes = Buffer.from("// generated by task\n", "utf8");
     const validAbs = join(sandbox.slot1Path, validRel);
-    writeFileSync(validAbs, validBytes);
 
-    const makeReceipt = (overrides = {}) => ({
-      receiptId: "rcpt-verify-1",
-      source: "control_plane_tool",
-      issuedBy: "control-plane-fs-tool",
-      taskId: slot.lease.taskId,
-      attemptId: slot.lease.attemptId,
-      fencingToken: slot.lease.fencingToken,
-      fileDigests: { [validRel]: sha256Buffer(validBytes) },
-      ...overrides
-    });
-
-    // 1. Missing receipt -> rejected
+    // 1. Forged / self-asserted receipts passed to recordVerifiedTaskOwnedPaths ALWAYS rejected (REAUDIT4-F01-01)!
+    const existingOpRel = "Assets/Scripts/ExistingOp.cs";
+    const existingOpBytes = Buffer.from("// existing operator\n", "utf8");
+    const existingOpAbs = join(sandbox.slot1Path, existingOpRel);
+    writeFileSync(existingOpAbs, existingOpBytes);
     await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [validRel] }),
+      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [existingOpRel] }),
       (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
     );
-
-    // 2. Wrong fencingToken in receipt -> rejected
     await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [validRel], receipt: makeReceipt({ fencingToken: 999 }) }),
+      () =>
+        mgr.recordVerifiedTaskOwnedPaths({
+          slot,
+          paths: [existingOpRel],
+          receipt: {
+            receiptId: "forged-rcpt-1",
+            source: "control_plane_tool",
+            issuedBy: "control-plane-fs-tool",
+            taskId: slot.lease.taskId,
+            attemptId: slot.lease.attemptId,
+            fencingToken: slot.lease.fencingToken,
+            fileDigests: { [existingOpRel]: sha256Buffer(existingOpBytes) }
+          }
+        }),
       (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
     );
-
-    // 3. Wrong SHA-256 digest (e.g., operator file with fresh mtime not matching Control-Plane receipt!) -> rejected
+    // createControlPlaneTaskOwnedFile MUST ALSO refuse to overwrite/claim existing operator file (O_EXCL)!
     await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [validRel], receipt: makeReceipt({ fileDigests: { [validRel]: "0".repeat(64) } }) }),
-      (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
+      () => mgr.createControlPlaneTaskOwnedFile({ slot, repoRelativePath: existingOpRel, content: "// overwrite" }),
+      (err) => err instanceof WorktreeError && err.code === "WT_RESTORE_CONFLICT"
     );
+    assert.equal(readFileSync(existingOpAbs, "utf8"), "// existing operator\n");
+    rmSync(existingOpAbs);
 
-    // 4. Out-of-scope path -> rejected
-    const outOfScopeRel = "Assets/Art/Outside.txt";
-    mkdirSync(join(sandbox.slot1Path, "Assets", "Art"), { recursive: true });
-    const outBytes = Buffer.from("outside\n", "utf8");
-    writeFileSync(join(sandbox.slot1Path, outOfScopeRel), outBytes);
+    // 2. Out-of-scope path -> rejected by createControlPlaneTaskOwnedFile
     await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [outOfScopeRel], receipt: makeReceipt({ fileDigests: { [outOfScopeRel]: sha256Buffer(outBytes) } }) }),
+      () => mgr.createControlPlaneTaskOwnedFile({ slot, repoRelativePath: "Assets/Art/Outside.txt", content: "outside\n" }),
       (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_SCOPE_VIOLATION"
     );
-    rmSync(join(sandbox.slot1Path, outOfScopeRel));
 
-    // 5. Protected Library/ path -> rejected even if matching wildcard
-    const nestedLibRel = "Assets/Scripts/Library/cache.bin";
-    mkdirSync(join(sandbox.slot1Path, "Assets", "Scripts", "Library"), { recursive: true });
-    const libBytes = Buffer.from("lib\n", "utf8");
-    writeFileSync(join(sandbox.slot1Path, nestedLibRel), libBytes);
+    // 3. Protected Library/ path -> rejected even if matching wildcard
     await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [nestedLibRel], receipt: makeReceipt({ fileDigests: { [nestedLibRel]: sha256Buffer(libBytes) } }) }),
+      () => mgr.createControlPlaneTaskOwnedFile({ slot, repoRelativePath: "Assets/Scripts/Library/cache.bin", content: "lib\n" }),
       (err) => err instanceof WorktreeError && err.code === "WT_EXCLUDED_CACHE_PATH"
     );
-    rmSync(join(sandbox.slot1Path, "Assets", "Scripts", "Library"), { recursive: true, force: true });
 
-    // 6. Nonexistent file -> rejected
-    await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: ["Assets/Scripts/DoesNotExist.cs"], receipt: makeReceipt({ fileDigests: { "Assets/Scripts/DoesNotExist.cs": "a".repeat(64) } }) }),
-      (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_INVENTORY_DRIFT"
-    );
-
-    // 7. Pre-existing file (mtime < preparedAtMs) -> rejected!
-    const oldRel = "Assets/Scripts/OldOperatorFile.cs";
-    const oldBytes = Buffer.from("// old human file\n", "utf8");
-    const oldAbs = join(sandbox.slot1Path, oldRel);
-    writeFileSync(oldAbs, oldBytes);
-    const pastSec = (Date.now() - 120_000) / 1000;
-    utimesSync(oldAbs, pastSec, pastSec);
-    await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [oldRel], receipt: makeReceipt({ fileDigests: { [oldRel]: sha256Buffer(oldBytes) } }) }),
-      (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
-    );
-    rmSync(oldAbs);
-
-    // 8. Symlink / junction inside worktree -> rejected!
+    // 4. Symlink / junction inside worktree -> rejected before creating file!
     const outsideTarget = join(scratch, "outside-dir");
     mkdirSync(outsideTarget, { recursive: true });
-    writeFileSync(join(outsideTarget, "linked.cs"), "// outside\n", "utf8");
     const junctionDir = join(sandbox.slot1Path, "Assets", "Scripts", "LinkedDir");
     symlinkSync(outsideTarget, junctionDir, "junction");
     await assert.rejects(
-      () => mgr.recordVerifiedTaskOwnedPaths({
-        slot,
-        paths: ["Assets/Scripts/LinkedDir/linked.cs"],
-        receipt: makeReceipt({ fileDigests: { "Assets/Scripts/LinkedDir/linked.cs": sha256Buffer(Buffer.from("// outside\n", "utf8")) } })
-      }),
+      () => mgr.createControlPlaneTaskOwnedFile({ slot, repoRelativePath: "Assets/Scripts/LinkedDir/linked.cs", content: "// outside\n" }),
       (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN"
     );
+    assert.equal(existsSync(join(outsideTarget, "linked.cs")), false);
     rmSync(junctionDir, { recursive: true, force: true });
 
-    // 9. Record valid file -> succeeds; then operator modifies its bytes -> rollback MUST refuse deletion!
-    await mgr.recordVerifiedTaskOwnedPaths({ slot, paths: [validRel], receipt: makeReceipt() });
+    // 5. Authentic Control-Plane exclusive create -> succeeds; then operator modifies its bytes -> rollback MUST refuse deletion!
+    await mgr.createControlPlaneTaskOwnedFile({ slot, repoRelativePath: validRel, content: validBytes });
     writeFileSync(validAbs, "// operator edited this file after recording!\n", "utf8");
     const rbRes = await mgr.rollbackFailedTaskUnderFencedLease({
       slot,
@@ -2973,12 +2922,14 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
   const scratch = mkdtempSync(join(tmpdir(), "gf-p4t04-re3-job-"));
   const createdPids = [];
   try {
-    // 0. Public index.ts MUST NOT export WIN32_JOB_HOST_PS_SCRIPT!
+    // 0. Public index.ts MUST NOT export WIN32_JOB_HOST_PS_SCRIPT or executeInWindowsJobObjectForTest!
     const publicExports = await import("../dist/index.js");
     assert.equal("WIN32_JOB_HOST_PS_SCRIPT" in publicExports, false, "WIN32_JOB_HOST_PS_SCRIPT MUST NOT be publicly exported!");
+    assert.equal("executeInWindowsJobObject" in publicExports, false, "Unrestricted executeInWindowsJobObject MUST NOT be publicly exported!");
+    assert.equal("executeInWindowsJobObjectForTest" in publicExports, false, "Test harness MUST NOT be publicly exported!");
 
-    // 1. REAUDIT3-F02-04: Production executable allowlist rejects non-Git executables when _testOnlyAllowNonGitExecutable is omitted!
-    const disallowRes = await executeInWindowsJobObject({
+    // 1. REAUDIT3-F02-04: Production executable allowlist rejects non-Git executables unconditionally!
+    const disallowRes = await executeGitInWindowsJobObject({
       executable: "cmd.exe",
       args: ["/c", "echo should-not-run"],
       cwd: scratch,
@@ -2995,7 +2946,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
     {
       const sentinel = join(scratch, "pre-resume-abort.txt");
       const ac = new AbortController();
-      const res = await executeInWindowsJobObject({
+      const res = await executeInWindowsJobObjectForTest({
         executable: process.execPath,
         args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
         cwd: scratch,
@@ -3004,8 +2955,8 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         killVerifyTimeoutMs: 5_000,
         abortSignal: ac.signal,
         leaseCheckIntervalMs: 100,
-        _testOnlyAllowNonGitExecutable: true,
-        _testOnlyBeforeResumeHook: async () => {
+        allowNonGitExecutableInTest: true,
+        beforeResumeHookInTest: async () => {
           ac.abort();
         }
       });
@@ -3019,7 +2970,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
     {
       const sentinel = join(scratch, "pre-resume-lease.txt");
       let leaseValid = true;
-      const res = await executeInWindowsJobObject({
+      const res = await executeInWindowsJobObjectForTest({
         executable: process.execPath,
         args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
         cwd: scratch,
@@ -3028,8 +2979,8 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         killVerifyTimeoutMs: 5_000,
         verifyLeaseStillValid: async () => leaseValid,
         leaseCheckIntervalMs: 100,
-        _testOnlyAllowNonGitExecutable: true,
-        _testOnlyBeforeResumeHook: async () => {
+        allowNonGitExecutableInTest: true,
+        beforeResumeHookInTest: async () => {
           leaseValid = false;
         }
       });
@@ -3042,7 +2993,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
     // 4. REAUDIT3-F02-01: Startup-window timeout (100ms < PowerShell Add-Type boot) -> child NEVER executes, returns timeout!
     {
       const sentinel = join(scratch, "startup-timeout.txt");
-      const res = await executeInWindowsJobObject({
+      const res = await executeInWindowsJobObjectForTest({
         executable: process.execPath,
         args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
         cwd: scratch,
@@ -3050,7 +3001,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         timeoutMs: 100,
         killVerifyTimeoutMs: 5_000,
         leaseCheckIntervalMs: 100,
-        _testOnlyAllowNonGitExecutable: true
+        allowNonGitExecutableInTest: true
       });
       assert.equal(res.interruptReason, "timeout");
       assert.equal(res.resumed, false);
@@ -3060,7 +3011,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
     // 5. REAUDIT3-F02-01: Host crash before RESUME -> child NEVER executes, fails closed (ok === false)!
     {
       const sentinel = join(scratch, "host-crash.txt");
-      const res = await executeInWindowsJobObject({
+      const res = await executeInWindowsJobObjectForTest({
         executable: process.execPath,
         args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
         cwd: scratch,
@@ -3068,8 +3019,8 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         timeoutMs: 15_000,
         killVerifyTimeoutMs: 5_000,
         leaseCheckIntervalMs: 100,
-        _testOnlyAllowNonGitExecutable: true,
-        _testOnlyBeforeResumeHook: async ({ killHost }) => {
+        allowNonGitExecutableInTest: true,
+        beforeResumeHookInTest: async ({ killHost }) => {
           killHost();
           // Give OS a brief beat to tear down host & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
           await new Promise((r) => setTimeout(r, 150));
@@ -3083,7 +3034,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
     // 6. REAUDIT3-F02-01: Invalid/duplicate RESUME control line -> host detects protocolViolation and terminates Job!
     {
       const sentinel = join(scratch, "protocol-violation.txt");
-      const res = await executeInWindowsJobObject({
+      const res = await executeInWindowsJobObjectForTest({
         executable: process.execPath,
         args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
         cwd: scratch,
@@ -3091,8 +3042,8 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         timeoutMs: 15_000,
         killVerifyTimeoutMs: 5_000,
         leaseCheckIntervalMs: 100,
-        _testOnlyAllowNonGitExecutable: true,
-        _testOnlyBeforeResumeHook: async ({ sendRawControlLine }) => {
+        allowNonGitExecutableInTest: true,
+        beforeResumeHookInTest: async ({ sendRawControlLine }) => {
           sendRawControlLine("RESUME wrong-forged-nonce");
           await new Promise((r) => setTimeout(r, 150));
         }
@@ -3105,7 +3056,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
     // 7. REAUDIT3-F02-02: Stdin EOF before RESUME -> C# controlThread detects EOF, terminates Job immediately, never throws EPIPE!
     {
       const sentinel = join(scratch, "stdin-eof.txt");
-      const res = await executeInWindowsJobObject({
+      const res = await executeInWindowsJobObjectForTest({
         executable: process.execPath,
         args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
         cwd: scratch,
@@ -3113,8 +3064,8 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         timeoutMs: 15_000,
         killVerifyTimeoutMs: 5_000,
         leaseCheckIntervalMs: 100,
-        _testOnlyAllowNonGitExecutable: true,
-        _testOnlyBeforeResumeHook: async ({ closeStdin }) => {
+        allowNonGitExecutableInTest: true,
+        beforeResumeHookInTest: async ({ closeStdin }) => {
           closeStdin();
           await new Promise((r) => setTimeout(r, 150));
         }
@@ -3146,7 +3097,7 @@ test("REAUDIT3-F02-01, F02-02 & F02-04 (Windows Job Host): Pre-RESUME abort/leas
         c.unref();
         process.exit(0);
       `;
-      const nodeRunner = new SupervisedGitProcessRunner({ gitExecutable: process.execPath });
+      const nodeRunner = createTestNodeJobRunner();
       const res = await nodeRunner.execSupervised({
         args: ["-e", rootScript],
         cwd: scratch,
@@ -3274,4 +3225,416 @@ test("REAUDIT3-F02-03: Git attribution resolves relative --git-dir after -C, rel
   );
   assert.equal(escapedAnalysis.parseReliable, true);
   assert.equal(escapedAnalysis.resolvedWorkTreePath?.toLowerCase(), "d:\\other-repo");
+});
+
+test("REAUDIT4-F01-01: Forged plain-object receipts, matching SHA-256/taskId/fencingToken, lockfile tampering, and process restart fail closed — preserving Assets/Scripts/HumanNotes.cs inside Assets/Scripts/**", async () => {
+  const sandbox = createIsolatedGitSandbox();
+  try {
+    const rt = createTransactionalSafetyRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/**"]
+    });
+    const lm = new ResourceLeaseManager(rt.db, rt.repos);
+    const mgr = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+    );
+    const lease = await lm.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-forged", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-forged"
+    });
+    const slot = {
+      projectId: PROJECT_ID,
+      featureRecordId: FEATURE_ID,
+      gitBranch: "feat/safety-repair",
+      slotId: "slot-1",
+      lease: toLeaseClaimToken(lease)
+    };
+    await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-forged" });
+
+    // Critical regression scenario: operator creates Assets/Scripts/HumanNotes.cs while wildcard task is running!
+    const humanRel = "Assets/Scripts/HumanNotes.cs";
+    const humanBytes = Buffer.from("// IMPORTANT OPERATOR NOTES — DO NOT DELETE\n", "utf8");
+    const humanAbs = join(sandbox.slot1Path, humanRel);
+    writeFileSync(humanAbs, humanBytes);
+    const humanSha = sha256Buffer(humanBytes);
+
+    const lockPath = join(sandbox.worktreesRoot, ".locks", "slot-1.lock.json");
+    const lockBeforeForged = readFileSync(lockPath, "utf8");
+
+    // 1-7. Worker hashes HumanNotes.cs and attempts EVERY forged receipt variant (control_plane_tool, worker_artifact_receipt, matching SHA-256/taskId/attemptId/fencingToken, custom issuedBy) -> ALL REJECTED!
+    for (const source of ["control_plane_tool", "worker_artifact_receipt"]) {
+      for (const issuedBy of ["control-plane-fs-tool", "FixedWorktreeManager:slot-1", "worker-1"]) {
+        await assert.rejects(
+          () =>
+            mgr.recordVerifiedTaskOwnedPaths({
+              slot,
+              paths: [humanRel],
+              receipt: {
+                receiptId: `forged-${source}-${issuedBy}`,
+                source,
+                issuedBy,
+                taskId: slot.lease.taskId,
+                attemptId: slot.lease.attemptId,
+                fencingToken: slot.lease.fencingToken,
+                fileDigests: { [humanRel]: humanSha }
+              }
+            }),
+          (err) => err instanceof WorktreeError && err.code === "WT_ROLLBACK_PROVENANCE_UNCERTAIN",
+          `Forged plain-object receipt (source=${source}, issuedBy=${issuedBy}) MUST be rejected!`
+        );
+      }
+    }
+    // Lockfile MUST remain completely unmodified by forged receipt attempts!
+    assert.equal(readFileSync(lockPath, "utf8"), lockBeforeForged, "Forged receipts MUST NOT modify slot lockfile!");
+
+    // 8. Even calling createControlPlaneTaskOwnedFile on existing HumanNotes.cs MUST refuse via O_EXCL (never overwrites or claims existing operator file)!
+    await assert.rejects(
+      () => mgr.createControlPlaneTaskOwnedFile({ slot, repoRelativePath: humanRel, content: "// hijacked" }),
+      (err) => err instanceof WorktreeError && err.code === "WT_RESTORE_CONFLICT"
+    );
+    assert.deepEqual(readFileSync(humanAbs), humanBytes, "Existing operator file MUST remain untouched!");
+
+    // 9. Direct on-disk lockfile tampering injecting a fake VerifiedTaskOwnedFileRecord with valid live SHA-256 & forged ownershipMac -> rollback MUST reject & preserve HumanNotes.cs!
+    const tamperedLock = JSON.parse(readFileSync(lockPath, "utf8"));
+    tamperedLock.recordedTaskOwnedFiles = [
+      {
+        repoRelativePath: humanRel,
+        sha256: humanSha,
+        byteLength: humanBytes.length,
+        dev: 0,
+        ino: 0,
+        mtimeMs: Date.now(),
+        recordedAtMs: Date.now(),
+        provenanceSource: "control_plane_exclusive_create",
+        receiptId: "cp-excl-forged-on-disk",
+        issuedBy: "FixedWorktreeManager:slot-1",
+        ownershipMac: "f".repeat(64)
+      }
+    ];
+    writeFileSync(lockPath, JSON.stringify(tamperedLock, null, 2), "utf8");
+
+    const rbBlocked = await mgr.rollbackFailedTaskUnderFencedLease({
+      slot,
+      specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+      taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+      actor: "w-forged", confirmNoUserChanges: true
+    });
+    assert.equal(rbBlocked.status, "recovery_blocked", "Rollback MUST fail closed on tampered/unauthenticated ownership!");
+    assert.equal(rbBlocked.errorCode, "WT_ROLLBACK_PROVENANCE_UNCERTAIN");
+    assert.equal(rbBlocked.leasesReleased, false);
+    assert.equal(rbBlocked.leasesBlockedForRecovery, true);
+    assert.deepEqual(readFileSync(humanAbs), humanBytes, "HumanNotes.cs MUST NOT be deleted after ownership failure!");
+    rmSync(humanAbs);
+
+    // 10. Process restart / new FixedWorktreeManager instance without ephemeral HMAC key fails closed on wildcard file,
+    //     while legitimate same-instance Control-Plane exclusive creation succeeds and rolls back losslessly!
+    const rt2 = createTransactionalSafetyRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/**"]
+    });
+    const lm2 = new ResourceLeaseManager(rt2.db, rt2.repos);
+    const mgr2a = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rt2.db, repos: rt2.repos, leaseManager: lm2, leaseGuard: lm2, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+    );
+    const lease2 = await lm2.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-auth", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-auth"
+    });
+    const slot2 = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease2) };
+    await mgr2a.prepareTaskOnFeatureBranch({ slot: slot2, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-auth" });
+
+    const createdRel = "Assets/Scripts/AuthGen.cs";
+    const createdRec = await mgr2a.createControlPlaneTaskOwnedFile({
+      slot: slot2,
+      repoRelativePath: createdRel,
+      content: "// genuine Control-Plane created file\n"
+    });
+    assert.equal(createdRec.provenanceSource, "control_plane_exclusive_create");
+    assert.match(createdRec.ownershipMac, /^[a-f0-9]{64}$/);
+
+    // Simulated restart: a fresh manager instance lacks mgr2a's private in-memory HMAC key -> fails closed!
+    const mgr2Restarted = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rt2.db, repos: rt2.repos, leaseManager: lm2, leaseGuard: lm2, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+    );
+    const restartRes = await mgr2Restarted.rollbackFailedTaskUnderFencedLease({
+      slot: slot2,
+      specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+      taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+      actor: "w-restart", confirmNoUserChanges: true
+    });
+    assert.equal(restartRes.status, "recovery_blocked", "Fresh manager without private HMAC key MUST fail closed!");
+    assert.equal(restartRes.errorCode, "WT_ROLLBACK_PROVENANCE_UNCERTAIN");
+    assert.equal(existsSync(join(sandbox.slot1Path, createdRel)), true);
+
+    // Same authoritative Control-Plane manager (with a fresh lease/prepare) rolls back its exclusively created file cleanly!
+    rmSync(join(sandbox.slot1Path, createdRel));
+    const rt3 = createTransactionalSafetyRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/**"]
+    });
+    const lm3 = new ResourceLeaseManager(rt3.db, rt3.repos);
+    const mgr3 = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rt3.db, repos: rt3.repos, leaseManager: lm3, leaseGuard: lm3, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: IDLE_GIT_DETECTOR }
+    );
+    const lease3 = await lm3.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-ok", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-ok"
+    });
+    const slot3 = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease3) };
+    await mgr3.prepareTaskOnFeatureBranch({ slot: slot3, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-ok" });
+    await mgr3.createControlPlaneTaskOwnedFile({ slot: slot3, repoRelativePath: createdRel, content: "// genuine ok\n" });
+    const okRes = await mgr3.rollbackFailedTaskUnderFencedLease({
+      slot: slot3,
+      specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+      taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+      actor: "w-ok", confirmNoUserChanges: true
+    });
+    assert.equal(okRes.status, "rolled_back_clean");
+    assert.equal(okRes.archivedUntrackedCount, 1);
+    assert.equal(existsSync(join(sandbox.slot1Path, createdRel)), false);
+  } finally {
+    sandbox.cleanup();
+  }
+});
+
+test("REAUDIT4-F02-01: Primary-repository Git commands (-C <repoRoot> gc/fetch/pack-refs/branch/worktree prune) and sibling worktrees sharing $GIT_COMMON_DIR are NEVER classified as disjoint, and rollback fails closed", async () => {
+  const sandbox = createIsolatedGitSandbox();
+  const otherRepoDir = mkdtempSync(join(tmpdir(), "gf-p4t04-disjoint-repo-"));
+  const slot2Path = join(sandbox.worktreesRoot, "slot-2");
+  try {
+    // Create a second linked worktree (slot-2) sharing the same $GIT_COMMON_DIR and an unrelated separate repo!
+    runGit(sandbox.repoRoot, ["worktree", "add", "-b", "feat/other-slot", slot2Path, "main"]);
+    runGit(otherRepoDir, ["init", "-b", "main"]);
+    runGit(otherRepoDir, ["config", "user.name", "Test"]);
+    runGit(otherRepoDir, ["config", "user.email", "test@example.com"]);
+    writeFileSync(join(otherRepoDir, "README.md"), "# unrelated\n", "utf8");
+    runGit(otherRepoDir, ["add", "."]);
+    runGit(otherRepoDir, ["commit", "-m", "init"]);
+
+    // 1. ALL primary-repo commands targeting `<repoRoot>` (and subdirectory `<repoRoot>/Assets`) MUST NOT return `{ probeReliable: true, activeProcesses: [] }`!
+    const sharedMetadataCommands = [
+      `"git.exe" -C "${sandbox.repoRoot}" gc`,
+      `"git.exe" -C "${sandbox.repoRoot}" fetch`,
+      `"git.exe" -C "${sandbox.repoRoot}" pack-refs --all`,
+      `"git.exe" -C "${sandbox.repoRoot}" branch -a`,
+      `"git.exe" -C "${sandbox.repoRoot}" worktree prune`,
+      `"git.exe" -C "${join(sandbox.repoRoot, "Assets")}" fetch`,
+      `"git.exe" -C "${slot2Path}" gc`
+    ];
+    for (const cmd of sharedMetadataCommands) {
+      const detector = new WindowsGitProcessDetector({
+        platform: "win32",
+        listGitProcesses: async () => [{ pid: 9401, name: "git.exe", commandLine: cmd }]
+      });
+      const probe = await detector.findActiveGitProcesses(sandbox.slot1Path);
+      const falselyDisjoint = probe.probeReliable === true && probe.activeProcesses.length === 0;
+      assert.equal(falselyDisjoint, false, `Shared-metadata command ${cmd} MUST NEVER be dismissed as disjoint!`);
+      assert.equal(probe.probeReliable, false);
+      assert.equal(probe.activeProcesses.length, 1);
+    }
+
+    // 2. End-to-end rollback caller fails CLOSED (keeps protected lease recovery_blocked) when `git.exe -C <repoRoot> gc` is active!
+    const rt = createTransactionalSafetyRuntime({
+      initialTaskState: "Failed",
+      taskScope: ["Assets/Scripts/Player.cs"]
+    });
+    const lm = new ResourceLeaseManager(rt.db, rt.repos);
+    const primaryGcDetector = new WindowsGitProcessDetector({
+      platform: "win32",
+      listGitProcesses: async () => [
+        { pid: 9402, name: "git.exe", commandLine: `"git.exe" -C "${sandbox.repoRoot}" gc` }
+      ]
+    });
+    const mgr = new FixedWorktreeManager(
+      { repoRoot: sandbox.repoRoot, worktreesRoot: sandbox.worktreesRoot, baseBranch: "main", slotId: "slot-1" },
+      { db: rt.db, repos: rt.repos, leaseManager: lm, leaseGuard: lm, git: new ChildProcessGitRunner(), supervisedGit: new SupervisedGitProcessRunner(), unityDetector: IDLE_UNITY_DETECTOR, gitProcessDetector: primaryGcDetector }
+    );
+    const lease = await lm.acquireSlotLease({
+      projectId: PROJECT_ID, slotId: "slot-1", holderId: "w-gc", taskId: TASK1_ID, attemptId: ATTEMPT1_ID, ttlMs: 60_000, actor: "w-gc"
+    });
+    const slot = { projectId: PROJECT_ID, featureRecordId: FEATURE_ID, gitBranch: "feat/safety-repair", slotId: "slot-1", lease: toLeaseClaimToken(lease) };
+    await mgr.prepareTaskOnFeatureBranch({ slot, featureId: "safety-repair", taskRunId: RUN1_ID, actor: "w-gc" });
+    writeFileSync(join(sandbox.slot1Path, "Assets", "Scripts", "Player.cs"), "// dirty\n", "utf8");
+    const rbRes = await mgr.rollbackFailedTaskUnderFencedLease({
+      slot,
+      specRevisionId: REV1_ID, expectedSpecRevision: "rev-0001", expectedSnapshotHash: SNAP_HASH,
+      taskId: TASK1_ID, taskKey: "T01", attemptId: ATTEMPT1_ID, beforeTaskRef: sandbox.beforeRef,
+      actor: "w-gc", confirmNoUserChanges: true
+    });
+    assert.equal(rbRes.status, "recovery_blocked");
+    assert.equal(rbRes.errorCode, "WT_GIT_PROBE_UNCERTAIN");
+    assert.equal(rbRes.leasesReleased, false);
+    assert.equal(rbRes.leasesBlockedForRecovery, true);
+    runGit(sandbox.slot1Path, ["checkout", "--", "Assets/Scripts/Player.cs"]);
+
+    // 3. Proven-disjoint Git process in a genuinely separate repository passes cleanly!
+    const disjointDetector = new WindowsGitProcessDetector({
+      platform: "win32",
+      listGitProcesses: async () => [
+        { pid: 9403, name: "git.exe", commandLine: `"git.exe" -C "${otherRepoDir}" status` }
+      ]
+    });
+    const disjointProbe = await disjointDetector.findActiveGitProcesses(sandbox.slot1Path);
+    assert.equal(disjointProbe.probeReliable, true);
+    assert.equal(disjointProbe.activeProcesses.length, 0);
+  } finally {
+    sandbox.cleanup();
+    rmSync(otherRepoDir, { recursive: true, force: true });
+  }
+});
+
+test("REAUDIT4-F02-02: Production runner & Job Host reject cmd.exe, arbitrary renamed git.exe, and public bypass flags while allowing trusted PATH git.exe", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "gf-p4t04-allowlist-"));
+  try {
+    // 1. Public exports MUST NOT expose unrestricted Job host or test harness!
+    const publicExports = await import("../dist/index.js");
+    assert.equal("executeInWindowsJobObject" in publicExports, false);
+    assert.equal("executeInWindowsJobObjectForTest" in publicExports, false);
+    assert.equal("WIN32_JOB_HOST_PS_SCRIPT" in publicExports, false);
+
+    // 2. Production SupervisedGitProcessRunner rejects cmd.exe (passing gitExecutable MUST NOT bypass allowlist!)
+    const cmdRunner = new SupervisedGitProcessRunner({ gitExecutable: "cmd.exe" });
+    const cmdRes = await cmdRunner.execSupervised({
+      args: ["/c", "echo pwned"],
+      cwd: scratch,
+      timeoutMs: 5_000
+    });
+    assert.equal(cmdRes.outcome, "spawn_error");
+    assert.equal(cmdRes.uncertain, true);
+    assert.match(cmdRes.reason, /executable_not_allowed/i);
+
+    // 3. Arbitrary renamed binary copied to `<scratch>/fake/git.exe` MUST be rejected!
+    const fakeDir = join(scratch, "fake");
+    mkdirSync(fakeDir, { recursive: true });
+    const fakeGitExe = join(fakeDir, "git.exe");
+    copyFileSync(process.execPath, fakeGitExe);
+    const fakeCheck = resolveApprovedGitExecutablePath(fakeGitExe);
+    assert.equal(fakeCheck.ok, false, "Renamed binary merely named git.exe MUST be rejected!");
+
+    const fakeRunner = new SupervisedGitProcessRunner({ gitExecutable: fakeGitExe });
+    const fakeRes = await fakeRunner.execSupervised({
+      args: ["-e", "process.exit(0)"],
+      cwd: scratch,
+      timeoutMs: 5_000
+    });
+    assert.equal(fakeRes.outcome, "spawn_error");
+    assert.match(fakeRes.reason, /executable_not_allowed/i);
+
+    // 4. Attempting to smuggle `_testOnlyAllowNonGitExecutable: true` onto public executeGitInWindowsJobObject has ZERO effect!
+    const smuggledRes = await executeGitInWindowsJobObject({
+      executable: "cmd.exe",
+      args: ["/c", "echo nope"],
+      cwd: scratch,
+      env: process.env,
+      timeoutMs: 5_000,
+      killVerifyTimeoutMs: 2_000,
+      leaseCheckIntervalMs: 100,
+      .../** @type {any} */ ({ _testOnlyAllowNonGitExecutable: true })
+    });
+    assert.equal(smuggledRes.ok, false);
+    assert.equal(smuggledRes.stage, "executable_not_allowed");
+
+    // 5. Trusted PATH git executable still resolves and runs cleanly inside real Windows Kernel Job Object!
+    const trustedCheck = resolveApprovedGitExecutablePath("git");
+    assert.equal(trustedCheck.ok, true);
+    const gitRunner = new SupervisedGitProcessRunner();
+    const okRes = await gitRunner.execSupervised({
+      args: ["--version"],
+      cwd: scratch,
+      timeoutMs: 10_000
+    });
+    assert.equal(okRes.outcome, "completed");
+    assert.equal(okRes.kernelContainmentUsed, true);
+    assert.match(okRes.stdout, /git version/i);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("REAUDIT4-F02-03: Pre-aborted signal short-circuits without spawning PowerShell, Windows double-backslash quoting, trailing --config-env, CLI --git-dir precedence, and safe resumeGate teardown", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "gf-p4t04-re4-p2-"));
+  try {
+    // E2: Pre-aborted AbortSignal passed directly to executeGitInWindowsJobObject short-circuits immediately (zero PowerShell spawn!)
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const t0 = Date.now();
+    const preAbortRes = await executeGitInWindowsJobObject({
+      executable: "git",
+      args: ["--version"],
+      cwd: scratch,
+      env: process.env,
+      timeoutMs: 10_000,
+      killVerifyTimeoutMs: 2_000,
+      leaseCheckIntervalMs: 100,
+      abortSignal: preAborted.signal
+    });
+    assert.equal(preAbortRes.ok, false);
+    assert.equal(preAbortRes.stage, "aborted_before_spawn");
+    assert.equal(preAbortRes.interruptReason, "aborted");
+    assert.equal(preAbortRes.resumed, false);
+    assert.ok(Date.now() - t0 < 500, "Pre-aborted signal MUST short-circuit without spawning PowerShell!");
+
+    // E3: Windows consecutive backslashes before quote (`"D:\other-repo\\"`) parse accurately per CommandLineToArgvW!
+    const dblSlashDisjoint = analyzeGitCommandWorktreeAttribution(
+      `"git.exe" -C "D:\\other-repo\\\\" status`
+    );
+    assert.equal(dblSlashDisjoint.parseReliable, true);
+    assert.equal(dblSlashDisjoint.resolvedWorkTreePath?.toLowerCase(), "d:\\other-repo");
+
+    const dblSlashConflictDetector = new WindowsGitProcessDetector({
+      platform: "win32",
+      listGitProcesses: async () => [
+        { pid: 9501, name: "git.exe", commandLine: `"git.exe" -C "D:\\worktrees\\slot-1\\\\" status` }
+      ]
+    });
+    const dblSlashProbe = await dblSlashConflictDetector.findActiveGitProcesses("D:\\worktrees\\slot-1");
+    assert.equal(dblSlashProbe.activeProcesses.length, 1);
+
+    // E4: Trailing `--config-env` without argument fails closed (`parseReliable: false`)!
+    const trailingCfgEnv = analyzeGitCommandWorktreeAttribution(`"git.exe" -C D:\\other --config-env`);
+    assert.equal(trailingCfgEnv.parseReliable, false);
+    assert.equal(trailingCfgEnv.hasUnresolvedTarget, true);
+
+    // E5: CLI `--git-dir` takes precedence over env `GIT_DIR` for resolving relative `-c core.worktree=..`,
+    //     while env `GIT_DIR` targeting the protected slot STILL triggers conflict detection!
+    const cliPrecedence = analyzeGitCommandWorktreeAttribution(
+      `"git.exe" --git-dir=D:\\worktrees\\slot-1\\.git -c core.worktree=.. status`,
+      { GIT_DIR: "D:\\unrelated\\.git" }
+    );
+    assert.equal(cliPrecedence.parseReliable, true);
+    assert.equal(cliPrecedence.resolvedWorkTreePath?.toLowerCase(), "d:\\worktrees\\slot-1");
+
+    const envStillChecked = analyzeGitCommandWorktreeAttribution(
+      `"git.exe" -C D:\\other --git-dir=D:\\other\\.git status`,
+      { GIT_DIR: "D:\\worktrees\\slot-1\\.git" }
+    );
+    assert.ok(
+      envStillChecked.explicitGitDirPaths.some((p) => p.toLowerCase() === "d:\\worktrees\\slot-1\\.git"),
+      "Env GIT_DIR MUST still be recorded in explicitGitDirPaths to prevent false negatives!"
+    );
+
+    // E1: Rapid TERMINATE + EOF before RESUME cleanly finishes with structured result (zero ObjectDisposedException crash!)
+    const sentinel = join(scratch, "e1-gate.txt");
+    const gateRes = await executeInWindowsJobObjectForTest({
+      executable: process.execPath,
+      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "RAN")`],
+      cwd: scratch,
+      env: process.env,
+      timeoutMs: 15_000,
+      killVerifyTimeoutMs: 5_000,
+      leaseCheckIntervalMs: 100,
+      allowNonGitExecutableInTest: true,
+      beforeResumeHookInTest: async ({ sendRawControlLine, closeStdin }) => {
+        sendRawControlLine("TERMINATE");
+        closeStdin();
+        await new Promise((r) => setTimeout(r, 150));
+      }
+    });
+    assert.equal(gateRes.resumed, false);
+    assert.equal(gateRes.jobEmptyConfirmed, true);
+    assert.equal(existsSync(sentinel), false);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });

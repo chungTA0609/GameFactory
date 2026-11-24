@@ -1,5 +1,7 @@
 export {
+  SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY,
   WorkflowError,
+  type SourceBaselineActorAuthBoundary,
   type WorkflowErrorCode,
   type WorkflowErrorDetails
 } from "./errors.js";
@@ -67,3 +69,35 @@ export {
   type SpecRevisionInspection,
   type SpecRevisionInvalidationSummary
 } from "./spec-governance.js";
+
+export {
+  createGitSourceBaselineInspector,
+  evaluateActiveRevisionSourceBaseline,
+  evaluateEffectiveSourceLineage,
+  findGitAncestryDescendants,
+  isExecutableSourceBaselineVerdict,
+  isSourceLineageCurrentlyValid,
+  SOURCE_BASELINE_VERDICTS,
+  SourceBaselineVerificationService,
+  type DiagnoseRevisionBaselineInput,
+  type DiagnoseRevisionBaselineResult,
+  type EffectiveSourceLineageReasonCode,
+  type EffectiveSourceLineageResult,
+  type EvaluateActiveRevisionSourceBaselineInput,
+  type EvaluateEffectiveSourceLineageInput,
+  type FindGitAncestryDescendantsInput,
+  type GitAncestryCandidate,
+  type GitCommitIdentity,
+  type LineageAttemptSnapshot,
+  type LineageEvaluationTarget,
+  type LineageTaskSnapshot,
+  type QuarantineActiveBaselineInput,
+  type QuarantineActiveBaselineResult,
+  type QuarantineCancellationStatus,
+  type SourceBaselineGitInspector,
+  type SourceBaselineVerdict,
+  type SourceBaselineVerificationResult,
+  type SourceBaselineVerificationServiceDeps,
+  type VerifyBaselineProposalInput,
+  type VerifyBaselineProposalResult
+} from "./source-baseline.js";

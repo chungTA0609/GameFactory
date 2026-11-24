@@ -1,5 +1,6 @@
 import { ArtifactsReleaseRepository } from "./artifacts-release.js";
 import { ProjectFeatureRepository } from "./projects.js";
+import { SourceBaselineRepository } from "./source-baselines.js";
 import { SpecRevisionRepository } from "./spec-revisions.js";
 import { TaskPersistenceRepository } from "./tasks.js";
 import { AuditUsageLeaseRepository } from "./telemetry-leases.js";
@@ -67,6 +68,25 @@ export { TaskPersistenceRepository } from "./tasks.js";
 
 export { AuditUsageLeaseRepository } from "./telemetry-leases.js";
 export { ArtifactsReleaseRepository } from "./artifacts-release.js";
+export {
+  isMissingBaselineSchemaError,
+  SOURCE_BASELINE_AUDIT_EVENT_TYPES,
+  SOURCE_BASELINE_VERIFICATION_METHODS,
+  SourceBaselineRepository,
+  SPEC_REVISION_SOURCE_BASELINES_TABLE,
+  type BaselineQuarantineEventRecord,
+  type MissingSourceBaselineRevisionSummary,
+  type QuarantineSourceBaselineInput,
+  type QuarantineSourceBaselineResult,
+  type RecordRejectedBaselineProposalInput,
+  type RecordRejectedBaselineProposalResult,
+  type RecordVerifiedSourceBaselineInput,
+  type RecordVerifiedSourceBaselineResult,
+  type RejectedBaselineProposalRecord,
+  type SourceBaselineVerificationMethod,
+  type SpecRevisionApprovalStatusSummary,
+  type VerifiedSourceBaselineRecord
+} from "./source-baselines.js";
 
 export type {
   AcquireLeaseInput,
@@ -119,6 +139,7 @@ export type {
 export interface FactoryRepositories {
   readonly projects: ProjectFeatureRepository;
   readonly specRevisions: SpecRevisionRepository;
+  readonly sourceBaselines: SourceBaselineRepository;
   readonly tasks: TaskPersistenceRepository;
   readonly telemetryLeases: AuditUsageLeaseRepository;
   readonly artifactsRelease: ArtifactsReleaseRepository;
@@ -128,6 +149,7 @@ export function createFactoryRepositories(db: TransactionalDatabase): FactoryRep
   return {
     projects: new ProjectFeatureRepository(db),
     specRevisions: new SpecRevisionRepository(db),
+    sourceBaselines: new SourceBaselineRepository(db),
     tasks: new TaskPersistenceRepository(db),
     telemetryLeases: new AuditUsageLeaseRepository(db),
     artifactsRelease: new ArtifactsReleaseRepository(db)

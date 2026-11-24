@@ -166,6 +166,13 @@ export interface DispatchExecutedResult {
   readonly claim: ScheduledTaskClaim;
   readonly outcome: DispatchedHandlerOutcome;
   readonly leaseReleased: boolean;
+  readonly leaseQuarantineConfirmed?: boolean;
+  readonly leaseDispositions?: readonly {
+    readonly leaseId: string;
+    readonly observedStatus: string;
+    readonly confirmedQuarantined: boolean;
+    readonly detail: string;
+  }[];
   readonly humanReviewCompleted: false;
 }
 
@@ -177,6 +184,7 @@ export interface DispatchBlockedResult {
   readonly claim: ScheduledTaskClaim;
   readonly finalTaskState: TaskState | null;
   readonly finalTaskStateConfirmed?: boolean;
+  readonly taskTransitionAttempted?: boolean;
   readonly leaseQuarantineConfirmed?: boolean;
   readonly leaseDispositions?: readonly {
     readonly leaseId: string;
