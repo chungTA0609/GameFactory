@@ -418,6 +418,8 @@ export interface RecordReworkReviewAndAttemptInput {
    * avoiding a redundant Tier 5 re-lock after Tier 6 reads/locks (P4-T02).
    */
   readonly taskAlreadyLockedInTx?: boolean;
+  /** Optional additive fields merged into the `review.rework_attempt_created` audit payload. */
+  readonly auditPayloadExtra?: Readonly<Record<string, unknown>>;
 }
 
 export interface ReworkPersistenceResult {

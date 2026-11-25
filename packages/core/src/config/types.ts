@@ -78,8 +78,16 @@ export interface UnityConfig {
   readonly dotnetExecutablePath: string | undefined;
 }
 
+export const DATABASE_ROLE_PROFILES = ["runtime", "migrator", "readonly"] as const;
+export type DatabaseRoleProfile = (typeof DATABASE_ROLE_PROFILES)[number];
+
 export interface DatabaseConfig {
+  /** Runtime DML connection URL SecretRef (`factory_runtime` least-privilege role). */
   readonly urlSecretRef: SecretRef | undefined;
+  /** Optional dedicated schema-migration connection URL SecretRef (`factory_migrator` role; used only by `db migrate`). */
+  readonly migrationUrlSecretRef: SecretRef | undefined;
+  /** Optional dedicated read-only connection URL SecretRef (`factory_readonly` role; used by read-only CLI queries). */
+  readonly readOnlyUrlSecretRef: SecretRef | undefined;
   readonly host: string | undefined;
   readonly port: number | undefined;
   readonly database: string | undefined;
@@ -87,6 +95,13 @@ export interface DatabaseConfig {
   readonly passwordSecretRef: SecretRef | undefined;
   readonly sslMode: "disable" | "prefer" | "require" | undefined;
   readonly poolMax: number | undefined;
+  /**
+   * When true (recommended for staging/production per DB-HARDEN-01):
+   * - Requires separate distinct SecretRefs for migrator, runtime, and readonly profiles (forbids legacy single-role fallback).
+   * - Enforces least-privilege role checks in `factory doctor`.
+   * Default: false (preserves backward-compatible local dev single-URL configs).
+   */
+  readonly requireLeastPrivilegeRole: boolean;
 }
 
 export interface LlmHandlerBudgetConfig {
@@ -142,6 +157,8 @@ export interface AntigravityProviderConfig {
   readonly modelCooldownSeconds: number | undefined;
   readonly modelMaxRetries: number | undefined;
   readonly agyBinary: string | undefined;
+  /** Optional binding wall-clock execution limit for Antigravity MCP tool calls (ms; UNRES-01 Option B). */
+  readonly toolTimeoutMs: number | undefined;
   readonly authTokenSecretRef: SecretRef | undefined;
   readonly promptCaching: boolean;
 }
@@ -216,8 +233,121 @@ export interface AndroidSigningConfig {
   readonly keytoolPath: string | undefined;
 }
 
+export const APPROVAL_ACTIONS = ["release_approval", "publish_approval"] as const;
+export type ApprovalAction = (typeof APPROVAL_ACTIONS)[number];
+
+export const SIGNED_APPROVER_ALGORITHMS = [
+  "ed25519",
+  "ecdsa-p256",
+  "ecdsa-p384",
+  "rsa-pss-sha256"
+] as const;
+export type SignedApproverAlgorithm = (typeof SIGNED_APPROVER_ALGORITHMS)[number];
+
+export const OIDC_JWT_ALGORITHMS = [
+  "RS256",
+  "RS384",
+  "RS512",
+  "PS256",
+  "PS384",
+  "PS512",
+  "ES256",
+  "ES384",
+  "ES512",
+  "EdDSA"
+] as const;
+export type OidcJwtAlgorithm = (typeof OIDC_JWT_ALGORITHMS)[number];
+
+export interface TrustedHumanApproverConfig {
+  readonly actor: string;
+  readonly enabled: boolean;
+  readonly revoked: boolean;
+  readonly allowedActions: readonly ApprovalAction[];
+  readonly allowedChannels: readonly string[];
+  readonly allowedStoreTargets: readonly string[];
+}
+
+export interface SignedApproverKeyConfig {
+  readonly keyId: string;
+  readonly actor: string;
+  readonly algorithm: SignedApproverAlgorithm;
+  readonly publicKeyPath: string | undefined;
+  readonly publicKeyPem: string | undefined;
+  readonly enabled: boolean;
+  readonly revoked: boolean;
+  readonly allowedActions: readonly ApprovalAction[];
+  readonly allowedChannels: readonly string[];
+  readonly allowedStoreTargets: readonly string[];
+}
+
+export interface OidcPinnedPublicKeyConfig {
+  readonly keyId: string;
+  readonly algorithm: OidcJwtAlgorithm | undefined;
+  readonly publicKeyPath: string | undefined;
+  readonly publicKeyPem: string | undefined;
+}
+
+export interface CiOidcIssuerPolicyConfig {
+  readonly id: string;
+  readonly issuer: string;
+  readonly audience: string;
+  readonly enabled: boolean;
+  readonly allowedAlgorithms: readonly OidcJwtAlgorithm[];
+  readonly jwksPath: string | undefined;
+  readonly jwksUri: string | undefined;
+  readonly publicKeys: readonly OidcPinnedPublicKeyConfig[];
+  readonly allowedWorkloadSubjects: readonly string[];
+  readonly allowedRepositories: readonly string[];
+  readonly allowedWorkflowRefs: readonly string[];
+  readonly allowedEnvironments: readonly string[];
+  readonly allowedRefs: readonly string[];
+  /** Claim supplying the human approver identity (must NEVER be "sub" — separates workload auth from human approval). */
+  readonly humanActorClaim: string;
+  readonly requiredClaims: Readonly<Record<string, readonly string[]>>;
+  readonly requireProtectedEnvironment: boolean;
+  readonly allowedActions: readonly ApprovalAction[];
+  readonly allowedChannels: readonly string[];
+  readonly allowedStoreTargets: readonly string[];
+  readonly maxClockSkewSeconds: number;
+  readonly maxTokenLifetimeSeconds: number;
+  readonly requireJti: boolean;
+}
+
+export interface ApprovalExpiryReplayPolicyConfig {
+  readonly maxSignedApprovalValiditySeconds: number;
+  readonly maxClockSkewSeconds: number;
+  readonly requireNonce: boolean;
+  readonly enforceReplayProtection: boolean;
+}
+
+export interface ApproverIdentityTrustConfig {
+  readonly trustedApprovers: readonly TrustedHumanApproverConfig[];
+  readonly signedApprovers: readonly SignedApproverKeyConfig[];
+  readonly revokedKeyIds: readonly string[];
+  readonly revokedPublicKeySha256s: readonly string[];
+  readonly ciOidcIssuers: readonly CiOidcIssuerPolicyConfig[];
+  readonly policy: ApprovalExpiryReplayPolicyConfig;
+}
+
+export const DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY: ApprovalExpiryReplayPolicyConfig = {
+  maxSignedApprovalValiditySeconds: 3600,
+  maxClockSkewSeconds: 60,
+  requireNonce: true,
+  enforceReplayProtection: true
+};
+
+export const DEFAULT_APPROVER_IDENTITY_TRUST_CONFIG: ApproverIdentityTrustConfig = {
+  trustedApprovers: [],
+  signedApprovers: [],
+  revokedKeyIds: [],
+  revokedPublicKeySha256s: [],
+  ciOidcIssuers: [],
+  policy: DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY
+};
+
 export interface SigningConfig {
   readonly android: AndroidSigningConfig;
+  readonly approverIdentity: ApproverIdentityTrustConfig;
 }
 
 export interface AssetRemotePolicyConfig {

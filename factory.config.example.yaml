@@ -49,9 +49,18 @@ unity:
 database:
   # Required for stage: control_plane_db (SecretRef only; never inline credentials)
   # Use either `urlSecretRef` OR discrete (`host`, `port`, `database`, `user`, `passwordSecretRef`).
+  # Runtime DML profile (`factory_runtime` — least-privilege DML only; zero DDL/DELETE/TRUNCATE):
   urlSecretRef: "env:FACTORY_DATABASE_URL"
+  # Dedicated schema-migration profile (`factory_migrator` — used EXCLUSIVELY by `factory db migrate`):
+  # Uncomment and provision via scripts/provision-postgres-roles.sql before staging/production activation.
+  # migrationUrlSecretRef: "env:FACTORY_DATABASE_MIGRATION_URL"
+  # Dedicated read-only query profile (`factory_readonly` — used by status, inspect, doctor, publish check):
+  # readOnlyUrlSecretRef: "env:FACTORY_DATABASE_READONLY_URL"
   sslMode: "prefer"
   poolMax: 5
+  # Set to true in staging/production (DB-HARDEN-01): requires distinct migrator/runtime/readonly
+  # SecretRefs (zero silent fallback) and enforces least-privilege PostgreSQL role checks in `factory doctor`.
+  requireLeastPrivilegeRole: false
 
 budgets:
   # Deterministic handlers ALWAYS consume 0 LLM tokens, 0 turns, and 0 compile retries.
@@ -125,6 +134,8 @@ providers:
     modelMaxRetries: 0
     # Optional explicit agy CLI executable override (AGY_BINARY)
     agyBinary: null
+    # Binding wall-clock execution limit for Antigravity MCP tool calls in ms (UNRES-01 Option B; default 150000)
+    toolTimeoutMs: 150000
     # Required only when bridgeTransport is "http" or "sse"
     bridgeEndpoint: null
     # Optional SecretRef when the bridge requires bearer/auth token
@@ -186,6 +197,95 @@ signing:
     apksignerPath: null
     jarsignerPath: null
     keytoolPath: null
+
+  # Verified Human Approver Identity Trust Policy (SEC-CLI-01 / REM-T01).
+  # Public keys and trust rules ONLY — NEVER put private keys, JWTs, or passwords here!
+  # Invalid verified credentials fail closed and NEVER silently fall back to trusted_local_cli_unauthenticated.
+  approverIdentity:
+    # Explicitly authorized human approvers (mandatory for verified_ci_oidc so CI workload identity
+    # alone can NEVER self-approve; also enforces action/channel/store scoping and revocation).
+    trustedApprovers: []
+    # Example entry (replace placeholders before production activation):
+    #   - actor: "<REPLACE_WITH_HUMAN_APPROVER_ID>"
+    #     enabled: true
+    #     revoked: false
+    #     allowedActions:
+    #       - "release_approval"
+    #       - "publish_approval"
+    #     allowedChannels:
+    #       - "internal-qa"
+    #       - "closed-beta"
+    #       - "production"
+    #     allowedStoreTargets:
+    #       - "internal_distribution"
+    #       - "google_play"
+
+    # Pinned human approver public keys for detached signed approval envelopes (`--signed-approval`):
+    # Supported algorithms: "ed25519" | "ecdsa-p256" | "ecdsa-p384" | "rsa-pss-sha256"
+    signedApprovers: []
+    # Example entry (public key file path OR inline publicKeyPem ONLY — private keys rejected fail-closed):
+    #   - keyId: "<REPLACE_WITH_APPROVER_KEY_ID>"
+    #     actor: "<REPLACE_WITH_HUMAN_APPROVER_ID>"
+    #     algorithm: "ed25519"
+    #     publicKeyPath: "<REPLACE_WITH_PUBLIC_KEY_PEM_PATH>"
+    #     enabled: true
+    #     revoked: false
+    #     allowedActions:
+    #       - "release_approval"
+    #       - "publish_approval"
+    #     allowedChannels:
+    #       - "closed-beta"
+    #       - "production"
+    #     allowedStoreTargets:
+    #       - "google_play"
+
+    # Explicit revocation lists (checked during approval verification AND signing/publish gates):
+    revokedKeyIds: []
+    revokedPublicKeySha256s: []
+
+    # Trusted CI OIDC issuers (`--oidc-token-env`). Workload authentication is strictly separated
+    # from human approval authorization (`humanActorClaim` must NEVER be "sub", and the extracted
+    # human actor MUST appear in `trustedApprovers` with matching action/channel/store permissions).
+    ciOidcIssuers: []
+    # Example entry (replace placeholders before CI OIDC activation):
+    #   - id: "github-actions"
+    #     issuer: "https://token.actions.githubusercontent.com"
+    #     audience: "<REPLACE_WITH_FACTORY_OIDC_AUDIENCE>"
+    #     enabled: true
+    #     allowedAlgorithms:
+    #       - "RS256"
+    #       - "ES256"
+    #     # Supply at least one trusted key source: jwksPath (pinned local JWKS), jwksUri (HTTPS), or publicKeys[].
+    #     jwksUri: "https://token.actions.githubusercontent.com/.well-known/jwks"
+    #     allowedWorkloadSubjects:
+    #       - "<REPLACE_WITH_AUTHORIZED_WORKLOAD_SUBJECT>"
+    #     allowedRepositories:
+    #       - "<REPLACE_WITH_ORG_SLASH_REPO>"
+    #     allowedWorkflowRefs:
+    #       - "<REPLACE_WITH_WORKFLOW_REF>"
+    #     allowedEnvironments:
+    #       - "production-release-approval"
+    #     allowedRefs:
+    #       - "refs/heads/main"
+    #     humanActorClaim: "actor"
+    #     requireProtectedEnvironment: true
+    #     requireJti: true
+    #     allowedActions:
+    #       - "release_approval"
+    #       - "publish_approval"
+    #     allowedChannels:
+    #       - "closed-beta"
+    #       - "production"
+    #     allowedStoreTargets:
+    #       - "google_play"
+    #     maxClockSkewSeconds: 60
+    #     maxTokenLifetimeSeconds: 900
+
+    policy:
+      maxSignedApprovalValiditySeconds: 3600
+      maxClockSkewSeconds: 60
+      requireNonce: true
+      enforceReplayProtection: true
 
 assets:
   # Authorized read-only root directories for `local_copy` assets (empty = fail-closed)

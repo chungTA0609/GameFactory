@@ -2,6 +2,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { FactoryConfig, MultiProjectEntryConfig } from "../config/types.js";
+import {
+  evaluateResourceAwareSchedulePlan,
+  type ResourceAwareScheduleDecision,
+  type ResourceAwareTaskCandidate
+} from "../cost/index.js";
 import type {
   FactoryRepositories,
   TransactionalDatabase
@@ -270,6 +275,89 @@ export class MultiProjectCoordinator {
       globalAvailableSlots,
       isolatedCacheVerified: this.#validation.valid,
       projects
+    };
+  }
+
+  /**
+   * P4-T13 Deterministic 0-LLM Multi-Project Candidate Planning wired directly to
+   * `evaluateResourceAwareSchedulePlan()`.
+   *
+   * Reads both `unity_editor` slot leases AND `feature_branch` holding leases (counting BOTH
+   * `active` and `recovery_blocked` leases against `globalMaxConcurrency`), enriches candidate
+   * slot worktree/Library paths from registered project descriptors, enforces `featureBranchKey`
+   * exclusivity and sticky-slot affinity, and returns a strictly planning-only decision.
+   *
+   * Authoritative PostgreSQL lease acquisition remains strictly inside `DagScheduler.scheduleNextTask()`.
+   */
+  public async planMultiProjectCandidateSchedule(
+    repos: FactoryRepositories,
+    candidates: readonly ResourceAwareTaskCandidate[]
+  ): Promise<{
+    readonly llmTokensUsedForScheduling: 0;
+    readonly planningOnly: true;
+    readonly authoritativeLeaseRequired: true;
+    readonly globalSnapshot: MultiProjectSchedulerStatusSnapshot;
+    readonly plan: ResourceAwareScheduleDecision;
+  }> {
+    const globalSnapshot = await this.inspectGlobalConcurrency(repos);
+    const holdingBranchLeases = await repos.telemetryLeases.listAllHoldingLeases("feature_branch");
+
+    const activeSlotKeys: string[] = [];
+    const recoveryBlockedSlotKeys: string[] = [];
+    for (const proj of globalSnapshot.projects) {
+      for (const slot of proj.slots) {
+        const scopedKey = `${proj.projectId}:${slot.descriptor.slotId}`;
+        if (slot.leaseStatus === "active") {
+          activeSlotKeys.push(scopedKey);
+        } else if (slot.leaseStatus === "recovery_blocked") {
+          recoveryBlockedSlotKeys.push(scopedKey);
+        }
+      }
+    }
+
+    const activeFeatureBranchKeys: string[] = [];
+    const recoveryBlockedFeatureBranchKeys: string[] = [];
+    for (const lease of holdingBranchLeases) {
+      const key = lease.resourceKey.trim();
+      if (lease.status === "recovery_blocked") {
+        recoveryBlockedFeatureBranchKeys.push(key);
+      } else if (lease.status === "active") {
+        activeFeatureBranchKeys.push(key);
+      }
+    }
+
+    const enrichedCandidates = candidates.map((candidate) => {
+      const slots = this.#slotsByProjectId.get(candidate.projectId);
+      const matchedSlot = slots?.find((s) => s.slotId === candidate.assignedSlotId);
+      return {
+        ...candidate,
+        featureBranchKey:
+          candidate.featureBranchKey ?? `${candidate.projectId}:${candidate.featureRecordId}`,
+        canonicalWorktreePath:
+          matchedSlot?.canonicalWorktreePath ?? candidate.canonicalWorktreePath,
+        canonicalUnityLibraryPath:
+          matchedSlot?.canonicalUnityLibraryPath ?? candidate.canonicalUnityLibraryPath
+      };
+    });
+
+    const plan = evaluateResourceAwareSchedulePlan({
+      globalMaxConcurrency: this.#globalMaxConcurrency,
+      availableLeaseSlots: globalSnapshot.globalAvailableSlots,
+      candidates: enrichedCandidates,
+      activeSlotKeys,
+      recoveryBlockedSlotKeys,
+      activeFeatureBranchKeys,
+      recoveryBlockedFeatureBranchKeys,
+      holdingSlotLeaseCount: globalSnapshot.totalHoldingLeases,
+      holdingBranchLeaseCount: holdingBranchLeases.length
+    });
+
+    return {
+      llmTokensUsedForScheduling: 0,
+      planningOnly: true,
+      authoritativeLeaseRequired: true,
+      globalSnapshot,
+      plan
     };
   }
 }

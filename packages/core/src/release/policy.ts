@@ -1,12 +1,17 @@
 import type {
+  ApprovalAction,
+  ApproverIdentityTrustConfig,
   EvaluatePublishingGateInput,
   EvaluateReleaseSigningGateInput,
   IdentityAssuranceLevel,
   PublishingGateDecision,
   ReleaseSigningGateDecision,
   ReleaseSigningPolicy,
-  SigningToolKind
+  SigningToolKind,
+  StorePublishTarget,
+  VerifiedApprovalAuditMetadata
 } from "./types.js";
+import type { ReleaseGateErrorCode } from "./errors.js";
 
 const FORBIDDEN_NON_HUMAN_ACTORS = new Set([
   "ai",
@@ -62,6 +67,118 @@ function isHumanActorName(actor: string): boolean {
 
 function isVerifiedIdentity(level: IdentityAssuranceLevel): boolean {
   return level === "verified_ci_oidc" || level === "verified_signed_approver";
+}
+
+function evaluatePersistedApprovalTrustPosture(params: {
+  readonly trust: ApproverIdentityTrustConfig | undefined;
+  readonly audit: VerifiedApprovalAuditMetadata | null | undefined;
+  readonly approvalId: string;
+  readonly actor: string;
+  readonly identityAssuranceLevel: IdentityAssuranceLevel;
+  readonly action: ApprovalAction;
+  readonly releaseChannel: string;
+  readonly storeTarget?: StorePublishTarget | undefined;
+}): { readonly errorCode: ReleaseGateErrorCode; readonly reason: string } | null {
+  const { trust, audit } = params;
+  if (trust === undefined) {
+    return null;
+  }
+
+  const actorLower = params.actor.trim().toLowerCase();
+  if (trust.trustedApprovers.length > 0) {
+    const matched = trust.trustedApprovers.find(
+      (entry) => entry.actor.trim().toLowerCase() === actorLower
+    );
+    if (matched === undefined && params.identityAssuranceLevel === "verified_ci_oidc") {
+      return {
+        errorCode: "REL_IDENTITY_NOT_AUTHORIZED",
+        reason: `Approval "${params.approvalId}" actor "${params.actor}" is not authorized in signing.approverIdentity.trustedApprovers.`
+      };
+    }
+    if (matched !== undefined) {
+      if (!matched.enabled || matched.revoked) {
+        return {
+          errorCode: "REL_IDENTITY_KEY_UNTRUSTED",
+          reason: `Approval "${params.approvalId}" approver "${matched.actor}" is currently disabled or revoked.`
+        };
+      }
+      if (!matched.allowedActions.includes(params.action)) {
+        return {
+          errorCode: "REL_IDENTITY_NOT_AUTHORIZED",
+          reason: `Approver "${matched.actor}" is not authorized for "${params.action}".`
+        };
+      }
+      if (
+        matched.allowedChannels.length > 0 &&
+        !matched.allowedChannels.includes(params.releaseChannel)
+      ) {
+        return {
+          errorCode: "REL_IDENTITY_NOT_AUTHORIZED",
+          reason: `Approver "${matched.actor}" is not authorized for release channel "${params.releaseChannel}".`
+        };
+      }
+      if (
+        params.storeTarget !== undefined &&
+        matched.allowedStoreTargets.length > 0 &&
+        !matched.allowedStoreTargets.includes(params.storeTarget)
+      ) {
+        return {
+          errorCode: "REL_IDENTITY_NOT_AUTHORIZED",
+          reason: `Approver "${matched.actor}" is not authorized for store target "${params.storeTarget}".`
+        };
+      }
+    }
+  }
+
+  if (audit !== undefined && audit !== null) {
+    if (
+      audit.identity_assurance_level !== params.identityAssuranceLevel ||
+      audit.action !== params.action ||
+      audit.verified_actor.trim() !== params.actor.trim() ||
+      audit.human_authorization_verified !== true
+    ) {
+      return {
+        errorCode: "REL_UNTRUSTED_APPROVER_IDENTITY",
+        reason: `Persisted identity verification audit metadata for approval "${params.approvalId}" disagrees with approval record identity or lacks human authorization confirmation.`
+      };
+    }
+    if (trust.revokedKeyIds.includes(audit.key_id)) {
+      return {
+        errorCode: "REL_IDENTITY_KEY_UNTRUSTED",
+        reason: `Approval "${params.approvalId}" was verified with key "${audit.key_id}", which has since been revoked.`
+      };
+    }
+    if (
+      trust.revokedPublicKeySha256s.some(
+        (fp) => fp.toLowerCase() === audit.public_key_sha256.toLowerCase()
+      )
+    ) {
+      return {
+        errorCode: "REL_IDENTITY_KEY_UNTRUSTED",
+        reason: `Approval "${params.approvalId}" was verified with a public key fingerprint that has since been revoked.`
+      };
+    }
+    if (params.identityAssuranceLevel === "verified_signed_approver") {
+      const signedKey = trust.signedApprovers.find((k) => k.keyId === audit.key_id);
+      if (signedKey !== undefined && (!signedKey.enabled || signedKey.revoked)) {
+        return {
+          errorCode: "REL_IDENTITY_KEY_UNTRUSTED",
+          reason: `Signed approver key "${signedKey.keyId}" for approval "${params.approvalId}" is disabled or revoked.`
+        };
+      }
+    }
+    if (params.identityAssuranceLevel === "verified_ci_oidc" && audit.oidc_issuer_id !== null) {
+      const oidcIssuer = trust.ciOidcIssuers.find((i) => i.id === audit.oidc_issuer_id);
+      if (oidcIssuer !== undefined && !oidcIssuer.enabled) {
+        return {
+          errorCode: "REL_IDENTITY_KEY_UNTRUSTED",
+          reason: `CI OIDC issuer "${oidcIssuer.id}" for approval "${params.approvalId}" is disabled.`
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 export function resolveRequiredSigningTool(
@@ -255,6 +372,26 @@ export function evaluateReleaseSigningGate(
     };
   }
 
+  const releaseTrustFailure = evaluatePersistedApprovalTrustPosture({
+    trust: input.approverIdentityTrust,
+    audit: input.releaseApprovalIdentityAudit,
+    approvalId: approval.id,
+    actor: approval.actor,
+    identityAssuranceLevel: approval.identityAssuranceLevel,
+    action: "release_approval",
+    releaseChannel: input.releaseChannel
+  });
+  if (releaseTrustFailure !== null) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: releaseTrustFailure.errorCode,
+      requiredSigningTool,
+      reason: releaseTrustFailure.reason,
+      publishAuthorized: false
+    };
+  }
+
   if (
     approval.projectId !== input.projectId ||
     approval.featureRecordId !== input.featureRecordId ||
@@ -352,6 +489,18 @@ export function evaluatePublishingGate(
 
   if (
     input.policy.requireVerifiedApproverIdentity &&
+    !isVerifiedIdentity(input.releaseApproval.identityAssuranceLevel)
+  ) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: "REL_UNTRUSTED_APPROVER_IDENTITY",
+      reason: `Underlying release approval "${input.releaseApproval.id}" used "${input.releaseApproval.identityAssuranceLevel}", which is insufficient for verified store publishing.`
+    };
+  }
+
+  if (
+    input.policy.requireVerifiedApproverIdentity &&
     !isVerifiedIdentity(pub.identityAssuranceLevel)
   ) {
     return {
@@ -359,6 +508,43 @@ export function evaluatePublishingGate(
       status: "BLOCKED",
       errorCode: "REL_UNTRUSTED_APPROVER_IDENTITY",
       reason: `Publish approval "${pub.id}" used "${pub.identityAssuranceLevel}", which is insufficient for verified store publishing.`
+    };
+  }
+
+  const releaseTrustFailure = evaluatePersistedApprovalTrustPosture({
+    trust: input.approverIdentityTrust,
+    audit: input.releaseApprovalIdentityAudit,
+    approvalId: input.releaseApproval.id,
+    actor: input.releaseApproval.actor,
+    identityAssuranceLevel: input.releaseApproval.identityAssuranceLevel,
+    action: "release_approval",
+    releaseChannel: input.releaseChannel
+  });
+  if (releaseTrustFailure !== null) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: releaseTrustFailure.errorCode,
+      reason: releaseTrustFailure.reason
+    };
+  }
+
+  const publishTrustFailure = evaluatePersistedApprovalTrustPosture({
+    trust: input.approverIdentityTrust,
+    audit: input.publishApprovalIdentityAudit,
+    approvalId: pub.id,
+    actor: pub.actor,
+    identityAssuranceLevel: pub.identityAssuranceLevel,
+    action: "publish_approval",
+    releaseChannel: input.releaseChannel,
+    storeTarget: input.storeTarget
+  });
+  if (publishTrustFailure !== null) {
+    return {
+      allowed: false,
+      status: "BLOCKED",
+      errorCode: publishTrustFailure.errorCode,
+      reason: publishTrustFailure.reason
     };
   }
 

@@ -8,15 +8,18 @@ import {
   EnvSecretStore,
   FactoryConfigError,
   formatSecretRef,
+  inspectDatabaseRolePosture,
   inspectMigrationStatus,
   loadFactoryConfig,
   RedactedSecret,
   redactSecretsFromText,
   RepositoryError,
   resolveConfiguredSecret,
+  resolveDatabaseProfileConnectionInfo,
   resolveDefaultMigrationsDir,
   SecretStoreRegistry,
   UnityBatchmodeCliHook,
+  type DatabaseRolePostureReport,
   type FactoryConfig,
   type LoadedFactoryConfig
 } from "@game-factory/core";
@@ -88,7 +91,8 @@ const MANDATORY_SCHEMA_MIGRATIONS = [
   "0005_artifacts_and_release_gates",
   "0006_scoped_leases_and_release_integrity",
   "0007_release_signing_chain_integrity",
-  "0008_restore_release_integrity_error_semantics"
+  "0008_restore_release_integrity_error_semantics",
+  "0009_spec_revision_source_baselines"
 ] as const;
 
 const MCP_SUPPORTED_PROTOCOL_VERSION = "2024-11-05";
@@ -2139,62 +2143,179 @@ async function probePostgres(input: {
   readonly secretStores: SecretStoreRegistry;
   readonly migrationsDir: string;
   readonly skipDb: boolean;
-}): Promise<DoctorCheckResult> {
+}): Promise<{
+  readonly postgresCheck: DoctorCheckResult;
+  readonly rolePostureCheck: DoctorCheckResult;
+}> {
+  const requireLeastPrivilegeRole = input.config?.database.requireLeastPrivilegeRole === true;
+
   if (input.skipDb) {
     return {
-      id: "postgres",
-      name: "PostgreSQL Control Plane DB",
-      required: true,
-      status: "NOT_VERIFIED",
-      executed: false,
-      exitCode: null,
-      errorCode: "DOC_DB_SKIPPED",
-      summary: "PostgreSQL check skipped via --skip-db (NOT_VERIFIED; never treated as PASS).",
-      remediation: "Re-run `factory doctor` without --skip-db once FACTORY_DATABASE_URL is configured."
+      postgresCheck: {
+        id: "postgres",
+        name: "PostgreSQL Control Plane DB",
+        required: true,
+        status: "NOT_VERIFIED",
+        executed: false,
+        exitCode: null,
+        errorCode: "DOC_DB_SKIPPED",
+        summary: "PostgreSQL check skipped via --skip-db (NOT_VERIFIED; never treated as PASS).",
+        remediation:
+          "Re-run `factory doctor` without --skip-db once FACTORY_DATABASE_URL is configured."
+      },
+      rolePostureCheck: {
+        id: "postgres_roles",
+        name: "PostgreSQL Least-Privilege Roles & Profiles",
+        required: requireLeastPrivilegeRole,
+        status: "NOT_VERIFIED",
+        executed: false,
+        exitCode: null,
+        errorCode: "DOC_DB_SKIPPED",
+        summary:
+          "PostgreSQL role privilege and profile check skipped via --skip-db (NOT_VERIFIED).",
+        remediation:
+          "Re-run `factory doctor` without --skip-db to inspect migrator/runtime/readonly roles."
+      }
     };
   }
 
   if (input.config === undefined) {
     return {
-      id: "postgres",
-      name: "PostgreSQL Control Plane DB",
-      required: true,
-      status: "BLOCKED",
-      executed: false,
-      exitCode: null,
-      errorCode: "DOC_DB_CONFIG_MISSING",
-      summary: "Cannot test PostgreSQL because Factory configuration failed to load.",
-      remediation: "Fix configuration and set FACTORY_DATABASE_URL (or discrete database credentials via SecretRef)."
+      postgresCheck: {
+        id: "postgres",
+        name: "PostgreSQL Control Plane DB",
+        required: true,
+        status: "BLOCKED",
+        executed: false,
+        exitCode: null,
+        errorCode: "DOC_DB_CONFIG_MISSING",
+        summary: "Cannot test PostgreSQL because Factory configuration failed to load.",
+        remediation:
+          "Fix configuration and set FACTORY_DATABASE_URL (or discrete database credentials via SecretRef)."
+      },
+      rolePostureCheck: {
+        id: "postgres_roles",
+        name: "PostgreSQL Least-Privilege Roles & Profiles",
+        required: false,
+        status: "BLOCKED",
+        executed: false,
+        exitCode: null,
+        errorCode: "DOC_DB_CONFIG_MISSING",
+        summary: "Cannot inspect PostgreSQL role profiles because Factory configuration failed to load.",
+        remediation:
+          "Fix configuration and configure separate migrator/runtime/readonly database profiles."
+      }
     };
   }
 
+  const dbCfg = input.config.database;
   const knownDbSecrets: (RedactedSecret | string)[] = [];
-  if (input.config.database.urlSecretRef !== undefined) {
-    const resolved = input.secretStores.resolve(
-      input.config.database.urlSecretRef,
-      "database.urlSecretRef",
-      "control_plane_db"
-    );
+  const collectKnownDbSecret = (
+    ref: typeof dbCfg.urlSecretRef,
+    configPath: string
+  ): RedactedSecret | undefined => {
+    if (ref === undefined) {
+      return undefined;
+    }
+    const resolved = input.secretStores.resolve(ref, configPath, "control_plane_db");
     if (resolved.secret !== undefined) {
       knownDbSecrets.push(resolved.secret);
+      return resolved.secret;
     }
-  }
-  if (input.config.database.passwordSecretRef !== undefined) {
-    const resolved = input.secretStores.resolve(
-      input.config.database.passwordSecretRef,
-      "database.passwordSecretRef",
-      "control_plane_db"
+    return undefined;
+  };
+
+  collectKnownDbSecret(dbCfg.urlSecretRef, "database.urlSecretRef");
+  collectKnownDbSecret(dbCfg.migrationUrlSecretRef, "database.migrationUrlSecretRef");
+  collectKnownDbSecret(dbCfg.readOnlyUrlSecretRef, "database.readOnlyUrlSecretRef");
+  collectKnownDbSecret(dbCfg.passwordSecretRef, "database.passwordSecretRef");
+
+  // Inspect connection profile separation and unsafe fallback configuration (zero secrets exposed).
+  const runtimeRefLabel = formatSecretRef(dbCfg.urlSecretRef) ?? null;
+  const migratorRefLabel = formatSecretRef(dbCfg.migrationUrlSecretRef) ?? null;
+  const readonlyRefLabel = formatSecretRef(dbCfg.readOnlyUrlSecretRef) ?? null;
+
+  const profileConfigIssues: string[] = [];
+  if (runtimeRefLabel !== null && migratorRefLabel !== null && runtimeRefLabel === migratorRefLabel) {
+    profileConfigIssues.push(
+      "database.migrationUrlSecretRef reuses database.urlSecretRef (migrator and runtime must use distinct credentials)."
     );
-    if (resolved.secret !== undefined) {
-      knownDbSecrets.push(resolved.secret);
-    }
   }
+  if (runtimeRefLabel !== null && readonlyRefLabel !== null && runtimeRefLabel === readonlyRefLabel) {
+    profileConfigIssues.push(
+      "database.readOnlyUrlSecretRef reuses database.urlSecretRef (readonly and runtime must use distinct credentials)."
+    );
+  }
+  if (
+    migratorRefLabel !== null &&
+    readonlyRefLabel !== null &&
+    migratorRefLabel === readonlyRefLabel
+  ) {
+    profileConfigIssues.push(
+      "database.readOnlyUrlSecretRef reuses database.migrationUrlSecretRef (readonly and migrator must use distinct credentials)."
+    );
+  }
+  if (migratorRefLabel === null) {
+    profileConfigIssues.push(
+      "database.migrationUrlSecretRef is not configured (migrator profile falls back to legacy runtime credential when requireLeastPrivilegeRole=false)."
+    );
+  }
+  if (readonlyRefLabel === null) {
+    profileConfigIssues.push(
+      "database.readOnlyUrlSecretRef is not configured (readonly profile falls back to legacy runtime credential when requireLeastPrivilegeRole=false)."
+    );
+  }
+
+  let runtimeProfileResolution: ReturnType<typeof resolveDatabaseProfileConnectionInfo>["resolution"] | null =
+    null;
+  let readonlyProfileResolution: ReturnType<typeof resolveDatabaseProfileConnectionInfo>["resolution"] | null =
+    null;
+  let migratorProfileResolution: ReturnType<typeof resolveDatabaseProfileConnectionInfo>["resolution"] | null =
+    null;
+
+  try {
+    runtimeProfileResolution = resolveDatabaseProfileConnectionInfo(input.config, "runtime").resolution;
+  } catch {
+    runtimeProfileResolution = null;
+  }
+  try {
+    readonlyProfileResolution = resolveDatabaseProfileConnectionInfo(input.config, "readonly").resolution;
+  } catch {
+    readonlyProfileResolution = null;
+  }
+  try {
+    migratorProfileResolution = resolveDatabaseProfileConnectionInfo(input.config, "migrator").resolution;
+  } catch {
+    migratorProfileResolution = null;
+  }
+
+  const connectionProfilesEvidence = {
+    requireLeastPrivilegeRole,
+    sslMode: dbCfg.sslMode ?? "default",
+    runtime: {
+      configured: dbCfg.urlSecretRef !== undefined || dbCfg.host !== undefined,
+      secretRef: runtimeRefLabel,
+      usedLegacyFallback: runtimeProfileResolution?.usedLegacyFallback ?? false
+    },
+    migrator: {
+      configured: dbCfg.migrationUrlSecretRef !== undefined,
+      secretRef: migratorRefLabel,
+      usedLegacyFallback: migratorProfileResolution?.usedLegacyFallback ?? dbCfg.migrationUrlSecretRef === undefined
+    },
+    readonly: {
+      configured: dbCfg.readOnlyUrlSecretRef !== undefined,
+      secretRef: readonlyRefLabel,
+      usedLegacyFallback: readonlyProfileResolution?.usedLegacyFallback ?? dbCfg.readOnlyUrlSecretRef === undefined
+    },
+    unsafeFallbackOrSharingIssues: profileConfigIssues
+  };
 
   let db: ReturnType<typeof createPostgresDatabaseFromConfig>;
   try {
     db = createPostgresDatabaseFromConfig(input.config, {
       secretStores: input.secretStores,
-      connectionTimeoutMs: 5_000
+      connectionTimeoutMs: 5_000,
+      roleProfile: "runtime"
     });
   } catch (error) {
     const detail = redactSecretsFromText(
@@ -2207,18 +2328,35 @@ async function probePostgres(input: {
         : error instanceof RepositoryError
           ? error.code
           : "DB_CONFIG_INVALID";
+    const isUnsafeFallbackError =
+      requireLeastPrivilegeRole && profileConfigIssues.length > 0;
     return {
-      id: "postgres",
-      name: "PostgreSQL Control Plane DB",
-      required: true,
-      status: "BLOCKED",
-      executed: false,
-      exitCode: null,
-      errorCode: "DOC_DB_CONFIG_MISSING",
-      summary: `PostgreSQL configuration or secret resolution failed: ${detail}`,
-      evidence: { underlyingCode },
-      remediation:
-        "Configure database.urlSecretRef (e.g. env:FACTORY_DATABASE_URL) or discrete host/port/database/user/passwordSecretRef."
+      postgresCheck: {
+        id: "postgres",
+        name: "PostgreSQL Control Plane DB",
+        required: true,
+        status: "BLOCKED",
+        executed: false,
+        exitCode: null,
+        errorCode: isUnsafeFallbackError ? "DOC_DB_UNSAFE_PROFILE_FALLBACK" : "DOC_DB_CONFIG_MISSING",
+        summary: `PostgreSQL configuration or secret resolution failed: ${detail}`,
+        evidence: { underlyingCode, connectionProfiles: connectionProfilesEvidence },
+        remediation:
+          "Configure database.urlSecretRef (e.g. env:FACTORY_DATABASE_URL) or discrete host/port/database/user/passwordSecretRef, plus distinct migrationUrlSecretRef and readOnlyUrlSecretRef when requireLeastPrivilegeRole=true."
+      },
+      rolePostureCheck: {
+        id: "postgres_roles",
+        name: "PostgreSQL Least-Privilege Roles & Profiles",
+        required: requireLeastPrivilegeRole,
+        status: "BLOCKED",
+        executed: false,
+        exitCode: null,
+        errorCode: isUnsafeFallbackError ? "DOC_DB_UNSAFE_PROFILE_FALLBACK" : "DOC_DB_CONFIG_MISSING",
+        summary: `PostgreSQL role profile inspection blocked: ${detail}`,
+        evidence: { underlyingCode, connectionProfiles: connectionProfilesEvidence },
+        remediation:
+          "Provision distinct factory_migrator, factory_runtime, and factory_readonly roles via scripts/provision-postgres-roles.sql and configure their separate SecretRefs."
+      }
     };
   }
 
@@ -2238,37 +2376,215 @@ async function probePostgres(input: {
         (pgCode !== undefined && pgCode.startsWith("28")) ||
         /password authentication failed|authentication failed|no pg_hba\.conf entry/i.test(detail);
       const isDbMissing = pgCode === "3D000";
+      const errCode = isAuthFailure
+        ? "DOC_DB_AUTH_FAILED"
+        : isDbMissing
+          ? "DOC_DB_DATABASE_NOT_FOUND"
+          : "DOC_DB_CONNECTION_UNAVAILABLE";
 
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: "BLOCKED",
-        executed: true,
-        exitCode: 1,
-        errorCode: isAuthFailure
-          ? "DOC_DB_AUTH_FAILED"
-          : isDbMissing
-            ? "DOC_DB_DATABASE_NOT_FOUND"
-            : "DOC_DB_CONNECTION_UNAVAILABLE",
-        summary: isAuthFailure
-          ? `PostgreSQL authentication failed: ${detail}`
-          : isDbMissing
-            ? `PostgreSQL target database does not exist: ${detail}`
-            : `PostgreSQL connection unavailable: ${detail}`,
-        evidence: {
-          pgCode: pgCode ?? null,
-          repositoryCode: error instanceof RepositoryError ? error.code : null
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: "BLOCKED",
+          executed: true,
+          exitCode: 1,
+          errorCode: errCode,
+          summary: isAuthFailure
+            ? `PostgreSQL authentication failed: ${detail}`
+            : isDbMissing
+              ? `PostgreSQL target database does not exist: ${detail}`
+              : `PostgreSQL connection unavailable: ${detail}`,
+          evidence: {
+            pgCode: pgCode ?? null,
+            repositoryCode: error instanceof RepositoryError ? error.code : null,
+            connectionProfiles: connectionProfilesEvidence
+          },
+          remediation: isAuthFailure
+            ? "Verify PostgreSQL username/password in FACTORY_DATABASE_URL or database.passwordSecretRef."
+            : isDbMissing
+              ? "Create the target PostgreSQL database and then run `factory db migrate`."
+              : "Start PostgreSQL (e.g. `docker compose -f docker-compose.dev.yml up -d`) and verify host/port reachability."
         },
-        remediation: isAuthFailure
-          ? "Verify PostgreSQL username/password in FACTORY_DATABASE_URL or database.passwordSecretRef."
-          : isDbMissing
-            ? "Create the target PostgreSQL database and then run `factory db migrate`."
-            : "Start PostgreSQL (e.g. `docker compose -f docker-compose.dev.yml up -d`) and verify host/port reachability."
+        rolePostureCheck: {
+          id: "postgres_roles",
+          name: "PostgreSQL Least-Privilege Roles & Profiles",
+          required: requireLeastPrivilegeRole,
+          status: "BLOCKED",
+          executed: false,
+          exitCode: 1,
+          errorCode: errCode,
+          summary: `Cannot inspect PostgreSQL role privileges because database connection failed: ${detail}`,
+          evidence: { connectionProfiles: connectionProfilesEvidence },
+          remediation: "Restore PostgreSQL connectivity, then re-run `factory doctor`."
+        }
       };
     }
 
-    // 2. Read-only migration verification (NEVER auto-migrates; NEVER swallows migration query errors).
+    // 2. Read-only role posture inspection on runtime, optional readonly, and optional migrator profiles
+    //    (strictly diagnostic — NEVER provisions roles or modifies the database).
+    let runtimePosture: DatabaseRolePostureReport | null = null;
+    let runtimePostureError: string | null = null;
+    try {
+      runtimePosture = await inspectDatabaseRolePosture(db);
+    } catch (error) {
+      runtimePostureError = redactSecretsFromText(
+        error instanceof Error ? error.message : "Role posture inspection failed",
+        knownDbSecrets
+      );
+    }
+
+    let readonlyPosture: DatabaseRolePostureReport | null = null;
+    let readonlyPostureError: string | null = null;
+    if (
+      dbCfg.readOnlyUrlSecretRef !== undefined &&
+      readonlyRefLabel !== runtimeRefLabel
+    ) {
+      let roDb: ReturnType<typeof createPostgresDatabaseFromConfig> | undefined;
+      try {
+        roDb = createPostgresDatabaseFromConfig(input.config, {
+          secretStores: input.secretStores,
+          connectionTimeoutMs: 5_000,
+          roleProfile: "readonly"
+        });
+        readonlyPosture = await inspectDatabaseRolePosture(roDb);
+      } catch (error) {
+        readonlyPostureError = redactSecretsFromText(
+          error instanceof Error ? error.message : "Read-only profile inspection failed",
+          knownDbSecrets
+        );
+      } finally {
+        if (roDb !== undefined) {
+          await roDb.close();
+        }
+      }
+    }
+
+    let migratorPosture: DatabaseRolePostureReport | null = null;
+    let migratorPostureError: string | null = null;
+    let migratorHostEnvIsolated = false;
+    if (
+      dbCfg.migrationUrlSecretRef !== undefined &&
+      migratorRefLabel !== runtimeRefLabel
+    ) {
+      const migratorSecretProbe = input.secretStores.resolve(
+        dbCfg.migrationUrlSecretRef,
+        "database.migrationUrlSecretRef",
+        "control_plane_db"
+      );
+      if (migratorSecretProbe.secret === undefined) {
+        // Runtime/readonly hosts intentionally omit migrator credentials; record cleanly without failing!
+        migratorHostEnvIsolated = true;
+      } else {
+        let migDb: ReturnType<typeof createPostgresDatabaseFromConfig> | undefined;
+        try {
+          migDb = createPostgresDatabaseFromConfig(input.config, {
+            secretStores: input.secretStores,
+            connectionTimeoutMs: 5_000,
+            roleProfile: "migrator"
+          });
+          migratorPosture = await inspectDatabaseRolePosture(migDb);
+        } catch (error) {
+          migratorPostureError = redactSecretsFromText(
+            error instanceof Error ? error.message : "Migrator profile inspection failed",
+            knownDbSecrets
+          );
+        } finally {
+          if (migDb !== undefined) {
+            await migDb.close();
+          }
+        }
+      }
+    }
+
+    const buildRolePostureCheck = (): DoctorCheckResult => {
+      const roleEvidence = {
+        connectionProfiles: connectionProfilesEvidence,
+        runtimeRolePosture: runtimePosture,
+        runtimeRolePostureError: runtimePostureError,
+        readonlyRolePosture: readonlyPosture,
+        readonlyRolePostureError: readonlyPostureError,
+        migratorRolePosture: migratorPosture,
+        migratorRolePostureError: migratorPostureError,
+        migratorHostEnvIsolated
+      };
+
+      const blockingProblems: { readonly code: string; readonly detail: string }[] = [];
+      if (profileConfigIssues.length > 0) {
+        blockingProblems.push({
+          code: "DOC_DB_UNSAFE_PROFILE_FALLBACK",
+          detail: profileConfigIssues.join(" ")
+        });
+      }
+      if (runtimePostureError !== null) {
+        blockingProblems.push({
+          code: "DOC_DB_ROLE_INSPECTION_FAILED",
+          detail: `Runtime role posture query failed: ${runtimePostureError}`
+        });
+      } else if (runtimePosture !== null && !runtimePosture.leastPrivilegeRuntimeCompliant) {
+        blockingProblems.push({
+          code: "DOC_DB_OVERPRIVILEGED_ROLE",
+          detail: `Runtime DB role "${runtimePosture.currentUser}" violates DB-HARDEN-01 least privilege: ${runtimePosture.violationsForRuntime.join("; ")}.`
+        });
+      }
+      if (readonlyPostureError !== null) {
+        blockingProblems.push({
+          code: "DOC_DB_READONLY_PROFILE_UNAVAILABLE",
+          detail: `Read-only profile verification failed: ${readonlyPostureError}`
+        });
+      } else if (readonlyPosture !== null && !readonlyPosture.leastPrivilegeReadOnlyCompliant) {
+        blockingProblems.push({
+          code: "DOC_DB_READONLY_ROLE_OVERPRIVILEGED",
+          detail: `Read-only DB role "${readonlyPosture.currentUser}" violates DB-HARDEN-01 read-only restriction: ${readonlyPosture.violationsForReadOnly.join("; ")}.`
+        });
+      }
+      if (migratorPostureError !== null) {
+        blockingProblems.push({
+          code: "DOC_DB_MIGRATOR_PROFILE_UNAVAILABLE",
+          detail: `Migrator profile verification failed: ${migratorPostureError}`
+        });
+      } else if (migratorPosture !== null && !migratorPosture.migratorRoleCompliant) {
+        blockingProblems.push({
+          code: "DOC_DB_MIGRATOR_OVERPRIVILEGED",
+          detail: `Migrator DB role "${migratorPosture.currentUser}" has unexpected server-admin privileges: ${migratorPosture.violationsForMigrator.join("; ")}.`
+        });
+      }
+
+      if (blockingProblems.length === 0) {
+        return {
+          id: "postgres_roles",
+          name: "PostgreSQL Least-Privilege Roles & Profiles",
+          required: requireLeastPrivilegeRole,
+          status: "PASS",
+          executed: true,
+          exitCode: 0,
+          summary: `Verified DB-HARDEN-01 least-privilege PostgreSQL posture (runtime="${runtimePosture?.currentUser ?? "unknown"}", readonly="${readonlyPosture?.currentUser ?? "not-inspected"}", schemaOwner="${runtimePosture?.schemaOwner ?? "unknown"}", migratorHostEnvIsolated=${String(migratorHostEnvIsolated)}).`,
+          evidence: roleEvidence
+        };
+      }
+
+      const primary = blockingProblems[0]!;
+      return {
+        id: "postgres_roles",
+        name: "PostgreSQL Least-Privilege Roles & Profiles",
+        required: requireLeastPrivilegeRole,
+        status: requireLeastPrivilegeRole ? "BLOCKED" : "NOT_VERIFIED",
+        executed: true,
+        exitCode: requireLeastPrivilegeRole ? 1 : 0,
+        errorCode: primary.code,
+        summary: requireLeastPrivilegeRole
+          ? `DB-HARDEN-01 enforcement BLOCKED: ${blockingProblems.map((p) => p.detail).join(" | ")}`
+          : `Least-privilege DB hardening not active (requireLeastPrivilegeRole=false): ${blockingProblems.map((p) => p.detail).join(" | ")}`,
+        evidence: roleEvidence,
+        remediation:
+          "Provision separate factory_migrator, factory_runtime, and factory_readonly roles via scripts/provision-postgres-roles.sql, bind separate SecretRefs (database.migrationUrlSecretRef, database.urlSecretRef, database.readOnlyUrlSecretRef), and set database.requireLeastPrivilegeRole: true for staging/production."
+      };
+    };
+
+    const rolePostureCheck = buildRolePostureCheck();
+
+    // 3. Read-only migration verification (NEVER auto-migrates; NEVER swallows migration query errors).
     let inspection;
     try {
       inspection = await inspectMigrationStatus(db, {
@@ -2284,118 +2600,171 @@ async function probePostgres(input: {
         error instanceof RepositoryError && error.code === "DB_MIGRATION_DIR_NOT_FOUND";
       const pgCode = error instanceof RepositoryError ? error.pgCode : undefined;
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: isDirMissing ? "BLOCKED" : "FAIL",
-        executed: true,
-        exitCode: 1,
-        errorCode: isDirMissing
-          ? "DOC_DB_MIGRATIONS_DIR_MISSING"
-          : "DOC_DB_MIGRATION_QUERY_FAILED",
-        summary: `Connected to PostgreSQL (${serverVersion}), but migration verification failed: ${detail}`,
-        evidence: {
-          serverVersion,
-          migrationsDir: input.migrationsDir,
-          pgCode: pgCode ?? null,
-          repositoryCode: error instanceof RepositoryError ? error.code : null
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: isDirMissing ? "BLOCKED" : "FAIL",
+          executed: true,
+          exitCode: 1,
+          errorCode: isDirMissing
+            ? "DOC_DB_MIGRATIONS_DIR_MISSING"
+            : "DOC_DB_MIGRATION_QUERY_FAILED",
+          summary: `Connected to PostgreSQL (${serverVersion}), but migration verification failed: ${detail}`,
+          evidence: {
+            serverVersion,
+            migrationsDir: input.migrationsDir,
+            pgCode: pgCode ?? null,
+            repositoryCode: error instanceof RepositoryError ? error.code : null,
+            connectionProfiles: connectionProfilesEvidence,
+            runtimeRolePosture: runtimePosture
+          },
+          remediation: isDirMissing
+            ? "Pass --migrations-dir pointing to the repository migrations/ directory."
+            : "Inspect PostgreSQL permissions and schema_migrations integrity, then re-run `factory doctor`."
         },
-        remediation: isDirMissing
-          ? "Pass --migrations-dir pointing to the repository migrations/ directory."
-          : "Inspect PostgreSQL permissions and schema_migrations integrity, then re-run `factory doctor`."
+        rolePostureCheck
       };
     }
 
     if (inspection.missingRequiredOnDisk.length > 0) {
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: "FAIL",
-        executed: true,
-        exitCode: 1,
-        errorCode: "DOC_DB_MIGRATION_FILES_MISSING",
-        summary: `Mandatory migration file(s) missing from "${inspection.migrationsDir}": ${inspection.missingRequiredOnDisk.join(", ")}.`,
-        evidence: { serverVersion, ...inspection },
-        remediation: "Restore the required migrations/*.sql files from the repository baseline."
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: "FAIL",
+          executed: true,
+          exitCode: 1,
+          errorCode: "DOC_DB_MIGRATION_FILES_MISSING",
+          summary: `Mandatory migration file(s) missing from "${inspection.migrationsDir}": ${inspection.missingRequiredOnDisk.join(", ")}.`,
+          evidence: {
+            serverVersion,
+            ...inspection,
+            connectionProfiles: connectionProfilesEvidence,
+            runtimeRolePosture: runtimePosture
+          },
+          remediation: "Restore the required migrations/*.sql files from the repository baseline."
+        },
+        rolePostureCheck
       };
     }
 
     if (!inspection.schemaMigrationsTableExists) {
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: "BLOCKED",
-        executed: true,
-        exitCode: 1,
-        errorCode: "DOC_DB_MIGRATIONS_UNINITIALIZED",
-        summary: `Connected to PostgreSQL (${serverVersion}), but schema_migrations is missing (0/${inspection.expectedVersions.length} migrations applied).`,
-        evidence: { serverVersion, ...inspection },
-        remediation: "Run `factory db migrate` to initialize the Control Plane schema (doctor never auto-migrates)."
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: "BLOCKED",
+          executed: true,
+          exitCode: 1,
+          errorCode: "DOC_DB_MIGRATIONS_UNINITIALIZED",
+          summary: `Connected to PostgreSQL (${serverVersion}), but schema_migrations is missing (0/${inspection.expectedVersions.length} migrations applied).`,
+          evidence: {
+            serverVersion,
+            ...inspection,
+            connectionProfiles: connectionProfilesEvidence,
+            runtimeRolePosture: runtimePosture
+          },
+          remediation:
+            "Run `factory db migrate` (using migrator profile) to initialize the Control Plane schema (doctor never auto-migrates)."
+        },
+        rolePostureCheck
       };
     }
 
     if (inspection.checksumMismatches.length > 0) {
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: "FAIL",
-        executed: true,
-        exitCode: 1,
-        errorCode: "DOC_DB_MIGRATION_CHECKSUM_MISMATCH",
-        summary: `Connected to PostgreSQL (${serverVersion}), but applied migration checksum mismatch detected for: ${inspection.checksumMismatches.map((m) => m.version).join(", ")}.`,
-        evidence: { serverVersion, ...inspection },
-        remediation: "Do not edit previously applied migration files; reconcile migration checksums before proceeding."
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: "FAIL",
+          executed: true,
+          exitCode: 1,
+          errorCode: "DOC_DB_MIGRATION_CHECKSUM_MISMATCH",
+          summary: `Connected to PostgreSQL (${serverVersion}), but applied migration checksum mismatch detected for: ${inspection.checksumMismatches.map((m) => m.version).join(", ")}.`,
+          evidence: {
+            serverVersion,
+            ...inspection,
+            connectionProfiles: connectionProfilesEvidence,
+            runtimeRolePosture: runtimePosture
+          },
+          remediation:
+            "Do not edit previously applied migration files; reconcile migration checksums before proceeding."
+        },
+        rolePostureCheck
       };
     }
 
     if (inspection.unknownAppliedVersions.length > 0) {
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: "FAIL",
-        executed: true,
-        exitCode: 1,
-        errorCode: "DOC_DB_MIGRATION_INCOMPATIBLE",
-        summary: `Connected to PostgreSQL (${serverVersion}), but database contains unrecognized/incompatible applied migration version(s): ${inspection.unknownAppliedVersions.join(", ")}.`,
-        evidence: { serverVersion, ...inspection },
-        remediation: "Verify the database matches this Factory version's migrations directory."
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: "FAIL",
+          executed: true,
+          exitCode: 1,
+          errorCode: "DOC_DB_MIGRATION_INCOMPATIBLE",
+          summary: `Connected to PostgreSQL (${serverVersion}), but database contains unrecognized/incompatible applied migration version(s): ${inspection.unknownAppliedVersions.join(", ")}.`,
+          evidence: {
+            serverVersion,
+            ...inspection,
+            connectionProfiles: connectionProfilesEvidence,
+            runtimeRolePosture: runtimePosture
+          },
+          remediation: "Verify the database matches this Factory version's migrations directory."
+        },
+        rolePostureCheck
       };
     }
 
     if (inspection.missingVersions.length > 0) {
       return {
-        id: "postgres",
-        name: "PostgreSQL Control Plane DB",
-        required: true,
-        status: "BLOCKED",
-        executed: true,
-        exitCode: 1,
-        errorCode: "DOC_DB_MIGRATIONS_PENDING",
-        summary: `Connected to PostgreSQL (${serverVersion}), but ${inspection.missingVersions.length} required migration(s) are not yet applied: ${inspection.missingVersions.join(", ")}.`,
-        evidence: { serverVersion, ...inspection },
-        remediation: "Run `factory db migrate` to apply pending migrations (doctor never auto-migrates)."
+        postgresCheck: {
+          id: "postgres",
+          name: "PostgreSQL Control Plane DB",
+          required: true,
+          status: "BLOCKED",
+          executed: true,
+          exitCode: 1,
+          errorCode: "DOC_DB_MIGRATIONS_PENDING",
+          summary: `Connected to PostgreSQL (${serverVersion}), but ${inspection.missingVersions.length} required migration(s) are not yet applied: ${inspection.missingVersions.join(", ")}.`,
+          evidence: {
+            serverVersion,
+            ...inspection,
+            connectionProfiles: connectionProfilesEvidence,
+            runtimeRolePosture: runtimePosture
+          },
+          remediation:
+            "Run `factory db migrate` (using migrator profile) to apply pending migrations (doctor never auto-migrates)."
+        },
+        rolePostureCheck
       };
     }
 
     return {
-      id: "postgres",
-      name: "PostgreSQL Control Plane DB",
-      required: true,
-      status: "PASS",
-      executed: true,
-      exitCode: 0,
-      summary: `Connected to PostgreSQL (${serverVersion}); all ${inspection.appliedVersions.length} required migration(s) verified with matching SHA-256 checksums.`,
-      evidence: {
-        serverVersion,
-        migrationsDir: inspection.migrationsDir,
-        appliedMigrations: inspection.appliedVersions,
-        expectedMigrations: inspection.expectedVersions,
-        checksumsVerified: true
-      }
+      postgresCheck: {
+        id: "postgres",
+        name: "PostgreSQL Control Plane DB",
+        required: true,
+        status: "PASS",
+        executed: true,
+        exitCode: 0,
+        summary: `Connected to PostgreSQL (${serverVersion}, role="${runtimePosture?.currentUser ?? "unknown"}"); all ${inspection.appliedVersions.length} required migration(s) verified with matching SHA-256 checksums.`,
+        evidence: {
+          serverVersion,
+          migrationsDir: inspection.migrationsDir,
+          appliedMigrations: inspection.appliedVersions,
+          expectedMigrations: inspection.expectedVersions,
+          checksumsVerified: true,
+          connectionProfiles: connectionProfilesEvidence,
+          runtimeRolePosture: runtimePosture
+        }
+      },
+      rolePostureCheck
     };
   } finally {
     await db.close();
@@ -2504,15 +2873,14 @@ export async function runFactoryDoctor(options: RunDoctorOptions = {}): Promise<
       : {})
   });
 
-  // 3. PostgreSQL real connectivity & read-only migration verification (H-06A & H-06B)
-  checks.push(
-    await probePostgres({
-      config,
-      secretStores,
-      migrationsDir,
-      skipDb: options.skipDb === true
-    })
-  );
+  // 3. PostgreSQL real connectivity, read-only migration verification (0001..0009), and DB-HARDEN-01 role posture
+  const pgProbe = await probePostgres({
+    config,
+    secretStores,
+    migrationsDir,
+    skipDb: options.skipDb === true
+  });
+  checks.push(pgProbe.postgresCheck, pgProbe.rolePostureCheck);
 
   // 4. REAL Unity Editor -batchmode -quit execution probe (never file-existence-only!)
   const unityExe = options.unityExecutablePath ?? config?.unity.executablePath ?? env["UNITY_EXECUTABLE_PATH"];

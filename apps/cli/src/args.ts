@@ -36,7 +36,10 @@ export const BOOLEAN_CLI_FLAGS: ReadonlySet<string> = new Set([
   "dry-run",
   "commit",
   "breakdown",
-  "diagnose"
+  "diagnose",
+  "preflight-all",
+  "reconcile-committed",
+  "confirm-no-user-changes"
 ]);
 
 /** Known value-taking CLI options across P0/P1/P4 commands (including documented aliases). */
@@ -89,7 +92,18 @@ export const VALUE_CLI_FLAGS: ReadonlySet<string> = new Set([
   "request",
   "output-dir",
   "scene-job",
-  "output"
+  "output",
+  "max-cycles",
+  "confirm-cascade-fingerprint",
+  "slot",
+  "lease",
+  "token",
+  "before-ref",
+  "signed-approval",
+  "oidc-token-env",
+  "release-approval",
+  "signed-artifact",
+  "store"
 ]);
 
 export const SHORT_BOOLEAN_CLI_ALIASES: ReadonlyMap<string, string> = new Map([

@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { assertRegularNonSymlinkFile } from "../artifacts/fs-guard.js";
 import type {
   ArtifactSigningStatus,
   ArtifactStorageBackend,
@@ -7,15 +9,20 @@ import type {
   ProductArtifactRecord,
   ProductArtifactType
 } from "../artifacts/types.js";
+import { ReleaseGateError } from "../release/errors.js";
+import { extractVerifiedApprovalAuditMetadata } from "../release/identity-verifier.js";
 import { isProductionEligibleBuildConfiguration } from "../release/policy.js";
 import type {
+  ApprovalReplayCheckInput,
+  ApprovalReplayCheckResult,
   IdentityAssuranceLevel,
   PublishApprovalRecord,
   ReleaseApprovalDecision,
   ReleaseApprovalRecord,
   SigningEventRecord,
   SigningToolKind,
-  StorePublishTarget
+  StorePublishTarget,
+  VerifiedApprovalAuditMetadata
 } from "../release/types.js";
 import { RepositoryError } from "./errors.js";
 import {
@@ -480,6 +487,490 @@ export class ArtifactsReleaseRepository {
   }
 
   /**
+   * Registers an immutable, baseline-bound non-build product artifact (`source_ref`, `asset_ref`,
+   * `unity_scene`, `unity_prefab`) inside `product_artifacts` (P4-T09 / P4-DEC-005 A2).
+   *
+   * Guarantees:
+   * - Preserves `trg_product_artifacts_immutable` (never mutates/deletes existing rows).
+   * - Enforces exact idempotency replay via `idempotencyKey` (same payload replays existing row;
+   *   conflicting payload throws `RepositoryError("DB_DUPLICATE_CONFLICT")`).
+   * - Enforces canonical ascending locks:
+   *   `T2 features(S) -> T3 spec_revisions(S) -> T4a spec_approvals(S) -> [T4b hook(S)] -> T5 tasks(S) -> T6 task_attempts(S) -> T8 product_artifacts(I) -> T9 audit_events(I)`.
+   * - Verifies active spec revision, non-build artifact type, SHA-256 content hash (including
+   *   pre-transaction on-disk regular-file verification when `sourceFilePath` is provided),
+   *   baseline/attempt binding, and rejects rejected/invalidated attempt provenance.
+   */
+  public async registerVerifiedNonBuildArtifact(input: {
+    readonly id?: string;
+    readonly projectId: string;
+    readonly featureRecordId: string;
+    readonly specRevisionId: string;
+    readonly specRevision: string;
+    readonly snapshotHash: string;
+    readonly baselineId: string;
+    readonly baselineCommitSha: string;
+    readonly baselineTreeSha: string;
+    readonly taskId: string;
+    readonly attemptId: string;
+    readonly gitCommitSha: string;
+    readonly gitTreeSha?: string;
+    readonly artifactType: "source_ref" | "asset_ref" | "unity_scene" | "unity_prefab";
+    readonly storageBackend: ArtifactStorageBackend;
+    readonly storageRef: string;
+    readonly fileName: string;
+    readonly byteLength: number;
+    readonly sha256: string;
+    readonly idempotencyKey: string;
+    readonly manifestEventId?: string | null;
+    readonly metadata?: Readonly<Record<string, unknown>>;
+    readonly createdBy: string;
+    /** Optional on-disk file path verified pre-tx (strictly outside DB locks). */
+    readonly sourceFilePath?: string;
+    readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+    readonly provenanceValidator?: (tx: SqlExecutor) => Promise<void>;
+  }): Promise<{ readonly artifact: ProductArtifactRecord; readonly idempotentReplay: boolean }> {
+    const NON_BUILD_TYPES = new Set<string>([
+      "source_ref",
+      "asset_ref",
+      "unity_scene",
+      "unity_prefab"
+    ]);
+    if (!NON_BUILD_TYPES.has(input.artifactType)) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        `Refused non-build artifact registration: artifactType="${String(input.artifactType)}" is not an eligible non-build product artifact type (expected source_ref, asset_ref, unity_scene, or unity_prefab).`
+      );
+    }
+    const idempotencyKey = input.idempotencyKey.trim();
+    if (idempotencyKey.length === 0) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        "Refused non-build artifact registration: idempotencyKey must be non-empty."
+      );
+    }
+    const baselineId = input.baselineId.trim();
+    if (baselineId.length === 0) {
+      throw new ReleaseGateError(
+        "REL_BASELINE_UNVERIFIED",
+        "Refused non-build artifact registration: baselineId must be non-empty."
+      );
+    }
+    const normalizedSnapshotHash = input.snapshotHash.trim().toLowerCase();
+    const normalizedSha256 = input.sha256.trim().toLowerCase();
+    const normalizedCommitSha = input.gitCommitSha.trim().toLowerCase();
+    const normalizedBaselineCommitSha = input.baselineCommitSha.trim().toLowerCase();
+    const normalizedBaselineTreeSha = input.baselineTreeSha.trim().toLowerCase();
+    const normalizedTreeSha =
+      input.gitTreeSha !== undefined ? input.gitTreeSha.trim().toLowerCase() : undefined;
+
+    if (!SHA256_HEX_RE.test(normalizedSnapshotHash)) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        "Refused non-build artifact registration: snapshotHash must be a 64-character lowercase SHA-256 hex digest."
+      );
+    }
+    if (!SHA256_HEX_RE.test(normalizedSha256)) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        "Refused non-build artifact registration: sha256 must be a 64-character lowercase SHA-256 hex digest."
+      );
+    }
+    if (!GIT_COMMIT_SHA_RE.test(normalizedCommitSha)) {
+      throw new ReleaseGateError(
+        "REL_SOURCE_IDENTITY_MISMATCH",
+        `Refused non-build artifact registration: gitCommitSha "${input.gitCommitSha}" must be a 40-character hexadecimal Git SHA.`
+      );
+    }
+    if (
+      !GIT_COMMIT_SHA_RE.test(normalizedBaselineCommitSha) ||
+      !GIT_COMMIT_SHA_RE.test(normalizedBaselineTreeSha) ||
+      (normalizedTreeSha !== undefined && !GIT_COMMIT_SHA_RE.test(normalizedTreeSha))
+    ) {
+      throw new ReleaseGateError(
+        "REL_SOURCE_IDENTITY_MISMATCH",
+        "Refused non-build artifact registration: baseline/output Git commit and tree SHAs must be 40-character hexadecimal digests."
+      );
+    }
+    if (!Number.isInteger(input.byteLength) || input.byteLength < 0) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        `Refused non-build artifact registration: byteLength (${String(input.byteLength)}) must be a non-negative integer.`
+      );
+    }
+    if (input.storageRef.trim().length === 0 || input.fileName.trim().length === 0) {
+      throw new RepositoryError(
+        "DB_CONSTRAINT_VIOLATION",
+        "Refused non-build artifact registration: storageRef and fileName must be non-empty."
+      );
+    }
+
+    // Pre-tx on-disk content verification (3-phase external-I/O separation: zero DB locks held).
+    if (input.sourceFilePath !== undefined) {
+      const stats = assertRegularNonSymlinkFile(input.sourceFilePath, "Non-build product artifact");
+      if (stats.size !== input.byteLength) {
+        throw new ReleaseGateError(
+          "REL_SOURCE_IDENTITY_MISMATCH",
+          `Refused non-build artifact registration: on-disk byte length (${stats.size}) disagrees with declared byteLength (${input.byteLength}).`
+        );
+      }
+      const actualDiskSha256 = await new Promise<string>((resolvePromise, rejectPromise) => {
+        const hash = createHash("sha256");
+        const stream = createReadStream(input.sourceFilePath!);
+        stream.on("data", (chunk) => hash.update(chunk));
+        stream.on("error", (err) => rejectPromise(err));
+        stream.on("end", () => resolvePromise(hash.digest("hex")));
+      });
+      if (actualDiskSha256.toLowerCase() !== normalizedSha256) {
+        throw new ReleaseGateError(
+          "REL_SOURCE_IDENTITY_MISMATCH",
+          `Refused non-build artifact registration: on-disk SHA-256 (${actualDiskSha256}) disagrees with declared sha256 (${normalizedSha256}).`
+        );
+      }
+    }
+
+    const id = input.id ?? randomUUID();
+
+    return runPureDbTransaction(
+      this.#db,
+      async (tx) => {
+        // Canonical Tier 2 -> Tier 3 -> Tier 4a -> [Tier 4b]
+        const gov = await lockFeatureGovernanceRowsForShare(tx, {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          specRevisionId: input.specRevisionId,
+          ...(input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : {})
+        });
+        if (
+          gov.featureRow !== undefined &&
+          gov.featureRow.active_spec_revision_id !== undefined &&
+          gov.featureRow.active_spec_revision_id !== input.specRevisionId
+        ) {
+          throw new ReleaseGateError(
+            "REL_STALE_SUPERSEDED_REVISION",
+            `Refused non-build artifact registration: spec_revision "${input.specRevisionId}" is not the active approved revision on feature "${input.featureRecordId}".`
+          );
+        }
+
+        // Re-read spec_revisions ownership fields WITHOUT re-locking FOR SHARE (T3 was already
+        // locked strictly before T4a/T4b inside lockFeatureGovernanceRowsForShare).
+        const revRes = await tx.query<{
+          readonly id: string;
+          readonly project_id: string;
+          readonly feature_record_id: string;
+          readonly spec_revision: string;
+          readonly snapshot_hash: string;
+        }>(
+          `
+          SELECT id, project_id, feature_record_id, spec_revision, snapshot_hash
+          FROM spec_revisions
+          WHERE id = $1
+          `,
+          [input.specRevisionId]
+        );
+        const revRow = revRes.rows[0];
+        if (
+          revRow === undefined ||
+          revRow.project_id !== input.projectId ||
+          revRow.feature_record_id !== input.featureRecordId ||
+          revRow.spec_revision !== input.specRevision ||
+          revRow.snapshot_hash.toLowerCase() !== normalizedSnapshotHash
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused non-build artifact registration: spec_revision "${input.specRevisionId}" does not match persisted project/feature/revision/snapshot ownership.`
+          );
+        }
+
+        // Tier 5: tasks (FOR SHARE)
+        const taskRes = await tx.query<{
+          readonly id: string;
+          readonly project_id: string;
+          readonly feature_record_id: string;
+          readonly spec_revision_id: string;
+          readonly current_state?: string;
+        }>(
+          `
+          SELECT id, project_id, feature_record_id, spec_revision_id, current_state
+          FROM tasks
+          WHERE id = $1
+          FOR SHARE
+          `,
+          [input.taskId]
+        );
+        const taskRow = taskRes.rows[0];
+        if (
+          taskRow === undefined ||
+          taskRow.project_id !== input.projectId ||
+          taskRow.feature_record_id !== input.featureRecordId ||
+          taskRow.spec_revision_id !== input.specRevisionId
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused non-build artifact registration: task "${input.taskId}" does not match persisted project/feature/specRevision ownership.`
+          );
+        }
+        if (taskRow.current_state === "Blocked" || taskRow.current_state === "Failed") {
+          throw new ReleaseGateError(
+            "REL_ARTIFACT_CONTAMINATED_BY_REWORK",
+            `Refused non-build artifact registration: task "${input.taskId}" is in ineligible state "${taskRow.current_state}".`
+          );
+        }
+
+        // Tier 6: task_attempts (FOR SHARE)
+        const attemptRes = await tx.query<{
+          readonly id: string;
+          readonly task_id: string;
+          readonly spec_revision_id: string;
+          readonly state?: string;
+          readonly commit_sha?: string | null;
+        }>(
+          `
+          SELECT id, task_id, spec_revision_id, state, commit_sha
+          FROM task_attempts
+          WHERE id = $1
+          FOR SHARE
+          `,
+          [input.attemptId]
+        );
+        const attemptRow = attemptRes.rows[0];
+        if (
+          attemptRow === undefined ||
+          attemptRow.task_id !== input.taskId ||
+          attemptRow.spec_revision_id !== input.specRevisionId
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused non-build artifact registration: task_attempt "${input.attemptId}" does not match persisted task/specRevision ownership.`
+          );
+        }
+        if (
+          attemptRow.commit_sha !== undefined &&
+          attemptRow.commit_sha !== null &&
+          attemptRow.commit_sha.trim().toLowerCase() !== normalizedCommitSha
+        ) {
+          throw new ReleaseGateError(
+            "REL_SOURCE_IDENTITY_MISMATCH",
+            `Refused non-build artifact registration: gitCommitSha "${normalizedCommitSha}" disagrees with persisted attempt commit_sha "${attemptRow.commit_sha}".`
+          );
+        }
+
+        // Check for human rework/block review_actions or cascade-invalidated audit_events on this attempt
+        const rejRes = await tx.query<{ readonly id: string; readonly decision?: string }>(
+          `
+          SELECT id, decision
+          FROM review_actions
+          WHERE task_id = $1
+            AND attempt_id = $2
+            AND decision IN ('rework', 'block')
+          LIMIT 1
+          `,
+          [input.taskId, input.attemptId]
+        );
+        const rejRow = rejRes.rows[0];
+        if (
+          rejRow !== undefined &&
+          (rejRow.decision === undefined ||
+            rejRow.decision === "rework" ||
+            rejRow.decision === "block")
+        ) {
+          throw new ReleaseGateError(
+            "REL_ARTIFACT_CONTAMINATED_BY_REWORK",
+            `Refused non-build artifact registration: attempt "${input.attemptId}" was rejected/blocked by human review.`
+          );
+        }
+
+        const invRes = await tx.query<{
+          readonly id: string;
+          readonly event_type?: string;
+          readonly attempt_id?: string | null;
+          readonly payload_json?: Readonly<Record<string, unknown>> | string;
+        }>(
+          `
+          SELECT id, event_type, attempt_id, payload_json
+          FROM audit_events
+          WHERE spec_revision_id = $1
+            AND task_id = $2
+            AND event_type = 'task.invalidated_by_upstream_rework'
+          `,
+          [input.specRevisionId, input.taskId]
+        );
+        const matchingInvalidation = invRes.rows.find((row) => {
+          if (row.event_type !== undefined && row.event_type !== "task.invalidated_by_upstream_rework") {
+            return false;
+          }
+          if (row.attempt_id === input.attemptId) {
+            return true;
+          }
+          const payload =
+            typeof row.payload_json === "string"
+              ? (() => {
+                  try {
+                    return JSON.parse(row.payload_json) as Record<string, unknown>;
+                  } catch {
+                    return {};
+                  }
+                })()
+              : (row.payload_json ?? {});
+          if (payload["invalidated_attempt_id"] === input.attemptId) {
+            return true;
+          }
+          if (
+            Array.isArray(payload["invalidated_attempt_ids"]) &&
+            payload["invalidated_attempt_ids"].includes(input.attemptId)
+          ) {
+            return true;
+          }
+          return false;
+        });
+        if (matchingInvalidation !== undefined) {
+          throw new ReleaseGateError(
+            "REL_ARTIFACT_CONTAMINATED_BY_REWORK",
+            `Refused non-build artifact registration: attempt "${input.attemptId}" was permanently invalidated by upstream cascade rework.`
+          );
+        }
+
+        if (input.provenanceValidator !== undefined) {
+          await input.provenanceValidator(tx);
+        }
+
+        // Tier 8 idempotency check (read existing immutable row by idempotencyKey)
+        const existingRes = await tx.query<ProductArtifactRow>(
+          `
+          SELECT *
+          FROM product_artifacts
+          WHERE metadata_json->>'idempotencyKey' = $1
+          LIMIT 1
+          `,
+          [idempotencyKey]
+        );
+        const existingRow = existingRes.rows[0];
+        if (existingRow !== undefined && typeof existingRow.artifact_type === "string") {
+          const existing = mapArtifactRow(existingRow);
+          const existingMeta = existing.metadata;
+          const exactMatch =
+            existing.projectId === input.projectId &&
+            existing.featureRecordId === input.featureRecordId &&
+            existing.specRevisionId === input.specRevisionId &&
+            existing.specRevision === input.specRevision &&
+            existing.snapshotHash.toLowerCase() === normalizedSnapshotHash &&
+            existing.taskId === input.taskId &&
+            existing.attemptId === input.attemptId &&
+            existing.buildRecordId === null &&
+            existing.gitCommitSha?.toLowerCase() === normalizedCommitSha &&
+            existing.artifactType === input.artifactType &&
+            existing.storageBackend === input.storageBackend &&
+            existing.storageRef === input.storageRef &&
+            existing.fileName === input.fileName &&
+            existing.byteLength === input.byteLength &&
+            existing.sha256.toLowerCase() === normalizedSha256 &&
+            existingMeta["baselineId"] === baselineId &&
+            existingMeta["baselineCommitSha"] === normalizedBaselineCommitSha &&
+            existingMeta["baselineTreeSha"] === normalizedBaselineTreeSha &&
+            (normalizedTreeSha === undefined || existingMeta["gitTreeSha"] === normalizedTreeSha);
+
+          if (!exactMatch) {
+            throw new RepositoryError(
+              "DB_DUPLICATE_CONFLICT",
+              `Conflicting duplicate non-build artifact registration for idempotencyKey "${idempotencyKey}" (existing artifact "${existing.id}").`
+            );
+          }
+
+          return { artifact: existing, idempotentReplay: true };
+        }
+
+        const mergedMetadata: Record<string, unknown> = {
+          ...(input.metadata ?? {}),
+          idempotencyKey,
+          baselineId,
+          baselineCommitSha: normalizedBaselineCommitSha,
+          baselineTreeSha: normalizedBaselineTreeSha,
+          ...(normalizedTreeSha !== undefined ? { gitTreeSha: normalizedTreeSha } : {}),
+          ...(input.manifestEventId !== undefined ? { manifestEventId: input.manifestEventId } : {})
+        };
+
+        const res = await tx.query<ProductArtifactRow>(
+          `
+          INSERT INTO product_artifacts (
+            id, project_id, feature_record_id, spec_revision_id, spec_revision, snapshot_hash,
+            task_id, attempt_id, build_record_id, git_commit_sha, artifact_type, storage_backend,
+            storage_ref, file_name, byte_length, sha256, build_target, unity_version,
+            build_configuration, signing_status, metadata_json, created_by
+          )
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22)
+          RETURNING *
+          `,
+          [
+            id,
+            input.projectId,
+            input.featureRecordId,
+            input.specRevisionId,
+            input.specRevision,
+            normalizedSnapshotHash,
+            input.taskId,
+            input.attemptId,
+            null,
+            normalizedCommitSha,
+            input.artifactType,
+            input.storageBackend,
+            input.storageRef,
+            input.fileName,
+            input.byteLength,
+            normalizedSha256,
+            null,
+            null,
+            null,
+            "not_applicable",
+            JSON.stringify(mergedMetadata),
+            input.createdBy
+          ]
+        );
+        const row = res.rows[0];
+        if (row === undefined) {
+          throw new RepositoryError(
+            "DB_TRANSACTION_FAILED",
+            "Failed to register non-build product_artifacts row."
+          );
+        }
+
+        // Tier 9: Append-only audit_events strictly LAST.
+        await tx.query(
+          `
+          INSERT INTO audit_events (
+            id, project_id, feature_record_id, spec_revision_id, task_id, attempt_id, event_type, actor, payload_json
+          )
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+          `,
+          [
+            randomUUID(),
+            input.projectId,
+            input.featureRecordId,
+            input.specRevisionId,
+            input.taskId,
+            input.attemptId,
+            "artifact.registered",
+            input.createdBy,
+            JSON.stringify({
+              artifact_id: id,
+              artifact_type: input.artifactType,
+              storage_ref: input.storageRef,
+              sha256: normalizedSha256,
+              signing_status: "not_applicable",
+              baseline_id: baselineId,
+              baseline_commit_sha: normalizedBaselineCommitSha,
+              baseline_tree_sha: normalizedBaselineTreeSha,
+              git_commit_sha: normalizedCommitSha,
+              idempotency_key: idempotencyKey
+            })
+          ]
+        );
+
+        return { artifact: mapArtifactRow(row), idempotentReplay: false };
+      },
+      { operation: "registerVerifiedNonBuildArtifact", retryOnLockFailure: true }
+    );
+  }
+
+  /**
    * Atomically persists a verified PASS build record and its immutable product artifact
    * within a single PostgreSQL transaction, strictly enforcing canonical ascending lock order
    * (Phase 4 Architecture v1.0 Section 12.3, P4-T02):
@@ -509,6 +1000,7 @@ export class ArtifactsReleaseRepository {
     };
     readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
     readonly requireActiveSpecRevision?: boolean;
+    readonly provenanceValidator?: (tx: SqlExecutor) => Promise<void>;
   }): Promise<{ readonly build: BuildRecord; readonly artifact: ProductArtifactRecord }> {
     const buildId = input.build.id ?? randomUUID();
     const artifactId = input.artifact.id ?? randomUUID();
@@ -853,6 +1345,10 @@ export class ArtifactsReleaseRepository {
           }
         }
 
+        if (input.provenanceValidator !== undefined) {
+          await input.provenanceValidator(tx);
+        }
+
         // Tier 8: Atomic authoritative inserts (`build_records` -> `product_artifacts`) BEFORE Tier 9.
         const buildRes = await tx.query<BuildRecordRow>(
           `
@@ -1074,6 +1570,8 @@ export class ArtifactsReleaseRepository {
     input: Omit<ReleaseApprovalRecord, "id" | "decidedAt"> & {
       readonly id?: string;
       readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+      readonly provenanceValidator?: (tx: SqlExecutor) => Promise<void>;
+      readonly identityVerificationAudit?: VerifiedApprovalAuditMetadata | undefined;
     }
   ): Promise<ReleaseApprovalRecord> {
     const id = input.id ?? randomUUID();
@@ -1182,6 +1680,9 @@ export class ArtifactsReleaseRepository {
               );
             }
           }
+          if (input.provenanceValidator !== undefined) {
+            await input.provenanceValidator(tx);
+          }
         }
 
         const res = await tx.query<ReleaseApprovalRow>(
@@ -1235,7 +1736,10 @@ export class ArtifactsReleaseRepository {
               artifact_id: input.artifactId,
               artifact_sha256: input.artifactSha256,
               release_channel: input.releaseChannel,
-              identity_assurance_level: input.identityAssuranceLevel
+              identity_assurance_level: input.identityAssuranceLevel,
+              ...(input.identityVerificationAudit !== undefined
+                ? { identity_verification: input.identityVerificationAudit }
+                : {})
             })
           ]
         );
@@ -1271,6 +1775,139 @@ export class ArtifactsReleaseRepository {
       [artifactId, releaseChannel]
     );
     return res.rows[0] !== undefined ? mapReleaseApprovalRow(res.rows[0]) : undefined;
+  }
+
+  public async getReleaseApprovalById(
+    releaseApprovalId: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<ReleaseApprovalRecord | undefined> {
+    const res = await executor.query<ReleaseApprovalRow>(
+      "SELECT * FROM release_approvals WHERE id = $1",
+      [releaseApprovalId]
+    );
+    return res.rows[0] !== undefined ? mapReleaseApprovalRow(res.rows[0]) : undefined;
+  }
+
+  public async getApprovedPublishForArtifact(
+    signedArtifactId: string,
+    storeTarget: StorePublishTarget,
+    releaseChannel: string,
+    executor: SqlExecutor = this.#db
+  ): Promise<PublishApprovalRecord | undefined> {
+    const res = await executor.query<PublishApprovalRow>(
+      `
+      SELECT * FROM publish_approvals
+      WHERE signed_artifact_id = $1
+        AND store_target = $2
+        AND release_channel = $3
+        AND decision = 'approved'
+      LIMIT 1
+      `,
+      [signedArtifactId, storeTarget, releaseChannel]
+    );
+    return res.rows[0] !== undefined ? mapPublishApprovalRow(res.rows[0]) : undefined;
+  }
+
+  public async findPassSigningEventForSignedArtifact(
+    input: {
+      readonly projectId: string;
+      readonly featureRecordId: string;
+      readonly specRevisionId: string;
+      readonly signedArtifactId: string;
+      readonly releaseChannel: string;
+      readonly releaseApprovalId?: string | undefined;
+    },
+    executor: SqlExecutor = this.#db
+  ): Promise<SigningEventRecord | undefined> {
+    const res = await executor.query<SigningEventRow>(
+      `
+      SELECT *
+      FROM signing_events
+      WHERE status = 'PASS'
+        AND project_id = $1
+        AND feature_record_id = $2
+        AND spec_revision_id = $3
+        AND signed_artifact_id = $4
+        AND release_channel = $5
+        AND ($6::uuid IS NULL OR release_approval_id = $6::uuid)
+      ORDER BY created_at DESC
+      LIMIT 1
+      `,
+      [
+        input.projectId,
+        input.featureRecordId,
+        input.specRevisionId,
+        input.signedArtifactId,
+        input.releaseChannel,
+        input.releaseApprovalId ?? null
+      ]
+    );
+    return res.rows[0] !== undefined ? mapSigningEventRow(res.rows[0]) : undefined;
+  }
+
+  public async findApprovalIdentityAuditMetadata(
+    input: {
+      readonly projectId: string;
+      readonly featureRecordId: string;
+      readonly approvalKind: "release" | "publish";
+      readonly approvalId: string;
+    },
+    executor: SqlExecutor = this.#db
+  ): Promise<VerifiedApprovalAuditMetadata | null> {
+    const idField = input.approvalKind === "release" ? "release_approval_id" : "publish_approval_id";
+    const eventTypes =
+      input.approvalKind === "release"
+        ? ["release.approved", "release.rejected"]
+        : ["publish.approved", "publish.rejected"];
+    const res = await executor.query<{ readonly payload_json: Readonly<Record<string, unknown>> }>(
+      `
+      SELECT payload_json
+      FROM audit_events
+      WHERE project_id = $1
+        AND feature_record_id = $2
+        AND event_type = ANY($3::text[])
+        AND payload_json->>$4 = $5
+      ORDER BY created_at DESC
+      LIMIT 1
+      `,
+      [input.projectId, input.featureRecordId, eventTypes, idField, input.approvalId]
+    );
+    return extractVerifiedApprovalAuditMetadata(res.rows[0]?.payload_json);
+  }
+
+  /**
+   * Read-only durable replay guard backed by append-only `audit_events` (`SEC-CLI-01`).
+   * Detects any prior consumption of the same cryptographic evidence digest or nonce/jti
+   * across release and publish approvals.
+   */
+  public async checkApprovalIdentityReplay(
+    input: ApprovalReplayCheckInput,
+    executor: SqlExecutor = this.#db
+  ): Promise<ApprovalReplayCheckResult> {
+    const res = await executor.query<{
+      readonly id: string;
+      readonly event_type: string;
+    }>(
+      `
+      SELECT id, event_type
+      FROM audit_events
+      WHERE event_type IN ('release.approved', 'release.rejected', 'publish.approved', 'publish.rejected')
+        AND (
+          payload_json->'identity_verification'->>'evidence_digest_sha256' = $1
+          OR ($2::text IS NOT NULL AND payload_json->'identity_verification'->>'nonce_or_jti' = $2::text)
+        )
+      LIMIT 1
+      `,
+      [input.evidenceDigestSha256, input.nonceOrJti]
+    );
+    const conflict = res.rows[0];
+    if (conflict !== undefined) {
+      return {
+        replayed: true,
+        reason: `Approval identity evidence digest or nonce/jti was already consumed by audit event "${conflict.id}" (${conflict.event_type}); approval evidence cannot be replayed.`
+      };
+    }
+    return { replayed: false };
   }
 
   public async recordSigningEvent(
@@ -1542,6 +2179,152 @@ export class ArtifactsReleaseRepository {
   }
 
   /**
+   * Authoritative Phase C-1 pre-promotion DB revalidation for release signing (P4-T09 P1-04).
+   *
+   * Executes strictly BEFORE any persistent artifact-store promotion (`storeArtifactFile` /
+   * `stageSignedOutput`) in canonical ascending lock order (`T2(S) -> T3(S) -> T4a(S) ->
+   * T4b(S) -> T5(S) -> T8(FOR SHARE)`) with zero writes and zero external I/O.
+   */
+  public async revalidateReleaseSignPhaseC(input: {
+    readonly projectId: string;
+    readonly featureRecordId: string;
+    readonly specRevisionId: string;
+    readonly sourceArtifactId: string;
+    readonly sourceArtifactSha256: string;
+    readonly releaseApprovalId: string | null;
+    readonly releaseChannel: string;
+    readonly requireVerifiedApproverIdentity?: boolean;
+    readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+    readonly provenanceValidator?: (tx: SqlExecutor) => Promise<void>;
+  }): Promise<void> {
+    return runPureDbTransaction(
+      this.#db,
+      async (tx) => {
+        const gov = await lockFeatureGovernanceRowsForShare(tx, {
+          projectId: input.projectId,
+          featureRecordId: input.featureRecordId,
+          specRevisionId: input.specRevisionId,
+          ...(input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : {})
+        });
+        if (
+          gov.featureRow !== undefined &&
+          gov.featureRow.active_spec_revision_id !== undefined &&
+          gov.featureRow.active_spec_revision_id !== input.specRevisionId
+        ) {
+          throw new ReleaseGateError(
+            "REL_STALE_SUPERSEDED_REVISION",
+            `Phase C pre-promotion revalidation rejected: spec_revision "${input.specRevisionId}" is no longer the active approved revision on feature "${input.featureRecordId}".`
+          );
+        }
+
+        await tx.query(
+          "SELECT id FROM tasks WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
+          [input.specRevisionId]
+        );
+
+        const linkedBuildRes = await tx.query<BuildRecordRow>(
+          `
+          SELECT br.*
+          FROM build_records br
+          WHERE br.id = (SELECT build_record_id FROM product_artifacts WHERE id = $1)
+          FOR SHARE OF br
+          `,
+          [input.sourceArtifactId]
+        );
+        const linkedBuild = linkedBuildRes.rows[0];
+
+        const sourceRes = await tx.query<ProductArtifactRow>(
+          "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
+          [input.sourceArtifactId]
+        );
+        const sourceArtifact = sourceRes.rows[0];
+        if (sourceArtifact === undefined) {
+          throw new RepositoryError(
+            "DB_NOT_FOUND",
+            `Phase C pre-promotion revalidation rejected: source artifact "${input.sourceArtifactId}" was not found.`
+          );
+        }
+        if (
+          !RELEASE_ELIGIBLE_ARTIFACT_TYPES.has(sourceArtifact.artifact_type) ||
+          sourceArtifact.project_id !== input.projectId ||
+          sourceArtifact.feature_record_id !== input.featureRecordId ||
+          sourceArtifact.spec_revision_id !== input.specRevisionId ||
+          sourceArtifact.sha256 !== input.sourceArtifactSha256
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Phase C pre-promotion revalidation rejected: source artifact "${input.sourceArtifactId}" ownership, type, or SHA-256 mismatch.`
+          );
+        }
+        if (!isProductionEligibleBuildConfiguration(sourceArtifact.build_configuration)) {
+          throw new ReleaseGateError(
+            "REL_DEVELOPMENT_BUILD_FORBIDDEN",
+            `Phase C pre-promotion revalidation rejected: source artifact "${input.sourceArtifactId}" has ineligible build_configuration="${String(sourceArtifact.build_configuration)}".`
+          );
+        }
+        if (sourceArtifact.build_record_id !== null) {
+          if (
+            linkedBuild === undefined ||
+            linkedBuild.id !== sourceArtifact.build_record_id ||
+            linkedBuild.project_id !== input.projectId ||
+            linkedBuild.feature_record_id !== input.featureRecordId ||
+            linkedBuild.spec_revision_id !== input.specRevisionId ||
+            linkedBuild.build_status !== "PASS" ||
+            !isProductionEligibleBuildConfiguration(linkedBuild.build_configuration)
+          ) {
+            throw new ReleaseGateError(
+              "REL_DEVELOPMENT_BUILD_FORBIDDEN",
+              `Phase C pre-promotion revalidation rejected: linked build_records row "${sourceArtifact.build_record_id}" is ineligible for production signing.`
+            );
+          }
+        }
+
+        if (input.releaseApprovalId === null) {
+          throw new ReleaseGateError(
+            "REL_APPROVAL_MISSING",
+            "Phase C pre-promotion revalidation rejected: an approved release_approval_id is mandatory."
+          );
+        }
+        const approvalRes = await tx.query<ReleaseApprovalRow>(
+          "SELECT * FROM release_approvals WHERE id = $1 FOR SHARE",
+          [input.releaseApprovalId]
+        );
+        const approval = approvalRes.rows[0];
+        if (
+          approval === undefined ||
+          approval.decision !== "approved" ||
+          approval.project_id !== input.projectId ||
+          approval.feature_record_id !== input.featureRecordId ||
+          approval.spec_revision_id !== input.specRevisionId ||
+          approval.artifact_id !== input.sourceArtifactId ||
+          approval.artifact_sha256 !== input.sourceArtifactSha256 ||
+          approval.release_channel !== input.releaseChannel
+        ) {
+          throw new ReleaseGateError(
+            "REL_APPROVAL_MISSING",
+            `Phase C pre-promotion revalidation rejected: release approval "${input.releaseApprovalId}" is missing, not approved, or does not match source artifact/channel.`
+          );
+        }
+        if (
+          input.requireVerifiedApproverIdentity === true &&
+          approval.identity_assurance_level !== "verified_ci_oidc" &&
+          approval.identity_assurance_level !== "verified_signed_approver"
+        ) {
+          throw new ReleaseGateError(
+            "REL_UNTRUSTED_APPROVER_IDENTITY",
+            `Phase C pre-promotion revalidation rejected: release approval "${input.releaseApprovalId}" used unverified identity level "${approval.identity_assurance_level}".`
+          );
+        }
+
+        if (input.provenanceValidator !== undefined) {
+          await input.provenanceValidator(tx);
+        }
+      },
+      { operation: "revalidateReleaseSignPhaseC", retryOnLockFailure: true }
+    );
+  }
+
+  /**
    * Atomically registers a new immutable `production_signed` `product_artifacts` record AND
    * its linked `PASS` `signing_events` record (plus audit events) inside ONE PostgreSQL
    * transaction (V3R-001 Failure Scenario 15).
@@ -1560,7 +2343,9 @@ export class ArtifactsReleaseRepository {
     > & {
       readonly id?: string;
     };
+    readonly requireVerifiedApproverIdentity?: boolean;
     readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+    readonly provenanceValidator?: (tx: SqlExecutor) => Promise<void>;
   }): Promise<{
     readonly signedArtifact: ProductArtifactRecord;
     readonly signingEvent: SigningEventRecord;
@@ -1705,6 +2490,20 @@ export class ArtifactsReleaseRepository {
             "DB_CONSTRAINT_VIOLATION",
             `Refused signed artifact registration: release approval "${input.signingEvent.releaseApprovalId}" is missing, not approved, or does not match source artifact/channel.`
           );
+        }
+        if (
+          input.requireVerifiedApproverIdentity === true &&
+          approval.identity_assurance_level !== "verified_ci_oidc" &&
+          approval.identity_assurance_level !== "verified_signed_approver"
+        ) {
+          throw new ReleaseGateError(
+            "REL_UNTRUSTED_APPROVER_IDENTITY",
+            `Refused signed artifact registration: release approval "${input.signingEvent.releaseApprovalId}" used unverified identity level "${approval.identity_assurance_level}".`
+          );
+        }
+
+        if (input.provenanceValidator !== undefined) {
+          await input.provenanceValidator(tx);
         }
 
         // Tier 8 INSERTs (`product_artifacts` -> `signing_events`) strictly BEFORE Tier 9 `audit_events`.
@@ -1859,160 +2658,230 @@ export class ArtifactsReleaseRepository {
   }
 
   public async recordPublishApproval(
-    input: Omit<PublishApprovalRecord, "id" | "decidedAt"> & { readonly id?: string }
+    input: Omit<PublishApprovalRecord, "id" | "decidedAt"> & {
+      readonly id?: string;
+      readonly requireVerifiedApproverIdentity?: boolean;
+      readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+      readonly provenanceValidator?: (tx: SqlExecutor) => Promise<void>;
+      readonly identityVerificationAudit?: VerifiedApprovalAuditMetadata | undefined;
+    }
   ): Promise<PublishApprovalRecord> {
     const id = input.id ?? randomUUID();
-    return this.#db.withTransaction(async (tx) => {
-      const releaseRes = await tx.query<ReleaseApprovalRow>(
-        "SELECT * FROM release_approvals WHERE id = $1 FOR SHARE",
-        [input.releaseApprovalId]
-      );
-      const releaseApproval = releaseRes.rows[0];
-      if (releaseApproval === undefined) {
-        throw new RepositoryError(
-          "DB_NOT_FOUND",
-          `Cannot record publish approval: release approval "${input.releaseApprovalId}" was not found.`
-        );
-      }
-      if (
-        releaseApproval.project_id !== input.projectId ||
-        releaseApproval.feature_record_id !== input.featureRecordId ||
-        releaseApproval.spec_revision_id !== input.specRevisionId ||
-        releaseApproval.release_channel !== input.releaseChannel
-      ) {
-        throw new RepositoryError(
-          "DB_CONSTRAINT_VIOLATION",
-          `Refused publish approval: release approval "${input.releaseApprovalId}" ownership or release channel mismatch.`
-        );
-      }
-      if (releaseApproval.decision !== "approved") {
-        throw new RepositoryError(
-          "DB_CONSTRAINT_VIOLATION",
-          `Refused publish approval: release approval "${input.releaseApprovalId}" has decision="${releaseApproval.decision}", expected "approved".`
-        );
-      }
+    return runPureDbTransaction(
+      this.#db,
+      async (tx) => {
+        if (
+          input.requireVerifiedApproverIdentity === true &&
+          input.decision === "approved" &&
+          input.identityAssuranceLevel !== "verified_ci_oidc" &&
+          input.identityAssuranceLevel !== "verified_signed_approver"
+        ) {
+          throw new ReleaseGateError(
+            "REL_UNTRUSTED_APPROVER_IDENTITY",
+            `Refused publish approval: identityAssuranceLevel="${input.identityAssuranceLevel}" is unverified.`
+          );
+        }
 
-      const signedRes = await tx.query<ProductArtifactRow>(
-        "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
-        [input.signedArtifactId]
-      );
-      const signedArtifact = signedRes.rows[0];
-      if (signedArtifact === undefined) {
-        throw new RepositoryError(
-          "DB_NOT_FOUND",
-          `Cannot record publish approval: signed artifact "${input.signedArtifactId}" was not found.`
-        );
-      }
-      if (
-        signedArtifact.project_id !== input.projectId ||
-        signedArtifact.feature_record_id !== input.featureRecordId ||
-        signedArtifact.spec_revision_id !== input.specRevisionId ||
-        signedArtifact.sha256 !== input.signedArtifactSha256
-      ) {
-        throw new RepositoryError(
-          "DB_CONSTRAINT_VIOLATION",
-          `Refused publish approval: signed artifact "${input.signedArtifactId}" ownership or SHA-256 mismatch.`
-        );
-      }
-      if (signedArtifact.signing_status !== "production_signed") {
-        throw new RepositoryError(
-          "DB_CONSTRAINT_VIOLATION",
-          `Refused publish approval: artifact "${input.signedArtifactId}" has signing_status="${signedArtifact.signing_status}", expected "production_signed".`
-        );
-      }
+        // Canonical ascending pre-locking: T2(S) -> T3(S) -> T4a(S) -> [T4b(S)] -> T5(S) BEFORE T8.
+        if (input.tier4bLockHook !== undefined || input.provenanceValidator !== undefined) {
+          const gov = await lockFeatureGovernanceRowsForShare(tx, {
+            projectId: input.projectId,
+            featureRecordId: input.featureRecordId,
+            specRevisionId: input.specRevisionId,
+            ...(input.tier4bLockHook !== undefined ? { tier4bLockHook: input.tier4bLockHook } : {})
+          });
+          if (
+            input.decision === "approved" &&
+            gov.featureRow !== undefined &&
+            gov.featureRow.active_spec_revision_id !== undefined &&
+            gov.featureRow.active_spec_revision_id !== input.specRevisionId
+          ) {
+            throw new ReleaseGateError(
+              "REL_STALE_SUPERSEDED_REVISION",
+              `Refused publish approval: spec_revision "${input.specRevisionId}" is not the active approved revision on feature "${input.featureRecordId}".`
+            );
+          }
+          await tx.query(
+            "SELECT id FROM tasks WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
+            [input.specRevisionId]
+          );
+        }
 
-      const signingChainRes = await tx.query<{ id: string }>(
-        `
-        SELECT id
-        FROM signing_events
-        WHERE status = 'PASS'
-          AND project_id = $1
-          AND feature_record_id = $2
-          AND spec_revision_id = $3
-          AND release_approval_id = $4
-          AND source_artifact_id = $5
-          AND signed_artifact_id = $6
-          AND signed_artifact_sha256 = $7
-          AND release_channel = $8
-        LIMIT 1
-        FOR SHARE
-        `,
-        [
-          input.projectId,
-          input.featureRecordId,
-          input.specRevisionId,
-          input.releaseApprovalId,
-          releaseApproval.artifact_id,
-          input.signedArtifactId,
-          input.signedArtifactSha256,
-          input.releaseChannel
-        ]
-      );
-      if (signingChainRes.rows.length === 0) {
-        throw new RepositoryError(
-          "DB_CONSTRAINT_VIOLATION",
-          `Refused publish approval: no authoritative PASS signing_events record links release_approval_id="${input.releaseApprovalId}", source_artifact_id="${releaseApproval.artifact_id}", signed_artifact_id="${input.signedArtifactId}", and release_channel="${input.releaseChannel}".`
+        const releaseRes = await tx.query<ReleaseApprovalRow>(
+          "SELECT * FROM release_approvals WHERE id = $1 FOR SHARE",
+          [input.releaseApprovalId]
         );
-      }
+        const releaseApproval = releaseRes.rows[0];
+        if (releaseApproval === undefined) {
+          throw new RepositoryError(
+            "DB_NOT_FOUND",
+            `Cannot record publish approval: release approval "${input.releaseApprovalId}" was not found.`
+          );
+        }
+        if (
+          releaseApproval.project_id !== input.projectId ||
+          releaseApproval.feature_record_id !== input.featureRecordId ||
+          releaseApproval.spec_revision_id !== input.specRevisionId ||
+          releaseApproval.release_channel !== input.releaseChannel
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused publish approval: release approval "${input.releaseApprovalId}" ownership or release channel mismatch.`
+          );
+        }
+        if (releaseApproval.decision !== "approved") {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused publish approval: release approval "${input.releaseApprovalId}" has decision="${releaseApproval.decision}", expected "approved".`
+          );
+        }
+        if (
+          input.requireVerifiedApproverIdentity === true &&
+          input.decision === "approved" &&
+          releaseApproval.identity_assurance_level !== "verified_ci_oidc" &&
+          releaseApproval.identity_assurance_level !== "verified_signed_approver"
+        ) {
+          throw new ReleaseGateError(
+            "REL_UNTRUSTED_APPROVER_IDENTITY",
+            `Refused publish approval: underlying release approval "${input.releaseApprovalId}" used unverified identity "${releaseApproval.identity_assurance_level}".`
+          );
+        }
 
-      const res = await tx.query<PublishApprovalRow>(
-        `
-        INSERT INTO publish_approvals (
-          id, project_id, feature_record_id, spec_revision_id, release_approval_id,
-          signed_artifact_id, signed_artifact_sha256, store_target, release_channel,
-          decision, actor, identity_assurance_level, note, idempotency_key
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        RETURNING *
-        `,
-        [
-          id,
-          input.projectId,
-          input.featureRecordId,
-          input.specRevisionId,
-          input.releaseApprovalId,
-          input.signedArtifactId,
-          input.signedArtifactSha256,
-          input.storeTarget,
-          input.releaseChannel,
-          input.decision,
-          input.actor,
-          input.identityAssuranceLevel,
-          input.note,
-          input.idempotencyKey
-        ]
-      );
-      const row = res.rows[0];
-      if (row === undefined) {
-        throw new RepositoryError("DB_TRANSACTION_FAILED", "Failed to persist publish_approvals row.");
-      }
+        const signedRes = await tx.query<ProductArtifactRow>(
+          "SELECT * FROM product_artifacts WHERE id = $1 FOR SHARE",
+          [input.signedArtifactId]
+        );
+        const signedArtifact = signedRes.rows[0];
+        if (signedArtifact === undefined) {
+          throw new RepositoryError(
+            "DB_NOT_FOUND",
+            `Cannot record publish approval: signed artifact "${input.signedArtifactId}" was not found.`
+          );
+        }
+        if (
+          signedArtifact.project_id !== input.projectId ||
+          signedArtifact.feature_record_id !== input.featureRecordId ||
+          signedArtifact.spec_revision_id !== input.specRevisionId ||
+          signedArtifact.sha256 !== input.signedArtifactSha256
+        ) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused publish approval: signed artifact "${input.signedArtifactId}" ownership or SHA-256 mismatch.`
+          );
+        }
+        if (signedArtifact.signing_status !== "production_signed") {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused publish approval: artifact "${input.signedArtifactId}" has signing_status="${signedArtifact.signing_status}", expected "production_signed".`
+          );
+        }
 
-      await tx.query(
-        `
-        INSERT INTO audit_events (
-          id, project_id, feature_record_id, spec_revision_id, event_type, actor, payload_json
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
-        `,
-        [
-          randomUUID(),
-          input.projectId,
-          input.featureRecordId,
-          input.specRevisionId,
-          `publish.${input.decision}`,
-          input.actor,
-          JSON.stringify({
-            publish_approval_id: id,
-            release_approval_id: input.releaseApprovalId,
-            signed_artifact_id: input.signedArtifactId,
-            store_target: input.storeTarget,
-            release_channel: input.releaseChannel
-          })
-        ]
-      );
+        const signingChainRes = await tx.query<{ id: string }>(
+          `
+          SELECT id
+          FROM signing_events
+          WHERE status = 'PASS'
+            AND project_id = $1
+            AND feature_record_id = $2
+            AND spec_revision_id = $3
+            AND release_approval_id = $4
+            AND source_artifact_id = $5
+            AND signed_artifact_id = $6
+            AND signed_artifact_sha256 = $7
+            AND release_channel = $8
+          LIMIT 1
+          FOR SHARE
+          `,
+          [
+            input.projectId,
+            input.featureRecordId,
+            input.specRevisionId,
+            input.releaseApprovalId,
+            releaseApproval.artifact_id,
+            input.signedArtifactId,
+            input.signedArtifactSha256,
+            input.releaseChannel
+          ]
+        );
+        if (signingChainRes.rows.length === 0) {
+          throw new RepositoryError(
+            "DB_CONSTRAINT_VIOLATION",
+            `Refused publish approval: no authoritative PASS signing_events record links release_approval_id="${input.releaseApprovalId}", source_artifact_id="${releaseApproval.artifact_id}", signed_artifact_id="${input.signedArtifactId}", and release_channel="${input.releaseChannel}".`
+          );
+        }
 
-      return mapPublishApprovalRow(row);
-    });
+        if (input.decision === "approved" && input.provenanceValidator !== undefined) {
+          await input.provenanceValidator(tx);
+        }
+
+        const res = await tx.query<PublishApprovalRow>(
+          `
+          INSERT INTO publish_approvals (
+            id, project_id, feature_record_id, spec_revision_id, release_approval_id,
+            signed_artifact_id, signed_artifact_sha256, store_target, release_channel,
+            decision, actor, identity_assurance_level, note, idempotency_key
+          )
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+          RETURNING *
+          `,
+          [
+            id,
+            input.projectId,
+            input.featureRecordId,
+            input.specRevisionId,
+            input.releaseApprovalId,
+            input.signedArtifactId,
+            input.signedArtifactSha256,
+            input.storeTarget,
+            input.releaseChannel,
+            input.decision,
+            input.actor,
+            input.identityAssuranceLevel,
+            input.note,
+            input.idempotencyKey
+          ]
+        );
+        const row = res.rows[0];
+        if (row === undefined) {
+          throw new RepositoryError(
+            "DB_TRANSACTION_FAILED",
+            "Failed to persist publish_approvals row."
+          );
+        }
+
+        await tx.query(
+          `
+          INSERT INTO audit_events (
+            id, project_id, feature_record_id, spec_revision_id, event_type, actor, payload_json
+          )
+          VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)
+          `,
+          [
+            randomUUID(),
+            input.projectId,
+            input.featureRecordId,
+            input.specRevisionId,
+            `publish.${input.decision}`,
+            input.actor,
+            JSON.stringify({
+              publish_approval_id: id,
+              release_approval_id: input.releaseApprovalId,
+              signed_artifact_id: input.signedArtifactId,
+              signed_artifact_sha256: input.signedArtifactSha256,
+              store_target: input.storeTarget,
+              release_channel: input.releaseChannel,
+              identity_assurance_level: input.identityAssuranceLevel,
+              ...(input.identityVerificationAudit !== undefined
+                ? { identity_verification: input.identityVerificationAudit }
+                : {})
+            })
+          ]
+        );
+
+        return mapPublishApprovalRow(row);
+      },
+      { operation: "recordPublishApproval", retryOnLockFailure: true }
+    );
   }
 
   public async listPublishApprovalsByFeature(

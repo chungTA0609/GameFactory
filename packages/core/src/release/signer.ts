@@ -805,7 +805,13 @@ export class AndroidReleaseSigner {
         : {}),
       actualArtifactSha256: sourceSha256,
       releaseChannel: request.releaseChannel,
-      releaseApproval: request.releaseApproval
+      releaseApproval: request.releaseApproval,
+      ...(request.factoryConfig.signing?.approverIdentity !== undefined
+        ? { approverIdentityTrust: request.factoryConfig.signing.approverIdentity }
+        : {}),
+      ...(request.releaseApprovalIdentityAudit !== undefined
+        ? { releaseApprovalIdentityAudit: request.releaseApprovalIdentityAudit }
+        : {})
     });
 
     if (!gate.allowed) {

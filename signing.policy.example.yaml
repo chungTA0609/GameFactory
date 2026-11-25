@@ -53,3 +53,32 @@ publishing:
     - "internal_distribution"
     - "google_play"
     - "app_store_connect"
+
+# Verified Approver Identity Policy Reference (SEC-CLI-01 / REM-T01).
+# Authoritative runtime trust configuration lives under `signing.approverIdentity` in factory.config.yaml.
+# Public keys and issuer metadata ONLY — never store private keys or raw JWTs in YAML.
+approver_identity:
+  supported_verified_levels:
+    - "verified_signed_approver"
+    - "verified_ci_oidc"
+  allow_unverified_fallback_on_error: false
+  ci_oidc_workload_equals_human_approval: false
+  signed_approval_algorithms:
+    - "ed25519"
+    - "ecdsa-p256"
+    - "ecdsa-p384"
+    - "rsa-pss-sha256"
+  oidc_jwt_algorithms:
+    - "RS256"
+    - "PS256"
+    - "ES256"
+    - "ES384"
+    - "EdDSA"
+  max_signed_approval_validity_seconds: 3600
+  max_clock_skew_seconds: 60
+  require_nonce_and_replay_protection: true
+  trusted_approver_placeholder: "<REPLACE_WITH_HUMAN_APPROVER_ID>"
+  signed_approver_public_key_path_placeholder: "<REPLACE_WITH_PUBLIC_KEY_PEM_PATH>"
+  oidc_issuer_placeholder: "https://token.actions.githubusercontent.com"
+  oidc_audience_placeholder: "<REPLACE_WITH_FACTORY_OIDC_AUDIENCE>"
+  oidc_workload_subject_placeholder: "<REPLACE_WITH_AUTHORIZED_WORKLOAD_SUBJECT>"

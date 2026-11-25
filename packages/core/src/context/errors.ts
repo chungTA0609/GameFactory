@@ -5,7 +5,10 @@ export type ContextErrorCode =
   | "CTX_SCOPE_VIOLATION"
   | "CTX_INVALID_REWORK_LINKAGE"
   | "CTX_BUDGET_INVALID"
-  | "CTX_SECRET_LEAK_PREVENTED";
+  | "CTX_SECRET_LEAK_PREVENTED"
+  | "CTX_UPSTREAM_CONTEXT_INVALID"
+  | "CTX_UPSTREAM_BASELINE_INVALID"
+  | "CTX_UPSTREAM_LINEAGE_INVALID";
 
 export interface ContextErrorDetails {
   readonly taskId?: string;
@@ -13,6 +16,11 @@ export interface ContextErrorDetails {
   readonly attemptId?: string;
   readonly specRevisionId?: string;
   readonly sourceReviewActionId?: string | null;
+  readonly upstreamTaskId?: string;
+  readonly upstreamAttemptId?: string;
+  readonly baselineVerdict?: string;
+  readonly reasonCode?: string;
+  readonly path?: string;
 }
 
 export class ContextError extends Error {

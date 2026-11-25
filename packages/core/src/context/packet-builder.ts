@@ -15,8 +15,10 @@ import {
   type BuildTaskPacketInput,
   type PromptPrefixMetadata,
   type ReworkFeedbackContext,
-  type StatelessTaskPacket
+  type StatelessTaskPacket,
+  type UpstreamTaskContextPacket
 } from "./types.js";
+import { buildVerifiedUpstreamContext } from "./upstream-context.js";
 
 function sha256Json(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
@@ -328,6 +330,25 @@ export class StatelessTaskPacketBuilder {
         : {})
     });
 
+    // 5b. Optional bounded, hash-verified, strictly READ-ONLY upstream context (P4-T08).
+    //     NEVER modifies or expands `index.taskScope` / `allowedPaths` (`allowedPaths === task.scope`).
+    let upstreamContext: UpstreamTaskContextPacket | undefined;
+    if (input.upstreamContext !== undefined) {
+      upstreamContext = await buildVerifiedUpstreamContext({
+        worktreePath: input.worktreePath,
+        targetTaskId: task.id,
+        targetTaskKey: task.taskKey,
+        targetSpecRevisionId: task.specRevisionId,
+        expectedSpecRevision: input.expectedSpecRevision,
+        expectedSnapshotHash: input.expectedSnapshotHash,
+        ...(input.unityProjectRelativePath !== undefined
+          ? { unityProjectRelativePath: input.unityProjectRelativePath }
+          : {}),
+        ...(input.knownSecrets !== undefined ? { knownSecrets: input.knownSecrets } : {}),
+        request: input.upstreamContext
+      });
+    }
+
     // 6. Mount ONLY explicit task-allowed tools minus deniedTools (no wildcards).
     const deniedSet = new Set((input.deniedTools ?? []).map((t) => t.trim()));
     const toolAllowlist = input.toolAllowlist
@@ -350,6 +371,9 @@ export class StatelessTaskPacketBuilder {
           })
         : null;
 
+    // Strict P4-T08 read/write isolation invariant: allowedPaths derives EXCLUSIVELY from task.scope!
+    const allowedPaths = [...index.taskScope];
+
     const unsignedPacket: Omit<StatelessTaskPacket, "packetHash"> = {
       packetSchemaVersion: TASK_PACKET_SCHEMA_VERSION,
       sessionMode: "fresh_stateless_session",
@@ -368,7 +392,7 @@ export class StatelessTaskPacketBuilder {
       handler: task.handler,
       objective: task.title ?? `Execute approved task ${task.taskKey}`,
       acceptanceCriteria: [...task.acceptance],
-      allowedPaths: [...index.taskScope],
+      allowedPaths,
       toolAllowlist,
       budgetPolicy: {
         maxTokens: task.maxTokens,
@@ -384,6 +408,7 @@ export class StatelessTaskPacketBuilder {
           symbols: f.signatures
         })),
       fileSlices,
+      ...(upstreamContext !== undefined ? { upstreamContext } : {}),
       reworkFeedback,
       errorSlice: boundedErrorSlice,
       outputContract: {

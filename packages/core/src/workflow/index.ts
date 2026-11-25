@@ -11,16 +11,24 @@ export {
   TASK_STATES,
   type ApproveTaskReviewInput,
   type BlockTaskInHumanReviewInput,
+  type CascadeContaminationReason,
+  type CascadeImpactedTaskSummary,
+  type CascadeImpactPreview,
+  type CascadeInvalidatedTaskResult,
+  type CascadeTaskDisposition,
   type CheckFeatureCompletionOptions,
   type CompleteStaticCheckPassInput,
+  type CompleteStaticCheckPassOutputManifestInput,
   type CompleteStaticCheckPassResult,
   type DependencyReleaseEligibility,
+  type TaskOutputManifestEntryInput,
   type EnterStaticCheckInput,
   type FeatureCompletionCheckInput,
   type FeatureCompletionEligibility,
   type HumanReviewDecisionResult,
   type MarkTaskReadyInput,
   type MarkTaskReadyResult,
+  type PreviewCascadeReworkImpactInput,
   type RecordStaticCheckPassInput,
   type RecordTaskFailureInput,
   type RejectTaskForReworkInput,
@@ -33,6 +41,15 @@ export {
   type StartTaskAttemptInput,
   type TransitionAttemptResult
 } from "./types.js";
+
+export {
+  buildCascadeImpactPreview,
+  computeCascadeImpactFingerprint,
+  findLogicalDagDescendants,
+  inspectGitCommitAncestryPreTx,
+  type BuildCascadeImpactPreviewParams,
+  type CascadeImpactFingerprintInput
+} from "./cascade-rework.js";
 
 export {
   assertHumanReviewActor,

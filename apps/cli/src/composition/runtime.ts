@@ -1,11 +1,7 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import type {
-  BuildSceneJobInput,
-  UnityAndroidOutputFormat,
-  UnitySceneObjectSpec
-} from "@game-factory/contracts";
+import type { UnityAndroidOutputFormat } from "@game-factory/contracts";
 import {
   AndroidReleaseSigner,
   BudgetRetryCoordinator,
@@ -19,6 +15,7 @@ import {
   LocalContentAddressedArtifactStore,
   MultiProjectError,
   normalizeForFsCompare,
+  ReleaseGateError,
   resolveAndLoadGuardrailPolicy,
   resolveScopedAllowlistForUnityProject,
   resolveUnityProjectRelativePath,
@@ -43,6 +40,9 @@ import {
   type MultiProjectCoordinator,
   type PostgresDatabase,
   type ProjectRecord,
+  type ProviderAvailabilityPreflightPort,
+  type ProviderPreflightCheckInput,
+  type ProviderPreflightCheckResult,
   type StaticCheckStatus,
   type TrustedUnityOperationReceipt
 } from "@game-factory/core";
@@ -75,6 +75,12 @@ import {
 import { parseBridgeCommandLine } from "../doctor.js";
 import { createCiBuildDispatchPort } from "./ci-build-port.js";
 import { HttpFeatureSpecLlmClient } from "./spec-client.js";
+import {
+  createIosBuildMetadataPortWithProvenance,
+  PerTaskConfigError,
+  resolvePerTaskAssetIds,
+  resolveWorktreeConfinedSceneJob
+} from "./task-config.js";
 
 export interface CreateProductionRuntimeOptions {
   readonly config: FactoryConfig;
@@ -97,6 +103,7 @@ export interface CreateProductionRuntimeOptions {
   readonly androidBuildMode?: "development" | "release_unsigned" | "release_candidate";
   readonly sceneBuildJobPath?: string;
   readonly specLlmClient?: FeatureSpecLlmClient;
+  readonly providerPreflight?: ProviderAvailabilityPreflightPort;
 }
 
 export interface ProductionFactoryRuntime {
@@ -131,6 +138,7 @@ export interface ProductionFactoryRuntime {
   readonly codexExecutor: CodexCoreComplexExecutor;
   readonly antigravityExecutor: AntigravitySmallLocalExecutor;
   readonly statelessWorker: StatelessCodeSceneWorker | null;
+  readonly providerPreflight: ProviderAvailabilityPreflightPort;
   readonly dispatcher: RuleBasedTaskDispatcher;
   readonly releaseSigner: AndroidReleaseSigner;
 }
@@ -181,116 +189,6 @@ function buildAntigravityStdioConfig(
     ...(agy.modelMaxRetries !== undefined ? { modelMaxRetries: agy.modelMaxRetries } : {}),
     ...(agy.agyBinary !== undefined ? { agyBinary: agy.agyBinary } : {}),
     baseEnv: env
-  };
-}
-
-function parseSceneBuildJobFile(filePath: string): BuildSceneJobInput {
-  const resolved = resolve(filePath);
-  if (!existsSync(resolved)) {
-    throw new Error(`Scene build job file not found: "${resolved}".`);
-  }
-  const raw = JSON.parse(readFileSync(resolved, "utf8")) as Record<string, unknown>;
-  const buildScene =
-    typeof raw["buildScene"] === "object" && raw["buildScene"] !== null
-      ? (raw["buildScene"] as Record<string, unknown>)
-      : raw;
-
-  const scenePath = typeof buildScene["scenePath"] === "string" ? buildScene["scenePath"].trim() : "";
-  if (scenePath.length === 0) {
-    throw new Error(
-      `Invalid scene build job file "${resolved}": "scenePath" must be a non-empty Unity project-relative .unity path.`
-    );
-  }
-  const allowOverwrite = buildScene["allowOverwrite"] === true;
-  const setupRaw = buildScene["setup"];
-  let setup: "empty" | "default_camera_and_light";
-  if (setupRaw === undefined) {
-    setup = "empty";
-  } else if (setupRaw === "empty" || setupRaw === "default_camera_and_light") {
-    setup = setupRaw;
-  } else {
-    throw new Error(
-      `Invalid scene build job file "${resolved}": unsupported "setup" value ${JSON.stringify(setupRaw)}; expected "empty" or "default_camera_and_light".`
-    );
-  }
-
-  if (Array.isArray(buildScene["objects"])) {
-    return {
-      scenePath,
-      allowOverwrite,
-      setup,
-      objects: buildScene["objects"] as readonly UnitySceneObjectSpec[]
-    };
-  }
-
-  // Reconstruct hierarchical UnitySceneObjectSpec[] from flat FactoryBuilderJobDescriptor `nodes[]`.
-  const rawNodes = Array.isArray(buildScene["nodes"])
-    ? (buildScene["nodes"] as Record<string, unknown>[])
-    : [];
-
-  const childIndicesByParent = new Map<number, number[]>();
-  const rootIndices: number[] = [];
-  for (let i = 0; i < rawNodes.length; i += 1) {
-    const parentIndex =
-      typeof rawNodes[i]?.["parentIndex"] === "number" ? (rawNodes[i]!["parentIndex"] as number) : -1;
-    if (parentIndex >= 0 && parentIndex < rawNodes.length) {
-      const list = childIndicesByParent.get(parentIndex) ?? [];
-      list.push(i);
-      childIndicesByParent.set(parentIndex, list);
-    } else {
-      rootIndices.push(i);
-    }
-  }
-
-  const buildSpec = (index: number): UnitySceneObjectSpec => {
-    const n = rawNodes[index]!;
-    const transform: Record<string, unknown> = {};
-    if (n["hasPosition"] === true && typeof n["position"] === "object" && n["position"] !== null) {
-      transform["position"] = n["position"];
-    }
-    if (
-      n["hasRotationEuler"] === true &&
-      typeof n["rotationEuler"] === "object" &&
-      n["rotationEuler"] !== null
-    ) {
-      transform["rotationEuler"] = n["rotationEuler"];
-    }
-    if (n["hasScale"] === true && typeof n["scale"] === "object" && n["scale"] !== null) {
-      transform["scale"] = n["scale"];
-    }
-
-    const childIndices = childIndicesByParent.get(index) ?? [];
-    const children = childIndices.map(buildSpec);
-
-    return {
-      name: String(n["name"] ?? ""),
-      active: typeof n["active"] === "boolean" ? n["active"] : true,
-      ...(typeof n["tag"] === "string" && n["tag"].trim().length > 0 ? { tag: n["tag"] } : {}),
-      ...(typeof n["primitiveType"] === "string" && n["primitiveType"].trim().length > 0
-        ? { primitiveType: n["primitiveType"] as NonNullable<UnitySceneObjectSpec["primitiveType"]> }
-        : {}),
-      ...(Object.keys(transform).length > 0
-        ? { transform: transform as NonNullable<UnitySceneObjectSpec["transform"]> }
-        : {}),
-      ...(Array.isArray(n["components"])
-        ? { components: n["components"] as NonNullable<UnitySceneObjectSpec["components"]> }
-        : {}),
-      ...(Array.isArray(n["scriptComponents"])
-        ? {
-            scriptComponents: n["scriptComponents"] as NonNullable<
-              UnitySceneObjectSpec["scriptComponents"]
-            >
-          }
-        : {}),
-      ...(children.length > 0 ? { children } : {})
-    };
-  };
-
-  return {
-    scenePath,
-    allowOverwrite,
-    setup,
-    objects: rootIndices.map(buildSpec)
   };
 }
 
@@ -522,85 +420,16 @@ export function createProductionFactoryRuntime(
       ? new LocalContentAddressedArtifactStore(resolve(effectiveArtifactsRoot))
       : null;
 
-  const iosMetadataPort: IosBuildMetadataPort = {
-    async recordIosBuild(record) {
-      const outputFormat = record.ipaArtifact !== null ? "ipa" : "xcode_project";
-      const unityVersion = record.unityExportOperation?.builderResult?.unityVersion ?? null;
-      const persistedBuild = await repos.artifactsRelease.recordBuild({
-        projectId: record.projectId,
-        featureRecordId: record.featureRecordId,
-        specRevisionId: record.specRevisionId,
-        specRevision: record.specRevision,
-        snapshotHash: record.snapshotHash,
-        taskId: record.taskId,
-        attemptId: record.attemptId,
-        gitCommitSha: null,
-        buildTarget: "ios",
-        outputFormat,
-        unityVersion,
-        buildConfiguration: "development",
-        buildStatus: record.status,
-        signingStatus: record.signingStatus,
-        summary: record.summary,
-        errorSlice: null,
-        durationMs: record.durationMs,
-        createdBy: "factory-cli-ios-pipeline"
-      });
-
-      if (record.status === "PASS" && record.ipaArtifact !== null) {
-        const feature = await repos.projects.getFeatureById(record.featureRecordId);
-        const featureSlug = feature?.featureId ?? record.featureRecordId;
-        let storageBackend: "local_fs" | "object_storage" = "local_fs";
-        let storageRef = record.ipaArtifact.filePath;
-        let fileName = record.ipaArtifact.fileName;
-        let byteLength = record.ipaArtifact.byteLength;
-        let sha256 = record.ipaArtifact.sha256;
-
-        if (artifactStore !== null) {
-          const stored = await artifactStore.storeArtifactFile({
-            projectKey: project.projectKey,
-            featureId: featureSlug,
-            artifactType: "ipa",
-            sourceFilePath: record.ipaArtifact.filePath,
-            preferredFileName: record.ipaArtifact.fileName,
-            expectedSha256: record.ipaArtifact.sha256
-          });
-          storageBackend = stored.storageBackend;
-          storageRef = stored.storageRef;
-          fileName = stored.fileName;
-          byteLength = stored.byteLength;
-          sha256 = stored.sha256;
-        }
-
-        await repos.artifactsRelease.registerProductArtifact({
-          projectId: record.projectId,
-          featureRecordId: record.featureRecordId,
-          specRevisionId: record.specRevisionId,
-          specRevision: record.specRevision,
-          snapshotHash: record.snapshotHash,
-          taskId: record.taskId,
-          attemptId: record.attemptId,
-          buildRecordId: persistedBuild.id,
-          gitCommitSha: null,
-          artifactType: "ipa",
-          storageBackend,
-          storageRef,
-          fileName,
-          byteLength,
-          sha256,
-          buildTarget: "ios",
-          unityVersion,
-          buildConfiguration: "release",
-          signingStatus: record.signingStatus,
-          metadata: {
-            sourcePath: record.ipaArtifact.filePath,
-            archivePath: record.archivePath
-          },
-          createdBy: "factory-cli-ios-pipeline"
-        });
-      }
+  // Approved P4-DEC-006 Option A: iOS Build Metadata Port with verified 40-hex gitCommitSha parity
+  const iosMetadataPort: IosBuildMetadataPort = createIosBuildMetadataPortWithProvenance({
+    project,
+    repos,
+    artifactStore,
+    resolveExpectedBaselineId: async (specRevisionId) => {
+      const baseline = await repos.sourceBaselines.getVerifiedSourceBaselineByRevision(specRevisionId);
+      return baseline?.id ?? null;
     }
-  };
+  });
 
   const androidBuildPipeline = new AndroidBuildPipeline({ unityAdapter });
   const iosBuildPipeline = new IosBuildPipeline({ unityAdapter });
@@ -838,7 +667,10 @@ export function createProductionFactoryRuntime(
     {
       factoryConfig: config,
       secretStores,
-      ...(antigravityStdio !== undefined ? { stdio: antigravityStdio } : {})
+      ...(antigravityStdio !== undefined ? { stdio: antigravityStdio } : {}),
+      ...(config.providers.antigravity.toolTimeoutMs !== undefined
+        ? { toolTimeoutMs: config.providers.antigravity.toolTimeoutMs }
+        : {})
     },
     {
       specApprovalVerifier: unitySpecAuthorizer,
@@ -946,6 +778,76 @@ export function createProductionFactoryRuntime(
 
         const unityProjectInWorktree = slotWorktreeManager.resolveVerifiedUnityProjectPath();
 
+        // P4-T10: Verify non-quarantined A2 source baseline & resolve per-task `asset_ids -> targetAssetIds`.
+        const specRevision = await repos.specRevisions.getSpecRevisionById(
+          claim.task.specRevisionId
+        );
+        const taskDef = specRevision?.tasksDocument.tasks.find(
+          (t) => t.id === claim.task.taskKey
+        );
+
+        let targetAssetIds: readonly string[] | undefined;
+        try {
+          if (repos.sourceBaselines !== undefined) {
+            const baseline = await repos.sourceBaselines.getVerifiedSourceBaselineByRevision(
+              claim.task.specRevisionId
+            );
+            if (baseline !== undefined) {
+              const quarantines = await repos.sourceBaselines.listQuarantineEventsForRevision(
+                claim.task.specRevisionId
+              );
+              const activeQuar = quarantines.find((ev) => ev.baselineId === baseline.id);
+              if (activeQuar !== undefined) {
+                throw new ReleaseGateError(
+                  "REL_BASELINE_INVALIDATED",
+                  `Active revision "${claim.specRevision}" source baseline "${baseline.id}" is quarantined (${activeQuar.id}); refusing asset_script execution.`
+                );
+              }
+            }
+          }
+          const resolvedAssets = resolvePerTaskAssetIds(taskDef, {
+            assetManifest: specRevision?.assetManifest ?? null,
+            taskScope: claim.task.scope,
+            unityProjectRelativePath
+          });
+          targetAssetIds = resolvedAssets.targetAssetIds;
+        } catch (assetCfgErr) {
+          const cfgCode =
+            assetCfgErr instanceof PerTaskConfigError || assetCfgErr instanceof ReleaseGateError
+              ? assetCfgErr.code
+              : "P4T10_INVALID_ASSET_IDS";
+          const cfgReason =
+            assetCfgErr instanceof Error ? assetCfgErr.message : String(assetCfgErr);
+          await workflow.recordFailure({
+            taskId: activeTask.id,
+            attemptId: activeAttempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: cfgReason,
+            errorSlice: cfgReason
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: activeTask.id,
+            failedAttemptId: activeAttempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: cfgReason
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: cfgReason,
+            errorCode: cfgCode,
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: { llmTokensUsed: 0 }
+          };
+        }
+
         const assetResult = await assetPipeline.executeAssetTask({
           projectId: claim.slot.projectId,
           featureRecordId: claim.slot.featureRecordId,
@@ -958,6 +860,7 @@ export function createProductionFactoryRuntime(
           attemptId: activeAttempt.id,
           taskHandler: "asset_script",
           taskScope: claim.task.scope,
+          ...(targetAssetIds !== undefined ? { targetAssetIds } : {}),
           slotId: claim.slot.slotId,
           worktreePath: branchPrep.worktreePath,
           unityProjectPath: unityProjectInWorktree,
@@ -1203,11 +1106,12 @@ export function createProductionFactoryRuntime(
     }
   };
 
-  // Deterministic CI Build Dispatch Port (`ROUTE_CI_BUILD`, 0 LLM; P3H-002 verified Git source provenance)
+  // Deterministic CI Build Dispatch Port (`ROUTE_CI_BUILD`, 0 LLM; P3H-002 verified Git source provenance + P4-T09 A2 baseline guards)
   const ciBuildDispatchPort = createCiBuildDispatchPort({
     config,
     project,
     expectedRepoRoot: managedProject?.repoRoot ?? project.repoRoot,
+    db,
     repos,
     workflow,
     scheduler,
@@ -1225,19 +1129,85 @@ export function createProductionFactoryRuntime(
     ...(options.androidBuildMode !== undefined
       ? { androidBuildMode: options.androidBuildMode }
       : {}),
+    iosBuildPipeline,
+    iosMetadataPort,
     env
   });
 
-  // Optional Unity Editor Builder step for Codex scene tasks (ADR-08)
+  // Optional Unity Editor Builder step for code_scene tasks (ADR-08 + P4-T10 per-task worktree-confined scene_job_path)
   const resolveUnityBuilderStep = (
     context: DispatchPortContext
   ): AuthorizedUnityBuilderStep | undefined => {
-    if (options.sceneBuildJobPath === undefined) {
+    if (context.claim.task.kind !== "code_scene" && options.sceneBuildJobPath === undefined) {
       return undefined;
     }
-    const jobFilePath = options.sceneBuildJobPath;
     return async (stepInput) => {
-      const payload = parseSceneBuildJobFile(jobFilePath);
+      const specRevision = await repos.specRevisions.getSpecRevisionById(
+        stepInput.claim.task.specRevisionId
+      );
+      const taskDef = specRevision?.tasksDocument.tasks.find(
+        (t) => t.id === stepInput.claim.task.taskKey
+      );
+      if (taskDef?.scene_job_path === undefined && options.sceneBuildJobPath === undefined) {
+        return {
+          status: "PASS",
+          summary: "No per-task scene_job_path or CLI --scene-job configured; Unity builder step skipped.",
+          receipts: [],
+          errorSlice: null
+        };
+      }
+
+      // Reject quarantined A2 baseline before invoking Unity Editor
+      if (repos.sourceBaselines !== undefined) {
+        const baseline = await repos.sourceBaselines.getVerifiedSourceBaselineByRevision(
+          stepInput.claim.task.specRevisionId
+        );
+        if (baseline !== undefined) {
+          const quarantines = await repos.sourceBaselines.listQuarantineEventsForRevision(
+            stepInput.claim.task.specRevisionId
+          );
+          const activeQuar = quarantines.find((ev) => ev.baselineId === baseline.id);
+          if (activeQuar !== undefined) {
+            const msg = `[REL_BASELINE_INVALIDATED] Source baseline "${baseline.id}" is quarantined (${activeQuar.id}); refusing Unity scene builder execution.`;
+            return {
+              status: "BLOCKED",
+              summary: msg,
+              receipts: [],
+              errorSlice: msg
+            };
+          }
+        }
+      }
+
+      let resolvedJob: ReturnType<typeof resolveWorktreeConfinedSceneJob>;
+      try {
+        resolvedJob = resolveWorktreeConfinedSceneJob({
+          worktreePath: stepInput.worktreePath,
+          taskKey: stepInput.claim.task.taskKey,
+          taskKind: stepInput.claim.task.kind,
+          taskSceneJobPath: taskDef?.scene_job_path,
+          fallbackCliSceneBuildJobPath: options.sceneBuildJobPath,
+          unityProjectRelativePath
+        });
+      } catch (jobErr) {
+        const errMsg = jobErr instanceof Error ? jobErr.message : String(jobErr);
+        return {
+          status: "BLOCKED",
+          summary: errMsg,
+          receipts: [],
+          errorSlice: errMsg
+        };
+      }
+
+      if (resolvedJob === undefined) {
+        return {
+          status: "PASS",
+          summary: "No scene job configured.",
+          receipts: [],
+          errorSlice: null
+        };
+      }
+
       const opResult = await unityAdapter.buildScene({
         worktreePath: stepInput.worktreePath,
         unityProjectPath: stepInput.unityProjectPath,
@@ -1260,7 +1230,7 @@ export function createProductionFactoryRuntime(
           taskScope: stepInput.claim.task.scope,
           abortSignal: stepInput.abortSignal
         },
-        payload
+        payload: resolvedJob.payload
       });
       let receipts: readonly TrustedUnityOperationReceipt[] = [];
       if (opResult.provenanceReceipt !== null) {
@@ -1365,11 +1335,213 @@ export function createProductionFactoryRuntime(
         }
       : undefined;
 
+  const providerPreflight: ProviderAvailabilityPreflightPort =
+    options.providerPreflight ?? {
+      async checkProviderAvailability(
+        checkInput: ProviderPreflightCheckInput
+      ): Promise<ProviderPreflightCheckResult> {
+        const checkedAtUtc = new Date().toISOString();
+        const route = checkInput.routingDecision.targetRoute;
+        if (route === "codex_sdk") {
+          if (workerPorts === undefined) {
+            return {
+              available: false,
+              provider: "codex_sdk",
+              failureKind: "invalid_configuration",
+              reason:
+                "Codex worker port is unavailable because paths.worktreesRoot and paths.gitBaseBranch are not configured.",
+              checkedAtUtc
+            };
+          }
+          const codexCfg = config.providers.codex;
+          if (codexCfg.model === undefined || codexCfg.model.trim().length === 0) {
+            return {
+              available: false,
+              provider: "codex_sdk",
+              failureKind: "invalid_configuration",
+              reason: "Codex provider model is not configured (providers.codex.model).",
+              checkedAtUtc
+            };
+          }
+          if (codexCfg.endpoint !== undefined && codexCfg.endpoint.trim().length > 0) {
+            try {
+              const parsed = new URL(codexCfg.endpoint);
+              if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                return {
+                  available: false,
+                  provider: "codex_sdk",
+                  failureKind: "invalid_configuration",
+                  reason: `Codex endpoint must use http or https protocol (found "${parsed.protocol}").`,
+                  checkedAtUtc
+                };
+              }
+            } catch {
+              return {
+                available: false,
+                provider: "codex_sdk",
+                failureKind: "invalid_configuration",
+                reason: "Codex endpoint URL is malformed.",
+                checkedAtUtc
+              };
+            }
+          }
+          if (codexCfg.apiKeySecretRef !== undefined) {
+            const resolved = secretStores.resolve(
+              codexCfg.apiKeySecretRef,
+              "providers.codex.apiKeySecretRef",
+              "worker_codex"
+            );
+            if (resolved.issue !== undefined) {
+              return {
+                available: false,
+                provider: "codex_sdk",
+                failureKind: "invalid_configuration",
+                reason: resolved.issue.message,
+                checkedAtUtc
+              };
+            }
+          }
+          return {
+            available: true,
+            provider: "codex_sdk",
+            reason: "Codex provider configuration and secret prerequisites verified (0 LLM tokens).",
+            checkedAtUtc
+          };
+        }
+
+        if (route === "antigravity_mcp") {
+          if (workerPorts === undefined) {
+            return {
+              available: false,
+              provider: "antigravity_mcp",
+              failureKind: "invalid_configuration",
+              reason:
+                "Antigravity worker port is unavailable because paths.worktreesRoot and paths.gitBaseBranch are not configured.",
+              checkedAtUtc
+            };
+          }
+          const agyCfg = config.providers.antigravity;
+          const transport = agyCfg.bridgeTransport ?? "stdio";
+          if (transport === "stdio") {
+            if (antigravityStdio === undefined) {
+              return {
+                available: false,
+                provider: "antigravity_mcp",
+                failureKind: "invalid_configuration",
+                reason:
+                  "Antigravity stdio bridge command is not configured (providers.antigravity.bridgeCommand or FACTORY_ANTIGRAVITY_BRIDGE_COMMAND).",
+                checkedAtUtc
+              };
+            }
+          } else {
+            if (agyCfg.bridgeEndpoint === undefined || agyCfg.bridgeEndpoint.trim().length === 0) {
+              return {
+                available: false,
+                provider: "antigravity_mcp",
+                failureKind: "invalid_configuration",
+                reason: `Antigravity ${transport} transport requires providers.antigravity.bridgeEndpoint.`,
+                checkedAtUtc
+              };
+            }
+            try {
+              const parsed = new URL(agyCfg.bridgeEndpoint);
+              if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+                return {
+                  available: false,
+                  provider: "antigravity_mcp",
+                  failureKind: "invalid_configuration",
+                  reason: `Antigravity bridgeEndpoint must use http or https protocol (found "${parsed.protocol}").`,
+                  checkedAtUtc
+                };
+              }
+            } catch {
+              return {
+                available: false,
+                provider: "antigravity_mcp",
+                failureKind: "invalid_configuration",
+                reason: "Antigravity bridgeEndpoint URL is malformed.",
+                checkedAtUtc
+              };
+            }
+          }
+          if (agyCfg.authTokenSecretRef !== undefined) {
+            const resolved = secretStores.resolve(
+              agyCfg.authTokenSecretRef,
+              "providers.antigravity.authTokenSecretRef",
+              "worker_antigravity"
+            );
+            if (resolved.issue !== undefined) {
+              return {
+                available: false,
+                provider: "antigravity_mcp",
+                failureKind: "invalid_configuration",
+                reason: resolved.issue.message,
+                checkedAtUtc
+              };
+            }
+          }
+          return {
+            available: true,
+            provider: "antigravity_mcp",
+            reason: `Antigravity provider (${transport}) configuration verified (0 LLM tokens).`,
+            checkedAtUtc
+          };
+        }
+
+        if (route === "asset_pipeline") {
+          if (worktreeManagersBySlot.size === 0) {
+            return {
+              available: false,
+              provider: "asset_pipeline",
+              failureKind: "invalid_configuration",
+              reason:
+                "Asset pipeline requires paths.worktreesRoot and paths.gitBaseBranch to be configured.",
+              checkedAtUtc
+            };
+          }
+          return {
+            available: true,
+            provider: "asset_pipeline",
+            reason: "Deterministic asset pipeline prerequisites verified (0 LLM tokens).",
+            checkedAtUtc
+          };
+        }
+
+        if (route === "ci_build") {
+          if (worktreeManagersBySlot.size === 0 || artifactStore === null) {
+            return {
+              available: false,
+              provider: "ci_build",
+              failureKind: "invalid_configuration",
+              reason:
+                "CI build requires configured worktree slots and an effective artifacts root.",
+              checkedAtUtc
+            };
+          }
+          return {
+            available: true,
+            provider: "ci_build",
+            reason: "Deterministic CI build prerequisites verified (0 LLM tokens).",
+            checkedAtUtc
+          };
+        }
+
+        return {
+          available: false,
+          provider: route,
+          failureKind: "unavailable",
+          reason: `Unsupported dispatch route "${route}".`,
+          checkedAtUtc
+        };
+      }
+    };
+
   const dispatcher = new RuleBasedTaskDispatcher({
     repos,
     workflow,
     scheduler,
     leaseManager,
+    providerPreflight,
     ...(worktreeManagersBySlot.size > 0
       ? {
           prepareExecutionSlots: async ({ actor }) => {
@@ -1425,6 +1597,7 @@ export function createProductionFactoryRuntime(
     codexExecutor,
     antigravityExecutor,
     statelessWorker,
+    providerPreflight,
     dispatcher,
     releaseSigner
   };

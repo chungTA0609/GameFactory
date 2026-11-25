@@ -136,12 +136,60 @@ export interface DispatcherHandlerPorts {
   readonly ciBuild?: CiBuildDispatchPort;
 }
 
+export type ProviderPreflightFailureKind =
+  | "outage"
+  | "timeout"
+  | "initialization_failed"
+  | "invalid_configuration"
+  | "unavailable";
+
+export interface ProviderPreflightCheckInput {
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly featureId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly task: TaskRecord;
+  readonly routingDecision: RoutingDecisionRecord;
+  readonly actor: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface ProviderPreflightCheckResult {
+  readonly available: boolean;
+  readonly provider: string;
+  readonly failureKind?: ProviderPreflightFailureKind;
+  readonly reason: string;
+  readonly checkedAtUtc?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Deterministic pre-claim provider availability preflight port (P4-T12).
+ * Invoked strictly BEFORE acquiring any execution lease, creating attempts, or
+ * consuming task retry budgets. Must never perform silent provider fallback (ADR-06)
+ * or invoke LLM orchestration.
+ */
+export interface ProviderAvailabilityPreflightPort {
+  checkProviderAvailability(
+    input: ProviderPreflightCheckInput
+  ): Promise<ProviderPreflightCheckResult>;
+}
+
 export interface RuleBasedDispatcherDependencies {
   readonly repos: FactoryRepositories;
   readonly workflow: WorkflowEngine;
   readonly scheduler: DagScheduler;
   readonly leaseManager: ResourceLeaseManager;
   readonly ports: DispatcherHandlerPorts;
+  /**
+   * Optional P4-T12 pre-claim provider availability preflight port. When wired,
+   * verifies availability of the selected deterministic route strictly BEFORE
+   * `prepareExecutionSlots` and `scheduler.scheduleNextTask` acquire any lease.
+   */
+  readonly providerPreflight?: ProviderAvailabilityPreflightPort;
+  /** Bounded timeout in milliseconds for provider availability preflight (defaults to 10000). */
+  readonly providerPreflightTimeoutMs?: number;
   /**
    * Optional pre-dispatch hook executed AFTER spec approval verification and strictly
    * BEFORE `scheduler.scheduleNextTask` acquires an active execution lease (FRR-002).
@@ -225,9 +273,27 @@ export interface DispatchRecoveryBlockedResult {
   readonly humanReviewCompleted: false;
 }
 
+export interface DispatchProviderUnavailableResult {
+  readonly status: "provider_unavailable";
+  readonly llmTokensUsedForRouting: 0;
+  readonly provider: string;
+  readonly failureKind: ProviderPreflightFailureKind;
+  readonly reason: string;
+  readonly task: TaskRecord;
+  readonly routingDecision: RoutingDecisionRecord;
+  readonly leaseAcquired: false;
+  readonly taskRemainsReady: boolean;
+  readonly retryBudgetConsumed: 0;
+  readonly fallbackAttempted: false;
+  readonly humanReviewCompleted: false;
+  readonly checkedAtUtc: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
 export type DispatchCycleResult =
   | DispatchExecutedResult
   | DispatchBlockedResult
   | DispatchIdleResult
   | DispatchSlotsBusyResult
-  | DispatchRecoveryBlockedResult;
+  | DispatchRecoveryBlockedResult
+  | DispatchProviderUnavailableResult;

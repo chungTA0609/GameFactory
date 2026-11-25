@@ -1,6 +1,7 @@
 import { redactSecretsFromText } from "../config/secrets.js";
-import type { TaskState } from "../repositories/index.js";
+import type { TaskRecord, TaskState } from "../repositories/index.js";
 import type { ScheduledTaskClaim } from "../scheduler/index.js";
+import { findPerTaskUnapprovedExposureTasks } from "../scheduler/scheduler.js";
 import type { WorkflowEngine } from "../workflow/index.js";
 import { evaluateDeterministicTaskRoute } from "./router.js";
 import type {
@@ -8,9 +9,43 @@ import type {
   DispatchCycleResult,
   DispatchedHandlerOutcome,
   DispatchFeatureCycleInput,
+  DispatchProviderUnavailableResult,
+  ProviderPreflightFailureKind,
   RoutingDecisionRecord,
   RuleBasedDispatcherDependencies
 } from "./types.js";
+
+const DEFAULT_PROVIDER_PREFLIGHT_TIMEOUT_MS = 10_000;
+
+function classifyPreflightError(error: unknown, timedOut: boolean): {
+  readonly failureKind: ProviderPreflightFailureKind;
+  readonly reason: string;
+} {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const sanitized = redactSecretsFromText(rawMessage).trim() || "Provider preflight check failed.";
+  if (timedOut || (error instanceof Error && error.name === "AbortError")) {
+    return {
+      failureKind: "timeout",
+      reason: `Provider availability preflight timed out: ${sanitized}`
+    };
+  }
+  if (/(invalid|missing|config|secret|api[_\s-]?key|endpoint|url|allowlist|unconfigured)/i.test(sanitized)) {
+    return {
+      failureKind: "invalid_configuration",
+      reason: sanitized
+    };
+  }
+  if (/(init|initialize|bootstrap|spawn|enoent|econnrefused|connect|handshake)/i.test(sanitized)) {
+    return {
+      failureKind: "initialization_failed",
+      reason: sanitized
+    };
+  }
+  return {
+    failureKind: "outage",
+    reason: sanitized
+  };
+}
 
 /**
  * End-to-End Rule-Based Control Plane Dispatcher (FCT-P1-09).
@@ -33,6 +68,10 @@ export class RuleBasedTaskDispatcher {
     this.#deps = deps;
   }
 
+  public get hasProviderPreflight(): boolean {
+    return this.#deps.providerPreflight !== undefined;
+  }
+
   public async dispatchNextTask(
     input: DispatchFeatureCycleInput
   ): Promise<DispatchCycleResult> {
@@ -48,6 +87,15 @@ export class RuleBasedTaskDispatcher {
         expectedFeatureRecordId: input.featureRecordId
       }
     );
+
+    // 1b. P4-T12 Pre-Claim Provider Availability Preflight: verify availability of the
+    //     selected provider strictly BEFORE preparing execution slots, claiming a task,
+    //     acquiring any execution lease, creating attempts, or consuming retry budgets.
+    //     Zero silent fallback to Codex (ADR-06); zero LLM routing tokens.
+    const preflightBlock = await this.#runPreClaimProviderPreflight(input);
+    if (preflightBlock !== null) {
+      return preflightBlock;
+    }
 
     // 2. Safely prepare persistent worktree slots BEFORE acquiring an active task lease
     //    so all 4 routes (asset_script, ci_build, antigravity, codex) share one lifecycle
@@ -333,6 +381,213 @@ export class RuleBasedTaskDispatcher {
         leaseReleased: false,
         humanReviewCompleted: false
       };
+    }
+  }
+
+  async #runPreClaimProviderPreflight(
+    input: DispatchFeatureCycleInput
+  ): Promise<DispatchProviderUnavailableResult | null> {
+    const preflight = this.#deps.providerPreflight;
+    if (preflight === undefined) {
+      return null;
+    }
+
+    const schedulerLike = this.#deps.scheduler as unknown as {
+      evaluateFeatureSchedule?: (arg: {
+        readonly projectId: string;
+        readonly featureRecordId: string;
+        readonly specRevisionId: string;
+        readonly expectedSpecRevision: string;
+        readonly expectedSnapshotHash: string;
+        readonly allowedScopePrefixes?: readonly string[];
+        readonly deniedScopePrefixes?: readonly string[];
+        readonly allowedHandlers?: DispatchFeatureCycleInput["allowedHandlers"];
+      }) => Promise<{
+        readonly reviewGateMode: "per_task" | "milestone_only";
+        readonly statuses: readonly { readonly task: TaskRecord }[];
+        readonly claimableReady: readonly TaskRecord[];
+        readonly promotableToReady: readonly TaskRecord[];
+      }>;
+    };
+    if (typeof schedulerLike.evaluateFeatureSchedule !== "function") {
+      return null;
+    }
+
+    const evaluation = await schedulerLike.evaluateFeatureSchedule({
+      projectId: input.projectId,
+      featureRecordId: input.featureRecordId,
+      specRevisionId: input.specRevisionId,
+      expectedSpecRevision: input.expectedSpecRevision,
+      expectedSnapshotHash: input.expectedSnapshotHash,
+      ...(input.allowedScopePrefixes !== undefined
+        ? { allowedScopePrefixes: input.allowedScopePrefixes }
+        : {}),
+      ...(input.deniedScopePrefixes !== undefined
+        ? { deniedScopePrefixes: input.deniedScopePrefixes }
+        : {}),
+      ...(input.allowedHandlers !== undefined ? { allowedHandlers: input.allowedHandlers } : {})
+    });
+
+    const allTasks = evaluation.statuses.map((s) => s.task);
+    const eligibleReady = evaluation.claimableReady.filter(
+      (t) => findPerTaskUnapprovedExposureTasks(allTasks, t.id, evaluation.reviewGateMode).length === 0
+    );
+    const eligiblePromotable = evaluation.promotableToReady.filter(
+      (t) => findPerTaskUnapprovedExposureTasks(allTasks, t.id, evaluation.reviewGateMode).length === 0
+    );
+    const candidate = eligibleReady[0] ?? eligiblePromotable[0];
+    if (candidate === undefined) {
+      return null;
+    }
+
+    const routingDecision = evaluateDeterministicTaskRoute({
+      task: candidate,
+      specRevision: input.expectedSpecRevision
+    });
+    if (!routingDecision.allowed) {
+      return null;
+    }
+
+    const timeoutMs =
+      this.#deps.providerPreflightTimeoutMs !== undefined &&
+      Number.isInteger(this.#deps.providerPreflightTimeoutMs) &&
+      this.#deps.providerPreflightTimeoutMs > 0
+        ? this.#deps.providerPreflightTimeoutMs
+        : DEFAULT_PROVIDER_PREFLIGHT_TIMEOUT_MS;
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const checkPromise = preflight.checkProviderAvailability({
+        projectId: input.projectId,
+        featureRecordId: input.featureRecordId,
+        featureId: input.featureId,
+        specRevisionId: input.specRevisionId,
+        specRevision: input.expectedSpecRevision,
+        task: candidate,
+        routingDecision,
+        actor: input.actor,
+        signal: controller.signal
+      });
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          reject(new Error(`Preflight exceeded bounded timeout of ${timeoutMs}ms.`));
+        }, timeoutMs);
+      });
+
+      const result = await Promise.race([checkPromise, timeoutPromise]);
+      if (result.available) {
+        return null;
+      }
+
+      const failureKind: ProviderPreflightFailureKind = result.failureKind ?? "unavailable";
+      const provider =
+        result.provider.trim().length > 0 ? result.provider.trim() : routingDecision.targetRoute;
+      const sanitizedReason = redactSecretsFromText(result.reason).trim() || "Provider unavailable.";
+      const checkedAtUtc = result.checkedAtUtc ?? new Date().toISOString();
+
+      await this.#appendProviderUnavailableAuditBestEffort({
+        input,
+        task: candidate,
+        routingDecision,
+        provider,
+        failureKind,
+        reason: sanitizedReason,
+        checkedAtUtc
+      });
+
+      return {
+        status: "provider_unavailable",
+        llmTokensUsedForRouting: 0,
+        provider,
+        failureKind,
+        reason: sanitizedReason,
+        task: candidate,
+        routingDecision,
+        leaseAcquired: false,
+        taskRemainsReady: candidate.currentState === "Ready",
+        retryBudgetConsumed: 0,
+        fallbackAttempted: false,
+        humanReviewCompleted: false,
+        checkedAtUtc,
+        ...(result.metadata !== undefined ? { metadata: result.metadata } : {})
+      };
+    } catch (error) {
+      const classified = classifyPreflightError(error, timedOut);
+      const provider = routingDecision.targetRoute;
+      const checkedAtUtc = new Date().toISOString();
+
+      await this.#appendProviderUnavailableAuditBestEffort({
+        input,
+        task: candidate,
+        routingDecision,
+        provider,
+        failureKind: classified.failureKind,
+        reason: classified.reason,
+        checkedAtUtc
+      });
+
+      return {
+        status: "provider_unavailable",
+        llmTokensUsedForRouting: 0,
+        provider,
+        failureKind: classified.failureKind,
+        reason: classified.reason,
+        task: candidate,
+        routingDecision,
+        leaseAcquired: false,
+        taskRemainsReady: candidate.currentState === "Ready",
+        retryBudgetConsumed: 0,
+        fallbackAttempted: false,
+        humanReviewCompleted: false,
+        checkedAtUtc
+      };
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  async #appendProviderUnavailableAuditBestEffort(args: {
+    readonly input: DispatchFeatureCycleInput;
+    readonly task: TaskRecord;
+    readonly routingDecision: RoutingDecisionRecord;
+    readonly provider: string;
+    readonly failureKind: ProviderPreflightFailureKind;
+    readonly reason: string;
+    readonly checkedAtUtc: string;
+  }): Promise<void> {
+    try {
+      await this.#deps.repos.telemetryLeases.appendAuditEvent({
+        projectId: args.input.projectId,
+        featureRecordId: args.input.featureRecordId,
+        specRevisionId: args.input.specRevisionId,
+        taskId: args.task.id,
+        eventType: "dispatcher.provider_unavailable",
+        actor: args.input.actor,
+        payload: {
+          rule_id: args.routingDecision.ruleId,
+          target_route: args.routingDecision.targetRoute,
+          provider: args.provider,
+          failure_kind: args.failureKind,
+          reason: args.reason,
+          task_key: args.task.taskKey,
+          task_state: args.task.currentState,
+          lease_acquired: false,
+          attempt_created: false,
+          retry_budget_consumed: 0,
+          fallback_attempted: false,
+          llm_tokens_used_for_routing: 0,
+          checked_at_utc: args.checkedAtUtc
+        }
+      });
+    } catch {
+      // Never convert a preflight audit logging issue into a task claim or lease acquisition.
     }
   }
 

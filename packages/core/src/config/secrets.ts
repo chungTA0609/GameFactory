@@ -18,6 +18,7 @@ const FORBIDDEN_INLINE_SECRET_KEY_PATTERN =
 const EMBEDDED_CREDENTIAL_PATTERNS: readonly RegExp[] = [
   /\b(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?):\/\/[^/\s:@]+:[^/\s@]+@/gi,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b/g,
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
   /\bAIza[0-9A-Za-z_-]{20,}\b/g,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g
@@ -404,13 +405,16 @@ export function sanitizeConfigForLogging(config: FactoryConfig): Record<string, 
     unity: { ...config.unity },
     database: {
       urlSecretRef: formatSecretRef(config.database.urlSecretRef),
+      migrationUrlSecretRef: formatSecretRef(config.database.migrationUrlSecretRef),
+      readOnlyUrlSecretRef: formatSecretRef(config.database.readOnlyUrlSecretRef),
       host: config.database.host,
       port: config.database.port,
       database: config.database.database,
       user: config.database.user,
       passwordSecretRef: formatSecretRef(config.database.passwordSecretRef),
       sslMode: config.database.sslMode,
-      poolMax: config.database.poolMax
+      poolMax: config.database.poolMax,
+      requireLeastPrivilegeRole: config.database.requireLeastPrivilegeRole
     },
     budgets: {
       deterministic: { ...config.budgets.deterministic },
@@ -478,7 +482,59 @@ export function sanitizeConfigForLogging(config: FactoryConfig): Record<string, 
         apksignerPath: config.signing.android.apksignerPath,
         jarsignerPath: config.signing.android.jarsignerPath,
         keytoolPath: config.signing.android.keytoolPath
-      }
+      },
+      approverIdentity:
+        config.signing.approverIdentity !== undefined
+          ? {
+              trustedApprovers: config.signing.approverIdentity.trustedApprovers.map((entry) => ({
+                actor: entry.actor,
+                enabled: entry.enabled,
+                revoked: entry.revoked,
+                allowedActions: [...entry.allowedActions],
+                allowedChannels: [...entry.allowedChannels],
+                allowedStoreTargets: [...entry.allowedStoreTargets]
+              })),
+              signedApprovers: config.signing.approverIdentity.signedApprovers.map((entry) => ({
+                keyId: entry.keyId,
+                actor: entry.actor,
+                algorithm: entry.algorithm,
+                publicKeySource: entry.publicKeyPath !== undefined ? "file" : "inline_pem",
+                publicKeyPath: entry.publicKeyPath,
+                enabled: entry.enabled,
+                revoked: entry.revoked,
+                allowedActions: [...entry.allowedActions],
+                allowedChannels: [...entry.allowedChannels],
+                allowedStoreTargets: [...entry.allowedStoreTargets]
+              })),
+              revokedKeyIds: [...config.signing.approverIdentity.revokedKeyIds],
+              revokedPublicKeySha256Count:
+                config.signing.approverIdentity.revokedPublicKeySha256s.length,
+              ciOidcIssuers: config.signing.approverIdentity.ciOidcIssuers.map((issuer) => ({
+                id: issuer.id,
+                issuer: issuer.issuer,
+                audience: issuer.audience,
+                enabled: issuer.enabled,
+                allowedAlgorithms: [...issuer.allowedAlgorithms],
+                hasJwksPath: issuer.jwksPath !== undefined,
+                hasJwksUri: issuer.jwksUri !== undefined,
+                pinnedPublicKeyCount: issuer.publicKeys.length,
+                allowedWorkloadSubjects: [...issuer.allowedWorkloadSubjects],
+                allowedRepositories: [...issuer.allowedRepositories],
+                allowedWorkflowRefs: [...issuer.allowedWorkflowRefs],
+                allowedEnvironments: [...issuer.allowedEnvironments],
+                allowedRefs: [...issuer.allowedRefs],
+                humanActorClaim: issuer.humanActorClaim,
+                requireProtectedEnvironment: issuer.requireProtectedEnvironment,
+                allowedActions: [...issuer.allowedActions],
+                allowedChannels: [...issuer.allowedChannels],
+                allowedStoreTargets: [...issuer.allowedStoreTargets],
+                maxClockSkewSeconds: issuer.maxClockSkewSeconds,
+                maxTokenLifetimeSeconds: issuer.maxTokenLifetimeSeconds,
+                requireJti: issuer.requireJti
+              })),
+              policy: { ...config.signing.approverIdentity.policy }
+            }
+          : undefined
     }
   };
 }
@@ -491,6 +547,8 @@ export function sanitizeConfigForLogging(config: FactoryConfig): Record<string, 
 export function collectConfiguredSecretEnvKeys(config: FactoryConfig): readonly string[] {
   const refs: readonly (SecretRef | undefined)[] = [
     config.database.urlSecretRef,
+    config.database.migrationUrlSecretRef,
+    config.database.readOnlyUrlSecretRef,
     config.database.passwordSecretRef,
     config.providers.specGenerator.apiKeySecretRef,
     config.providers.codex.apiKeySecretRef,

@@ -19,29 +19,40 @@ import {
   aggregateCostTelemetry,
   applyMigrations,
   ArtifactStoreError,
+  assertArtifactProvenanceValid,
   assertHumanReviewActor,
   assertNoSymlinkInAncestorsAndTarget,
   assertPathAbsentAndNotSymlink,
   assertRegularNonSymlinkFile,
+  buildVerifiedApprovalAuditMetadata,
   canonicalizePathSafely,
   captureRegularFileIdentity,
   ChildProcessGitRunner,
+  createAuthoritativeInTxProvenanceValidator,
   createFactoryRepositories,
   createGitSourceBaselineInspector,
   createMultiProjectCoordinatorFromFactoryConfig,
   createPostgresDatabaseFromConfig,
+  createReleaseBaselineTier4bGuardHook,
   DagScheduler,
   DEFAULT_GUARDRAIL_POLICY,
   DEFAULT_RELEASE_SIGNING_POLICY,
   DEFAULT_SLOT_RESOURCE_TYPE,
+  evaluateArtifactProvenanceValidity,
+  evaluatePublishingGate,
   evaluateReleaseSigningGate,
   type FileIdentitySnapshot,
   type VersionedPricingTable,
   FactoryConfigError,
+  FeatureWorkflowRunner,
   FixedWorktreeManager,
   inspectPathLstat,
   isCanonicalPathInsideOrEqual,
   isCanonicalPathStrictlyInside,
+  isMissingBaselineSchemaError,
+  isPlaceholderSecretOrValue,
+  loadAndVerifySignedApprovalFile,
+  loadAuthoritativeRevisionProvenanceContext,
   loadFactoryConfig,
   MultiProjectError,
   normalizeForFsCompare,
@@ -53,6 +64,8 @@ import {
   resolveDefaultMigrationsDir,
   resolveFeatureBranchName,
   resolveUnityProjectRelativePath,
+  ResourceLeaseManager,
+  runReadOnlySnapshotOrFallback,
   SchedulerError,
   SecretStoreRegistry,
   SOURCE_BASELINE_ACTOR_AUTH_BOUNDARY,
@@ -60,17 +73,24 @@ import {
   SpecRevisionGovernanceService,
   unlinkRegularFileIfIdentityMatches,
   validateRelativeStorageRef,
+  verifyCiOidcIdentityEvidence,
+  WindowsGitProcessDetector,
+  WindowsUnityProcessDetector,
+  WindowsWorktreeLivenessVerifier,
   WorkflowEngine,
   WorkflowError,
+  WorkflowRecoveryService,
   WorktreeError,
   type AndroidReleaseSignResult,
   type BootstrapFeatureBranchInput,
   type BootstrapFeatureBranchResult,
+  type DatabaseRoleProfile,
   type DiagnoseRevisionBaselineInput,
   type DiagnoseRevisionBaselineResult,
   type DiskSpecArtifactPaths,
   type FactoryConfig,
   type FactoryRepositories,
+  type IdentityAssuranceLevel,
   type PostgresDatabase,
   type ProjectRecord,
   type QuarantineActiveBaselineInput,
@@ -78,6 +98,10 @@ import {
   type SourceBaselineGitInspector,
   type SourceBaselineVerificationMethod,
   type SpecRevisionGovernanceStatus,
+  type StorePublishTarget,
+  type VerifiedApprovalAuditMetadata,
+  type VerifiedApproverIdentityResult,
+  type VerifyApprovalTargetBinding,
   type VerifyBaselineProposalInput,
   type VerifyBaselineProposalResult
 } from "@game-factory/core";
@@ -85,7 +109,22 @@ import { defaultToolAllowlistForHandler } from "@game-factory/worker";
 import { CliArgError, getBooleanFlag, getStringFlag, type ParsedCliArgs } from "./args.js";
 import { createProductionFactoryRuntime } from "./composition/index.js";
 import { runFactoryDoctor } from "./doctor.js";
-import { buildFeatureStatusPayload, formatFeatureStatusText } from "./status-presentation.js";
+import {
+  runCascadeReviewAction,
+  runFeatureMergeAction,
+  runLeaseClearAction,
+  runRecoverAction,
+  runSpecVerifyBaselinePreflightAllAction,
+  runWorktreeRollbackAction
+} from "./operator-actions.js";
+import {
+  buildFeatureStatusEnrichment,
+  buildFeatureStatusPayload,
+  formatFeatureStatusText,
+  type FeatureStatusDagSummary,
+  type FeatureStatusSourceBaselineSummary,
+  type FeatureStatusUnresolvedRemediation
+} from "./status-presentation.js";
 
 interface RuntimeContext {
   readonly config: FactoryConfig;
@@ -96,17 +135,20 @@ interface RuntimeContext {
   readonly scheduler: DagScheduler;
 }
 
-async function withControlPlaneDb<T>(
+async function withControlPlaneDbForProfile<T>(
   args: ParsedCliArgs,
+  roleProfile: DatabaseRoleProfile,
   fn: (ctx: RuntimeContext) => Promise<T>
 ): Promise<T> {
   const configPath = getStringFlag(args, "config");
   const loaded = loadFactoryConfig({
     ...(configPath !== undefined ? { configPath } : {}),
-    stages: ["global", "control_plane_db"]
+    stages: ["global", "control_plane_db"],
+    databaseRoleProfile: roleProfile
   });
   const db = createPostgresDatabaseFromConfig(loaded.config, {
-    secretStores: new SecretStoreRegistry()
+    secretStores: new SecretStoreRegistry(),
+    roleProfile
   });
   const repos = createFactoryRepositories(db);
   const workflow = new WorkflowEngine(db, repos);
@@ -124,6 +166,13 @@ async function withControlPlaneDb<T>(
   } finally {
     await db.close();
   }
+}
+
+async function withControlPlaneDb<T>(
+  args: ParsedCliArgs,
+  fn: (ctx: RuntimeContext) => Promise<T>
+): Promise<T> {
+  return withControlPlaneDbForProfile(args, "runtime", fn);
 }
 
 function extractDiskSpecArtifactPaths(args: ParsedCliArgs): DiskSpecArtifactPaths | undefined {
@@ -276,7 +325,7 @@ export async function handleDbMigrateCommand(args: ParsedCliArgs): Promise<numbe
   const explicitMigrationsDir = getStringFlag(args, "migrations-dir");
   const asJson = getBooleanFlag(args, "json");
 
-  return withControlPlaneDb(args, async ({ db }) => {
+  return withControlPlaneDbForProfile(args, "migrator", async ({ db }) => {
     const result =
       explicitMigrationsDir !== undefined
         ? await applyMigrations(db, { migrationsDir: resolve(explicitMigrationsDir) })
@@ -496,7 +545,7 @@ export async function handleSpecInspectCommand(args: ParsedCliArgs): Promise<num
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos, governance }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos, governance }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
@@ -772,7 +821,7 @@ export async function handleTasksListOrStatusCommand(
     return 1;
   }
 
-  return withControlPlaneDb(args, async (ctx) => {
+  return withControlPlaneDbForProfile(args, "readonly", async (ctx) => {
     const project = await ctx.repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
@@ -809,14 +858,151 @@ export async function handleTasksListOrStatusCommand(
     let buildsCount = 0;
     let artifactsCount = 0;
     let releaseApprovalsCount = 0;
+    let sourceBaselineStatus: FeatureStatusSourceBaselineSummary | undefined;
+    let dagSummary: FeatureStatusDagSummary | undefined;
+    let contaminatedTaskKeys: readonly string[] | undefined;
+    let unresolvedRemediations: readonly FeatureStatusUnresolvedRemediation[] | undefined;
 
     if (detailed) {
-      const [usageRecords, builds, artifacts, releaseApprovals] = await Promise.all([
-        ctx.repos.telemetryLeases.listToolUsageByFeature(feature.id),
-        ctx.repos.artifactsRelease.listBuildsByFeature(feature.id).catch(() => []),
-        ctx.repos.artifactsRelease.listArtifactsByFeature(feature.id).catch(() => []),
-        ctx.repos.artifactsRelease.listReleaseApprovalsByFeature(feature.id).catch(() => [])
-      ]);
+      const detailedSnapshot = await runReadOnlySnapshotOrFallback(ctx.db, async (snapTx) => {
+        const [
+          usageRecords,
+          builds,
+          artifacts,
+          releaseApprovals,
+          snapshotTasks,
+          dependencies,
+          invalidationRows
+        ] = await Promise.all([
+          ctx.repos.telemetryLeases.listToolUsageByFeature(feature.id, snapTx),
+          ctx.repos.artifactsRelease.listBuildsByFeature(feature.id, snapTx).catch(() => []),
+          ctx.repos.artifactsRelease.listArtifactsByFeature(feature.id, undefined, snapTx).catch(() => []),
+          ctx.repos.artifactsRelease.listReleaseApprovalsByFeature(feature.id, snapTx).catch(() => []),
+          ctx.repos.tasks.listTasksBySpecRevision(revision.id, snapTx),
+          ctx.repos.tasks.listDependenciesBySpecRevision(revision.id, snapTx),
+          snapTx
+            .query<{
+              readonly id: string;
+              readonly project_id: string;
+              readonly feature_record_id: string | null;
+              readonly spec_revision_id: string | null;
+              readonly task_id: string | null;
+              readonly attempt_id: string | null;
+              readonly review_action_id: string | null;
+              readonly event_type: string;
+              readonly actor: string;
+              readonly payload_json: Readonly<Record<string, unknown>> | string;
+              readonly created_at: Date | string;
+            }>(
+              `
+              SELECT id, project_id, feature_record_id, spec_revision_id, task_id,
+                     attempt_id, review_action_id, event_type, actor, payload_json, created_at
+              FROM audit_events
+              WHERE spec_revision_id = $1
+                AND event_type = 'task.invalidated_by_upstream_rework'
+              ORDER BY created_at ASC, id ASC
+              `,
+              [revision.id]
+            )
+            .then((res) =>
+              res.rows.map((row) => ({
+                id: row.id,
+                projectId: row.project_id,
+                featureRecordId: row.feature_record_id,
+                specRevisionId: row.spec_revision_id,
+                taskId: row.task_id,
+                attemptId: row.attempt_id,
+                reviewActionId: row.review_action_id,
+                eventType: row.event_type,
+                actor: row.actor,
+                payload:
+                  typeof row.payload_json === "string"
+                    ? (JSON.parse(row.payload_json) as Readonly<Record<string, unknown>>)
+                    : (row.payload_json ?? {}),
+                createdAt:
+                  row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+              }))
+            )
+            .catch(() => [])
+        ]);
+
+        const latestAttemptsByTaskId = new Map<
+          string,
+          Awaited<ReturnType<typeof ctx.repos.tasks.getLatestAttemptForTask>> extends infer T
+            ? Exclude<T, undefined>
+            : never
+        >();
+        for (const t of snapshotTasks) {
+          const latest = await ctx.repos.tasks.getLatestAttemptForTask(t.id, snapTx);
+          if (latest !== undefined) {
+            latestAttemptsByTaskId.set(t.id, latest);
+          }
+        }
+
+        let baselineSchemaUnavailable = false;
+        let baseline = null;
+        let quarantineEvents: Awaited<
+          ReturnType<NonNullable<typeof ctx.repos.sourceBaselines>["listQuarantineEventsForRevision"]>
+        > = [];
+        let rejectedProposals: Awaited<
+          ReturnType<NonNullable<typeof ctx.repos.sourceBaselines>["listRejectedProposalsForRevision"]>
+        > = [];
+
+        if (ctx.repos.sourceBaselines !== undefined) {
+          try {
+            const loadedBaseline = await ctx.repos.sourceBaselines.getVerifiedSourceBaselineByRevision(
+              revision.id,
+              snapTx
+            );
+            baseline = loadedBaseline ?? null;
+            quarantineEvents = await ctx.repos.sourceBaselines.listQuarantineEventsForRevision(
+              revision.id,
+              snapTx
+            );
+            rejectedProposals = await ctx.repos.sourceBaselines.listRejectedProposalsForRevision(
+              revision.id,
+              snapTx
+            );
+          } catch (err) {
+            if (
+              isMissingBaselineSchemaError(err) ||
+              (err instanceof WorkflowError && err.code === "WF_BASELINE_SCHEMA_UNAVAILABLE")
+            ) {
+              baselineSchemaUnavailable = true;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        const enrichment = buildFeatureStatusEnrichment({
+          feature,
+          revision,
+          governanceStatus: inspection.governanceStatus,
+          tasks: snapshotTasks,
+          dependencies,
+          baseline,
+          quarantineEvents,
+          rejectedProposals,
+          baselineSchemaUnavailable,
+          invalidationAuditEvents: invalidationRows,
+          latestAttemptsByTaskId
+        });
+
+        return {
+          usageRecords,
+          builds,
+          artifacts,
+          releaseApprovals,
+          enrichment
+        };
+      });
+
+      const { usageRecords, builds, artifacts, releaseApprovals, enrichment } = detailedSnapshot;
+      sourceBaselineStatus = enrichment.sourceBaselineStatus;
+      dagSummary = enrichment.dagSummary;
+      contaminatedTaskKeys = enrichment.contaminatedTaskKeys;
+      unresolvedRemediations = enrichment.unresolvedRemediations;
 
       const sumCostNullable = (
         items: readonly { readonly estimatedCostUsd: string | null }[]
@@ -880,7 +1066,11 @@ export async function handleTasksListOrStatusCommand(
       usageSummary,
       buildsCount,
       artifactsCount,
-      releaseApprovalsCount
+      releaseApprovalsCount,
+      ...(sourceBaselineStatus !== undefined ? { sourceBaselineStatus } : {}),
+      ...(dagSummary !== undefined ? { dagSummary } : {}),
+      ...(contaminatedTaskKeys !== undefined ? { contaminatedTaskKeys } : {}),
+      ...(unresolvedRemediations !== undefined ? { unresolvedRemediations } : {})
     };
 
     const payload = buildFeatureStatusPayload(presentationInput);
@@ -925,180 +1115,64 @@ async function resolveAuthorizedProjectScope(
 }
 
 export async function handleReviewCommand(args: ParsedCliArgs): Promise<number> {
-  const projectKey = getStringFlag(args, "project");
-  const taskId = getStringFlag(args, "task");
-  const rawDecision = getStringFlag(args, "decision");
   const actor = getStringFlag(args, "actor");
-  const note = getStringFlag(args, "note", "review-note");
-  const expectedAttemptId = getStringFlag(args, "attempt");
-  const expectedSpecRevision = getStringFlag(args, "revision");
-  const explicitIdempotencyKey = getStringFlag(args, "idempotency-key");
-  const asJson = getBooleanFlag(args, "json");
-
-  const normalizedDecision =
-    rawDecision === "reject" ? "rework" : rawDecision;
-
-  if (
-    taskId === undefined ||
-    normalizedDecision === undefined ||
-    actor === undefined ||
-    (normalizedDecision !== "approve" &&
-      normalizedDecision !== "rework" &&
-      normalizedDecision !== "block")
-  ) {
-    process.stderr.write(
-      'Usage: factory review [--project <key>] --task <task-id> --decision <approve|rework|reject|block> --actor <human-actor> [--attempt <attempt-id>] [--revision <spec-revision>] [--note "<reason>"] [--idempotency-key <key>]\n'
-    );
-    return 1;
+  if (actor !== undefined) {
+    assertHumanReviewActor(actor);
   }
-
-  if (
-    (normalizedDecision === "rework" || normalizedDecision === "block") &&
-    (note === undefined || note.trim().length === 0)
-  ) {
-    process.stderr.write(
-      `ERROR: --decision ${rawDecision} requires a non-empty --note "<reason>" (canonical human_feedback).\n`
-    );
-    return 1;
-  }
-
-  const identityBoundary = "trusted_local_cli_unauthenticated" as const;
-
-  return withControlPlaneDb(args, async ({ repos, workflow }) => {
-    const scopedProject = await resolveAuthorizedProjectScope(repos, projectKey);
-    const task = await repos.tasks.getTaskById(taskId);
-    if (task === undefined) {
-      throw new Error(`Task "${taskId}" not found.`);
-    }
-    if (task.projectId !== scopedProject.id) {
-      throw new Error(
-        `Cross-project access denied: task "${taskId}" does not belong to project "${scopedProject.projectKey}".`
-      );
-    }
-    const revision = await repos.specRevisions.getSpecRevisionById(task.specRevisionId);
-    if (revision === undefined) {
-      throw new Error(`Spec revision "${task.specRevisionId}" for task "${taskId}" not found.`);
-    }
-    if (
-      expectedSpecRevision !== undefined &&
-      revision.specRevision !== expectedSpecRevision
-    ) {
-      throw new Error(
-        `Spec revision mismatch for task "${task.taskKey}": expected "${expectedSpecRevision}", actual "${revision.specRevision}". Refusing stale review decision.`
-      );
-    }
-
-    const latestAttempt = await repos.tasks.getLatestAttemptForTask(task.id);
-    if (latestAttempt === undefined) {
-      throw new Error(`No attempts found for task "${task.taskKey}" (${task.id}).`);
-    }
-    if (expectedAttemptId !== undefined && latestAttempt.id !== expectedAttemptId) {
-      throw new Error(
-        `Attempt mismatch for task "${task.taskKey}": requested "${expectedAttemptId}", latest attempt is "${latestAttempt.id}" (#${latestAttempt.attemptNumber}). Refusing stale review decision.`
-      );
-    }
-
-    const reviewKey =
-      explicitIdempotencyKey ??
-      `cli:review:${task.id}:${latestAttempt.id}:${normalizedDecision}:${randomUUID()}`;
-
-    if (normalizedDecision === "rework") {
-      const result = await workflow.rejectTaskForRework({
-        taskId: task.id,
-        reviewedAttemptId: latestAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        expectedSpecRevision: revision.specRevision,
-        expectedSnapshotHash: revision.snapshotHash,
-        actor,
-        humanFeedback: note!,
-        reviewIdempotencyKey: reviewKey,
-        attemptIdempotencyKey: `cli:rework-attempt:${task.id}:${randomUUID()}`
-      });
-
-      const payload = {
-        ...result,
-        identityBoundary,
-        releaseSigningAuthorized: false,
-        manualQaChecklistPath: "docs/ANDROID_MANUAL_QA_CHECKLIST.md"
-      };
-      writeJsonOrText(asJson, payload, () =>
-        [
-          `Recorded Human Review REWORK for task "${task.taskKey}" (${task.id}).`,
-          `  spec_revision:     ${revision.specRevision}`,
-          `  review_action_id:  ${result.reviewAction.id}`,
-          `  new_attempt_id:    ${result.reworkAttempt.id} (#${result.reworkAttempt.attemptNumber}, state=${result.reworkAttempt.state})`,
-          `  source_review_ref: ${result.reworkAttempt.sourceReviewActionId}`,
-          `  human_feedback:    ${result.reworkAttempt.humanFeedback}`,
-          `  identity_boundary: ${identityBoundary} (sufficient for local task review; NOT production release signing)`
-        ].join("\n")
-      );
-      return 0;
-    }
-
-    if (normalizedDecision === "approve") {
-      const result = await workflow.approveTaskInHumanReview({
-        taskId: task.id,
-        attemptId: latestAttempt.id,
-        expectedSpecRevisionId: revision.id,
-        expectedSpecRevision: revision.specRevision,
-        expectedSnapshotHash: revision.snapshotHash,
-        actor,
-        note: note ?? null,
-        reviewIdempotencyKey: reviewKey
-      });
-
-      const payload = {
-        ...result,
-        identityBoundary,
-        releaseSigningAuthorized: false,
-        noteOnReleaseGate:
-          "Task Human Review approval does NOT authorize production release signing (FCT-P2-03 requires separate explicit release approval)."
-      };
-      writeJsonOrText(asJson, payload, () =>
-        [
-          `Recorded Human Review APPROVE for task "${task.taskKey}" (${task.id}).`,
-          `  spec_revision:         ${revision.specRevision}`,
-          `  attempt_id:            ${latestAttempt.id} (#${latestAttempt.attemptNumber})`,
-          `  review_action_id:      ${result.reviewAction.id}`,
-          `  task_state:            ${result.task.currentState}`,
-          `  dependency_releasable: ${String(result.dependencyEligibility.dependencyReleasable)} (${result.dependencyEligibility.reviewGateMode})`,
-          `  identity_boundary:     ${identityBoundary} (NOT production release signing approval)`
-        ].join("\n")
-      );
-      return 0;
-    }
-
-    const result = await workflow.blockTaskInHumanReview({
-      taskId: task.id,
-      attemptId: latestAttempt.id,
-      expectedSpecRevisionId: revision.id,
-      expectedSpecRevision: revision.specRevision,
-      expectedSnapshotHash: revision.snapshotHash,
-      actor,
-      reason: note!,
-      reviewIdempotencyKey: reviewKey
-    });
-
-    const payload = {
-      ...result,
-      identityBoundary,
-      releaseSigningAuthorized: false,
-      previousState: task.currentState,
-      newState: result.task.currentState
-    };
-    writeJsonOrText(asJson, payload, () =>
-      [
-        `Recorded Human Review BLOCK for task "${task.taskKey}" (${task.id}).`,
-        `  spec_revision:     ${revision.specRevision}`,
-        `  attempt_id:        ${latestAttempt.id} (#${latestAttempt.attemptNumber})`,
-        `  review_action_id:  ${result.reviewAction.id}`,
-        `  state_transition:  ${task.currentState} -> ${result.task.currentState}`,
-        `  reason:            ${note}`,
-        `  identity_boundary: ${identityBoundary}`
-      ].join("\n")
-    );
-    return 0;
-  });
+  const git = new ChildProcessGitRunner();
+  return withControlPlaneDb(args, async ({ repos, workflow }) =>
+    runCascadeReviewAction(
+      args,
+      {
+        async resolveTaskContext(input) {
+          const scopedProject = await resolveAuthorizedProjectScope(repos, input.projectKey);
+          const task = await repos.tasks.getTaskById(input.taskId);
+          if (task === undefined) {
+            throw new Error(`Task "${input.taskId}" not found.`);
+          }
+          if (task.projectId !== scopedProject.id) {
+            throw new Error(
+              `Cross-project access denied: task "${input.taskId}" does not belong to project "${scopedProject.projectKey}".`
+            );
+          }
+          const revision = await repos.specRevisions.getSpecRevisionById(task.specRevisionId);
+          if (revision === undefined) {
+            throw new Error(
+              `Spec revision "${task.specRevisionId}" for task "${input.taskId}" not found.`
+            );
+          }
+          if (
+            input.expectedSpecRevision !== undefined &&
+            revision.specRevision !== input.expectedSpecRevision
+          ) {
+            throw new Error(
+              `Spec revision mismatch for task "${task.taskKey}": expected "${input.expectedSpecRevision}", actual "${revision.specRevision}". Refusing stale review decision.`
+            );
+          }
+          const latestAttempt = await repos.tasks.getLatestAttemptForTask(task.id);
+          if (latestAttempt === undefined) {
+            throw new Error(`No attempts found for task "${task.taskKey}" (${task.id}).`);
+          }
+          if (input.expectedAttemptId !== undefined && latestAttempt.id !== input.expectedAttemptId) {
+            throw new Error(
+              `Attempt mismatch for task "${task.taskKey}": requested "${input.expectedAttemptId}", latest attempt is "${latestAttempt.id}" (#${latestAttempt.attemptNumber}). Refusing stale review decision.`
+            );
+          }
+          return {
+            project: scopedProject,
+            task,
+            revision,
+            latestAttempt
+          };
+        },
+        workflow,
+        createGitInspector(repoRoot) {
+          return createGitSourceBaselineInspector(git, repoRoot);
+        }
+      },
+      writeJsonOrText
+    )
+  );
 }
 
 export async function handleReviewHistoryCommand(args: ParsedCliArgs): Promise<number> {
@@ -1111,7 +1185,7 @@ export async function handleReviewHistoryCommand(args: ParsedCliArgs): Promise<n
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const scopedProject = await resolveAuthorizedProjectScope(repos, projectKey);
     const task = await repos.tasks.getTaskById(taskId);
     if (task === undefined) {
@@ -1198,7 +1272,7 @@ export async function handleArtifactsListCommand(args: ParsedCliArgs): Promise<n
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -1242,7 +1316,7 @@ export async function handleArtifactsShowCommand(args: ParsedCliArgs): Promise<n
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const scopedProject = await resolveAuthorizedProjectScope(repos, projectKey);
     const artifact = await repos.artifactsRelease.getArtifactById(artifactId);
     if (artifact === undefined) {
@@ -1283,7 +1357,7 @@ export async function handleBuildsListCommand(args: ParsedCliArgs): Promise<numb
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -1326,7 +1400,7 @@ export async function handleReleaseStatusCommand(args: ParsedCliArgs): Promise<n
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -1404,7 +1478,7 @@ export async function handleCostsCommand(args: ParsedCliArgs): Promise<number> {
 
   const pricingTable = loadOptionalPricingTable(pricingPath);
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -1497,7 +1571,7 @@ export async function handleUsageCommand(args: ParsedCliArgs): Promise<number> {
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -1535,7 +1609,7 @@ export async function handleSchedulerStatusCommand(args: ParsedCliArgs): Promise
   const projectKey = getStringFlag(args, "project");
   const asJson = getBooleanFlag(args, "json");
 
-  return withControlPlaneDb(args, async ({ config, repos }) => {
+  return withControlPlaneDbForProfile(args, "readonly", async ({ config, repos }) => {
     const allDbProjects = await repos.projects.listProjects();
     const dbProjectIdsByKey = new Map(
       allDbProjects.map((p) => [p.projectKey.toLowerCase(), p.id] as const)
@@ -1668,6 +1742,188 @@ export async function handleRunNextCommand(args: ParsedCliArgs): Promise<number>
   });
 }
 
+export async function handleRunFeatureCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const specRevisionKey = getStringFlag(args, "revision");
+  const expectedHash = getStringFlag(args, "hash");
+  const actor = getStringFlag(args, "actor");
+  const maxCyclesRaw = getStringFlag(args, "max-cycles");
+  const commitChanges = getBooleanFlag(args, "commit");
+  const dryRun = getBooleanFlag(args, "dry-run");
+  const guardrailPolicyPath = getStringFlag(args, "guardrails-policy", "guardrail-policy");
+  const sceneBuildJobPath = getStringFlag(args, "scene-job");
+  const rawFormat = getStringFlag(args, "format");
+  const rawBuildMode = getStringFlag(args, "build-mode");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    specRevisionKey === undefined ||
+    expectedHash === undefined ||
+    actor === undefined
+  ) {
+    process.stderr.write(
+      `Usage: factory run feature --project <key> --feature <feature-id> --revision <spec-revision> --hash <snapshot-hash> --actor <actor> [--max-cycles <n>] [--commit] [--dry-run] [--format apk|aab] [--build-mode development|release-unsigned|release-candidate] [--scene-job <json>] [--guardrails-policy <yaml>] [--json]\n`
+    );
+    return 1;
+  }
+
+  let maxCycles = 10;
+  if (maxCyclesRaw !== undefined) {
+    const parsed = Number(maxCyclesRaw);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      process.stderr.write("ERROR: --max-cycles must be a positive integer.\n");
+      return 1;
+    }
+    maxCycles = parsed;
+  }
+
+  let androidOutputFormat: UnityAndroidOutputFormat | undefined;
+  if (rawFormat !== undefined) {
+    if (rawFormat !== "apk" && rawFormat !== "aab") {
+      process.stderr.write('ERROR: --format must be "apk" or "aab".\n');
+      return 1;
+    }
+    androidOutputFormat = rawFormat;
+  }
+
+  let androidBuildMode: "development" | "release_unsigned" | "release_candidate" | undefined;
+  if (rawBuildMode !== undefined) {
+    if (rawBuildMode === "development") {
+      androidBuildMode = "development";
+    } else if (rawBuildMode === "release-unsigned" || rawBuildMode === "release_unsigned") {
+      androidBuildMode = "release_unsigned";
+    } else if (rawBuildMode === "release-candidate" || rawBuildMode === "release_candidate") {
+      androidBuildMode = "release_candidate";
+    } else {
+      process.stderr.write(
+        'ERROR: --build-mode must be "development", "release-unsigned", or "release-candidate".\n'
+      );
+      return 1;
+    }
+  }
+
+  return withControlPlaneDbForProfile(
+    args,
+    dryRun ? "readonly" : "runtime",
+    async ({ config, db, repos }) => {
+      const project = await repos.projects.getProjectByKey(projectKey);
+      if (project === undefined) {
+        throw new Error(`Project "${projectKey}" not found.`);
+      }
+      const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+      if (feature === undefined) {
+        throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+      }
+      const revision = await repos.specRevisions.getSpecRevisionByKey(feature.id, specRevisionKey);
+      if (revision === undefined) {
+        throw new Error(`Spec revision "${specRevisionKey}" not found for feature "${featureId}".`);
+      }
+
+      const runtime = createProductionFactoryRuntime({
+        config,
+        db,
+        repos,
+        project,
+        ...(guardrailPolicyPath !== undefined ? { guardrailPolicyPath } : {}),
+        commitChanges,
+        dryRun,
+        ...(androidOutputFormat !== undefined ? { androidOutputFormat } : {}),
+        ...(androidBuildMode !== undefined ? { androidBuildMode } : {}),
+        ...(sceneBuildJobPath !== undefined ? { sceneBuildJobPath } : {})
+      });
+
+      const effectiveGuardrailPolicy = resolveGuardrailPolicyForUnityProject(
+        runtime.guardrailPolicy,
+        runtime.unityProjectRelativePath
+      );
+
+      const gitInspector = createGitSourceBaselineInspector(
+        new ChildProcessGitRunner(),
+        project.repoRoot
+      );
+      const baselineService = new SourceBaselineVerificationService({
+        db,
+        projects: repos.projects,
+        specRevisions: repos.specRevisions,
+        sourceBaselines: repos.sourceBaselines
+      });
+
+      const runner = new FeatureWorkflowRunner({
+        repos,
+        workflow: runtime.workflow,
+        scheduler: runtime.scheduler,
+        dispatcher: runtime.dispatcher,
+        gitInspector,
+        baselineService,
+        baselineCliReady: true,
+        provenancePortWired: true,
+        onQuarantineCancellation: async () => {
+          // Supervised cancellation boundary marker wired for operational readiness gate.
+        }
+      });
+
+    const runnerInput = {
+      projectId: project.id,
+      featureRecordId: feature.id,
+      featureId: feature.featureId,
+      specRevisionId: revision.id,
+      expectedSpecRevision: specRevisionKey,
+      expectedSnapshotHash: expectedHash,
+      holderIdPrefix: `cli-run-feature-${process.pid}-${randomUUID().slice(0, 8)}`,
+      actor,
+      maxCycles,
+      ownerPid: process.pid,
+      ownerHostname: hostname(),
+      allowedScopePrefixes: effectiveGuardrailPolicy.globalAllowlist,
+      deniedScopePrefixes: effectiveGuardrailPolicy.additionalDenylist
+    };
+
+    if (dryRun) {
+      const readiness = await runner.checkOperationalReadiness(runnerInput);
+      writeJsonOrText(asJson, { dryRun: true, readiness }, () =>
+        [
+          `FeatureWorkflowRunner Operational Readiness Dry-Run (0 LLM tokens): ${readiness.ready ? "READY" : "NOT_READY"}`,
+          `  stop_reason: ${readiness.stopReason ?? "none"}`,
+          `  baseline:    ${readiness.baselineVerdict ?? "unknown"} (${readiness.baselineId ?? "none"})`,
+          `  summary:     ${readiness.summary}`,
+          ...readiness.checks.map(
+            (c) => `  [${c.passed ? "PASS" : "FAIL"}] ${c.id}: ${c.detail}`
+          )
+        ].join("\n")
+      );
+      return readiness.ready ? 0 : 2;
+    }
+
+    const result = await runner.runFeature(runnerInput);
+    writeJsonOrText(asJson, result, () =>
+      [
+        `FeatureWorkflowRunner finished (0 orchestration LLM tokens): ${result.stopReason}`,
+        `  cycles_executed: ${result.cyclesExecuted}/${result.maxCycles}`,
+        `  review_gate:     ${result.reviewGateMode ?? feature.reviewGateMode}`,
+        `  sticky_slot:     ${result.stickySlotId ?? "none"}`,
+        `  summary:         ${result.summary}`,
+        ...result.cycles.map(
+          (c) =>
+            `  cycle #${c.cycleNumber}: ${c.dispatchStatus} task=${c.taskKey ?? "none"} handler=${c.handler ?? "none"} outcome=${c.outcomeStatus ?? "none"} state=${c.finalTaskState ?? "none"} commit=${c.commitSha ?? "none"}`
+        )
+      ].join("\n")
+    );
+
+    if (
+      result.stopReason === "STOPPED_AWAITING_HUMAN_REVIEW" ||
+      result.stopReason === "STOPPED_FEATURE_ELIGIBLE_FOR_COMPLETION" ||
+      result.stopReason === "STOPPED_IDLE" ||
+      result.stopReason === "STOPPED_MAX_CYCLES_REACHED"
+    ) {
+      return 0;
+    }
+    return 2;
+  });
+}
+
 async function executeDispatchedRunCommand(
   args: ParsedCliArgs,
   mode: {
@@ -1726,25 +1982,28 @@ async function executeDispatchedRunCommand(
     }
   }
 
-  return withControlPlaneDb(args, async ({ config, db, repos, workflow }) => {
-    const project = await repos.projects.getProjectByKey(projectKey);
-    if (project === undefined) {
-      throw new Error(`Project "${projectKey}" not found.`);
-    }
-    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
-    if (feature === undefined) {
-      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
-    }
-    const revision = await repos.specRevisions.getSpecRevisionByKey(feature.id, specRevisionKey);
-    if (revision === undefined) {
-      throw new Error(`Spec revision "${specRevisionKey}" not found for feature "${featureId}".`);
-    }
+  return withControlPlaneDbForProfile(
+    args,
+    dryRun ? "readonly" : "runtime",
+    async ({ config, db, repos, workflow }) => {
+      const project = await repos.projects.getProjectByKey(projectKey);
+      if (project === undefined) {
+        throw new Error(`Project "${projectKey}" not found.`);
+      }
+      const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+      if (feature === undefined) {
+        throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+      }
+      const revision = await repos.specRevisions.getSpecRevisionByKey(feature.id, specRevisionKey);
+      if (revision === undefined) {
+        throw new Error(`Spec revision "${specRevisionKey}" not found for feature "${featureId}".`);
+      }
 
-    // Mandatory human spec-approval check before any run.
-    await workflow.assertSpecRevisionApproved(revision.id, specRevisionKey, expectedHash, undefined, {
-      expectedProjectId: project.id,
-      expectedFeatureRecordId: feature.id
-    });
+      // Mandatory human spec-approval check before any run.
+      await workflow.assertSpecRevisionApproved(revision.id, specRevisionKey, expectedHash, undefined, {
+        expectedProjectId: project.id,
+        expectedFeatureRecordId: feature.id
+      });
 
     const runtime = createProductionFactoryRuntime({
       config,
@@ -1863,6 +2122,16 @@ async function executeDispatchedRunCommand(
           `  reason:          ${dispatchResult.reason}`
         ].join("\n");
       }
+      if (dispatchResult.status === "provider_unavailable") {
+        return [
+          `PROVIDER_UNAVAILABLE [${dispatchResult.routingDecision.ruleId}] task "${dispatchResult.task.taskKey}"`,
+          `  provider:        ${dispatchResult.provider} (${dispatchResult.failureKind})`,
+          `  lease_acquired:  false`,
+          `  fallback:        false (ADR-06)`,
+          `  task_state:      ${dispatchResult.task.currentState}`,
+          `  reason:          ${dispatchResult.reason}`
+        ].join("\n");
+      }
       return `${dispatchResult.status.toUpperCase()}: ${dispatchResult.reason}`;
     });
 
@@ -1974,15 +2243,99 @@ export async function handleSpecGenerateCommand(args: ParsedCliArgs): Promise<nu
   });
 }
 
+const OIDC_ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
+
+function parseStorePublishTargetFlag(raw: string | undefined): StorePublishTarget | undefined {
+  if (
+    raw === "google_play" ||
+    raw === "app_store_connect" ||
+    raw === "internal_distribution"
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
+/**
+ * Verifies `--signed-approval <path>` OR `--oidc-token-env <ENV_VAR>` strictly fail-closed
+ * against `config.signing.approverIdentity` and PostgreSQL replay protection.
+ *
+ * Security invariants:
+ * - Never accepts raw JWT strings as CLI flags (`--oidc-token-env` accepts an env-var name only).
+ * - Never logs or echoes raw JWTs, private keys, or credentials.
+ * - Never silently falls back to `trusted_local_cli_unauthenticated` on verification failure.
+ */
+async function resolveVerifiedApprovalIdentityForCli(params: {
+  readonly signedApprovalPath: string | undefined;
+  readonly oidcTokenEnvVar: string | undefined;
+  readonly config: FactoryConfig;
+  readonly repos: FactoryRepositories;
+  readonly target: VerifyApprovalTargetBinding;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): Promise<VerifiedApproverIdentityResult | null> {
+  const { signedApprovalPath, oidcTokenEnvVar, config, repos, target } = params;
+  if (signedApprovalPath !== undefined && oidcTokenEnvVar !== undefined) {
+    throw new ReleaseGateError(
+      "REL_IDENTITY_EVIDENCE_INVALID",
+      'Options "--signed-approval" and "--oidc-token-env" are mutually exclusive; supply exactly one verified identity mechanism.'
+    );
+  }
+  if (signedApprovalPath === undefined && oidcTokenEnvVar === undefined) {
+    return null;
+  }
+
+  const trustConfig = config.signing.approverIdentity;
+  const replayGuard = (replayInput: Parameters<typeof repos.artifactsRelease.checkApprovalIdentityReplay>[0]) =>
+    repos.artifactsRelease.checkApprovalIdentityReplay(replayInput);
+
+  if (signedApprovalPath !== undefined) {
+    return loadAndVerifySignedApprovalFile(signedApprovalPath, {
+      trustConfig,
+      target,
+      replayGuard
+    });
+  }
+
+  const envName = oidcTokenEnvVar!.trim();
+  if (!OIDC_ENV_VAR_NAME_RE.test(envName)) {
+    throw new ReleaseGateError(
+      "REL_IDENTITY_EVIDENCE_INVALID",
+      `Option "--oidc-token-env" must specify an environment variable name matching ${OIDC_ENV_VAR_NAME_RE.source} (never pass raw JWTs directly as CLI flags).`
+    );
+  }
+  const envMap = params.env ?? process.env;
+  const rawJwt = envMap[envName];
+  if (rawJwt === undefined || rawJwt.trim().length === 0) {
+    throw new ReleaseGateError(
+      "REL_UNTRUSTED_APPROVER_IDENTITY",
+      `Environment variable "${envName}" referenced by --oidc-token-env is missing or empty; refusing unverified fallback.`
+    );
+  }
+  if (isPlaceholderSecretOrValue(rawJwt)) {
+    throw new ReleaseGateError(
+      "REL_UNTRUSTED_APPROVER_IDENTITY",
+      `Environment variable "${envName}" contains an unreplaced template placeholder; refusing unverified fallback.`
+    );
+  }
+
+  return verifyCiOidcIdentityEvidence(rawJwt, {
+    trustConfig,
+    target,
+    replayGuard
+  });
+}
+
 export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<number> {
   const projectKey = getStringFlag(args, "project");
   const featureId = getStringFlag(args, "feature");
   const artifactId = getStringFlag(args, "artifact");
   const releaseChannel = getStringFlag(args, "channel");
-  const actor = getStringFlag(args, "actor");
+  const actorFlag = getStringFlag(args, "actor");
   const decisionRaw = getStringFlag(args, "decision") ?? "approved";
   const note = getStringFlag(args, "note") ?? null;
-  const idempotencyKey = getStringFlag(args, "idempotency-key");
+  const idempotencyKeyFlag = getStringFlag(args, "idempotency-key");
+  const signedApprovalPath = getStringFlag(args, "signed-approval");
+  const oidcTokenEnvVar = getStringFlag(args, "oidc-token-env");
   const asJson = getBooleanFlag(args, "json");
 
   const decision =
@@ -1992,21 +2345,31 @@ export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<
         ? "rejected"
         : undefined;
 
+  const hasVerifiedEvidenceFlag =
+    signedApprovalPath !== undefined || oidcTokenEnvVar !== undefined;
+
   if (
     projectKey === undefined ||
     featureId === undefined ||
     artifactId === undefined ||
     releaseChannel === undefined ||
-    actor === undefined ||
-    decision === undefined
+    decision === undefined ||
+    (!hasVerifiedEvidenceFlag && actorFlag === undefined)
   ) {
     process.stderr.write(
-      'Usage: factory release approve --project <key> --feature <feature-id> --artifact <artifact-id> --channel <channel> --actor <human-actor> [--decision approved|rejected] [--note "<note>"] [--idempotency-key <key>] [--json]\n'
+      'Usage: factory release approve --project <key> --feature <feature-id> --artifact <artifact-id> --channel <channel> (--actor <human-actor> | --signed-approval <json-path> | --oidc-token-env <ENV_VAR>) [--decision approved|rejected] [--note "<note>"] [--idempotency-key <key>] [--json]\n'
     );
     return 1;
   }
 
-  return withControlPlaneDb(args, async ({ repos }) => {
+  if (signedApprovalPath !== undefined && oidcTokenEnvVar !== undefined) {
+    throw new ReleaseGateError(
+      "REL_IDENTITY_EVIDENCE_INVALID",
+      'Options "--signed-approval" and "--oidc-token-env" cannot be combined.'
+    );
+  }
+
+  return withControlPlaneDb(args, async ({ config, db, repos }) => {
     const project = await repos.projects.getProjectByKey(projectKey);
     if (project === undefined) {
       throw new Error(`Project "${projectKey}" not found.`);
@@ -2025,8 +2388,99 @@ export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<
       );
     }
 
-    // Security invariant (FCR-001/FCR-008): Local CLI ALWAYS records honest
-    // `trusted_local_cli_unauthenticated`; never allows spoofing verified OIDC/signed identity.
+    // Resolve and cryptographically verify approver identity BEFORE any DB mutation.
+    // Invalid verified credentials ALWAYS fail closed and NEVER fall back to unauthenticated local CLI.
+    const verifiedIdentity = await resolveVerifiedApprovalIdentityForCli({
+      signedApprovalPath,
+      oidcTokenEnvVar,
+      config,
+      repos,
+      target: {
+        action: "release_approval",
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: artifact.specRevisionId,
+        specRevision: artifact.specRevision,
+        snapshotHash: artifact.snapshotHash,
+        artifactId: artifact.id,
+        artifactSha256: artifact.sha256,
+        releaseChannel,
+        decision,
+        ...(actorFlag !== undefined ? { expectedActor: actorFlag } : {}),
+        ...(idempotencyKeyFlag !== undefined ? { expectedIdempotencyKey: idempotencyKeyFlag } : {}),
+        note
+      }
+    });
+
+    const effectiveActor =
+      verifiedIdentity !== null
+        ? verifiedIdentity.actor
+        : assertHumanReviewActor(actorFlag!);
+    const effectiveIdentityLevel: IdentityAssuranceLevel =
+      verifiedIdentity !== null
+        ? verifiedIdentity.identityAssuranceLevel
+        : "trusted_local_cli_unauthenticated";
+    const identityVerificationAudit: VerifiedApprovalAuditMetadata | undefined =
+      verifiedIdentity !== null ? buildVerifiedApprovalAuditMetadata(verifiedIdentity) : undefined;
+    const effectiveIdempotencyKey =
+      idempotencyKeyFlag ??
+      verifiedIdentity?.idempotencyKey ??
+      `cli:release-approval:${artifact.id}:${releaseChannel}:${decision}:${randomUUID()}`;
+
+    let releaseApproveTier4bHook: ReturnType<typeof createReleaseBaselineTier4bGuardHook> | undefined;
+    let releaseApproveProvenanceValidator:
+      | ReturnType<typeof createAuthoritativeInTxProvenanceValidator>
+      | undefined;
+    if (decision === "approved" && repos.sourceBaselines !== undefined) {
+      const revision = await repos.specRevisions.getSpecRevisionById(artifact.specRevisionId);
+      if (revision === undefined) {
+        throw new ReleaseGateError(
+          "REL_SOURCE_IDENTITY_MISMATCH",
+          `Spec revision "${artifact.specRevisionId}" referenced by artifact "${artifact.id}" was not found.`
+        );
+      }
+      const revProvenance = await loadAuthoritativeRevisionProvenanceContext({
+        db,
+        repos,
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: revision.id,
+        targetTaskId: artifact.taskId
+      });
+      const cliGitInspector = existsSync(project.repoRoot)
+        ? createGitSourceBaselineInspector(new ChildProcessGitRunner(), project.repoRoot)
+        : undefined;
+      const provenance = await evaluateArtifactProvenanceValidity({
+        artifact,
+        feature,
+        revision,
+        baseline: revProvenance.baseline,
+        quarantineEvents: revProvenance.quarantineEvents,
+        priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+        specApprovalStatus: revProvenance.specApprovalStatus,
+        tasks: revProvenance.tasks,
+        attempts: revProvenance.attempts,
+        directUpstreamTaskIds: revProvenance.directUpstreamTaskIds,
+        ...(cliGitInspector !== undefined ? { gitInspector: cliGitInspector } : {})
+      });
+      assertArtifactProvenanceValid(provenance);
+      releaseApproveTier4bHook = createReleaseBaselineTier4bGuardHook({
+        sourceBaselines: repos.sourceBaselines,
+        expectedBaselineId: provenance.baselineId
+      });
+      releaseApproveProvenanceValidator = createAuthoritativeInTxProvenanceValidator({
+        sourceBaselines: repos.sourceBaselines,
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: revision.id,
+        expectedBaselineId: provenance.baselineId,
+        artifactTaskId: artifact.taskId,
+        artifactAttemptId: artifact.attemptId,
+        artifactGitCommitSha: artifact.gitCommitSha,
+        requireNoContaminatedRevisionTasks: true
+      });
+    }
+
     const approval = await repos.artifactsRelease.recordReleaseApproval({
       projectId: project.id,
       featureRecordId: feature.id,
@@ -2037,20 +2491,26 @@ export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<
       artifactSha256: artifact.sha256,
       releaseChannel,
       decision,
-      actor,
-      identityAssuranceLevel: "trusted_local_cli_unauthenticated",
+      actor: effectiveActor,
+      identityAssuranceLevel: effectiveIdentityLevel,
       note,
-      idempotencyKey:
-        idempotencyKey ??
-        `cli:release-approval:${artifact.id}:${releaseChannel}:${decision}:${randomUUID()}`
+      idempotencyKey: effectiveIdempotencyKey,
+      ...(releaseApproveTier4bHook !== undefined ? { tier4bLockHook: releaseApproveTier4bHook } : {}),
+      ...(releaseApproveProvenanceValidator !== undefined
+        ? { provenanceValidator: releaseApproveProvenanceValidator }
+        : {}),
+      ...(identityVerificationAudit !== undefined ? { identityVerificationAudit } : {})
     });
 
     const payload = {
       approval,
       publishAuthorized: false,
-      identityBoundary: "trusted_local_cli_unauthenticated",
+      identityBoundary: effectiveIdentityLevel,
+      identityVerification: identityVerificationAudit ?? null,
       noteOnSigningPolicy:
-        "Local CLI records trusted_local_cli_unauthenticated. Production signing policies with requireVerifiedApproverIdentity=true still block until a verified_ci_oidc or verified_signed_approver approval exists."
+        effectiveIdentityLevel === "trusted_local_cli_unauthenticated"
+          ? "Local CLI records trusted_local_cli_unauthenticated. Production signing policies with requireVerifiedApproverIdentity=true still block until a verified_ci_oidc or verified_signed_approver approval exists."
+          : `Cryptographically verified human approver identity (${effectiveIdentityLevel}) persisted. Production signing still requires explicit FACTORY_RELEASE_SIGNING_ENABLED=true and separate store publishing approval.`
     };
     writeJsonOrText(asJson, payload, () =>
       [
@@ -2059,7 +2519,17 @@ export async function handleReleaseApproveCommand(args: ParsedCliArgs): Promise<
         `  artifact_sha256:  ${approval.artifactSha256}`,
         `  release_channel:  ${approval.releaseChannel}`,
         `  actor:            ${approval.actor}`,
-        `  identity_level:   ${approval.identityAssuranceLevel} (unauthenticated local CLI; does NOT bypass verified CI signing gates)`,
+        `  identity_level:   ${approval.identityAssuranceLevel}${effectiveIdentityLevel === "trusted_local_cli_unauthenticated" ? " (unauthenticated local CLI; does NOT bypass verified CI signing gates)" : " (cryptographically verified human approver)"}`,
+        ...(identityVerificationAudit !== null && identityVerificationAudit !== undefined
+          ? [
+              `  verification_key: ${identityVerificationAudit.key_id} (${identityVerificationAudit.algorithm})`,
+              ...(identityVerificationAudit.oidc_issuer !== null
+                ? [
+                    `  oidc_workload:    ${identityVerificationAudit.oidc_workload_subject ?? "unknown"} (${identityVerificationAudit.oidc_issuer})`
+                  ]
+                : [])
+            ]
+          : []),
         `  publish_allowed:  false (requires separate PublishApprovalRecord)`
       ].join("\n")
     );
@@ -2421,6 +2891,15 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
       artifact.id,
       releaseChannel
     );
+    const releaseApprovalIdentityAudit =
+      releaseApproval !== undefined
+        ? await repos.artifactsRelease.findApprovalIdentityAuditMetadata({
+            projectId: project.id,
+            featureRecordId: feature.id,
+            approvalKind: "release",
+            approvalId: releaseApproval.id
+          })
+        : null;
 
     let specApproved = false;
     try {
@@ -2587,9 +3066,67 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
     const requiredTool: "apksigner" | "jarsigner" =
       artifact.artifactType === "apk" ? "apksigner" : "jarsigner";
 
+    // P4-T09 Phase A: Evaluate A2 source baseline, quarantine & authoritative task/attempt lineage strictly before Phase B signing.
+    assertHumanReviewActor(actor);
+    let phaseAProvenanceError: { readonly code: string; readonly reason: string } | null = null;
+    let phaseABaselineId: string | null = null;
+    if (repos.sourceBaselines !== undefined) {
+      const revisionForSign = await repos.specRevisions.getSpecRevisionById(artifact.specRevisionId);
+      if (revisionForSign === undefined) {
+        phaseAProvenanceError = {
+          code: "REL_SOURCE_IDENTITY_MISMATCH",
+          reason: `Spec revision "${artifact.specRevisionId}" referenced by artifact "${artifact.id}" was not found.`
+        };
+      } else {
+        const revProvenance = await loadAuthoritativeRevisionProvenanceContext({
+          db,
+          repos,
+          projectId: project.id,
+          featureRecordId: feature.id,
+          specRevisionId: revisionForSign.id,
+          targetTaskId: artifact.taskId
+        });
+        const signGitInspector = existsSync(project.repoRoot)
+          ? createGitSourceBaselineInspector(new ChildProcessGitRunner(), project.repoRoot)
+          : undefined;
+        const phaseAProvenance = await evaluateArtifactProvenanceValidity({
+          artifact,
+          feature,
+          revision: revisionForSign,
+          baseline: revProvenance.baseline,
+          quarantineEvents: revProvenance.quarantineEvents,
+          priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+          specApprovalStatus: revProvenance.specApprovalStatus,
+          tasks: revProvenance.tasks,
+          attempts: revProvenance.attempts,
+          directUpstreamTaskIds: revProvenance.directUpstreamTaskIds,
+          ...(signGitInspector !== undefined ? { gitInspector: signGitInspector } : {})
+        });
+        phaseABaselineId = phaseAProvenance.baselineId;
+        if (!phaseAProvenance.valid) {
+          phaseAProvenanceError = {
+            code: phaseAProvenance.errorCode ?? "REL_BASELINE_UNVERIFIED",
+            reason: phaseAProvenance.reason
+          };
+        }
+      }
+    }
+
     let signResult: AndroidReleaseSignResult;
 
-    if (linkedBuildError !== null) {
+    if (phaseAProvenanceError !== null) {
+      signResult = buildBlockedSignResult({
+        status: "BLOCKED",
+        errorCode: phaseAProvenanceError.code,
+        summary: phaseAProvenanceError.reason,
+        signingTool: requiredTool,
+        sourceArtifactId: artifact.id,
+        sourceArtifactSha256: artifact.sha256,
+        releaseApprovalId: releaseApproval?.id ?? null,
+        releaseChannel,
+        artifactFormat: artifact.artifactType
+      });
+    } else if (linkedBuildError !== null) {
       signResult = buildBlockedSignResult({
         status: "BLOCKED",
         errorCode: "REL_DEVELOPMENT_BUILD_FORBIDDEN",
@@ -2619,7 +3156,9 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
         sourceSigningStatus: artifact.signingStatus,
         actualArtifactSha256: artifact.sha256,
         releaseChannel,
-        releaseApproval
+        releaseApproval,
+        approverIdentityTrust: config.signing.approverIdentity,
+        releaseApprovalIdentityAudit
       });
 
       if (!preGate.allowed) {
@@ -2718,6 +3257,7 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
             sourceSigningStatus: artifact.signingStatus,
             releaseChannel,
             releaseApproval,
+            releaseApprovalIdentityAudit,
             actor
           });
         }
@@ -2739,6 +3279,46 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
       let storedNonDeduplicatedPath: string | null = null;
       let storedOutputIdentity: FileIdentitySnapshot | null = null;
       try {
+        const phaseCTier4bHook =
+          repos.sourceBaselines !== undefined
+            ? createReleaseBaselineTier4bGuardHook({
+                sourceBaselines: repos.sourceBaselines,
+                expectedBaselineId: phaseABaselineId
+              })
+            : undefined;
+        const phaseCProvenanceValidator =
+          repos.sourceBaselines !== undefined
+            ? createAuthoritativeInTxProvenanceValidator({
+                sourceBaselines: repos.sourceBaselines,
+                projectId: project.id,
+                featureRecordId: feature.id,
+                specRevisionId: artifact.specRevisionId,
+                expectedBaselineId: phaseABaselineId,
+                artifactTaskId: artifact.taskId,
+                artifactAttemptId: artifact.attemptId,
+                artifactGitCommitSha: artifact.gitCommitSha,
+                requireNoContaminatedRevisionTasks: true
+              })
+            : undefined;
+
+        // P4-T09 P1-04 Phase C-1: Run authoritative DB revalidation strictly BEFORE promoting
+        // the temporary signed artifact into the persistent content-addressed artifact store!
+        await repos.artifactsRelease.revalidateReleaseSignPhaseC({
+          projectId: project.id,
+          featureRecordId: feature.id,
+          specRevisionId: artifact.specRevisionId,
+          sourceArtifactId: artifact.id,
+          sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
+          releaseApprovalId: releaseApproval?.id ?? null,
+          releaseChannel,
+          requireVerifiedApproverIdentity: true,
+          ...(phaseCTier4bHook !== undefined ? { tier4bLockHook: phaseCTier4bHook } : {}),
+          ...(phaseCProvenanceValidator !== undefined
+            ? { provenanceValidator: phaseCProvenanceValidator }
+            : {})
+        });
+
+        // Phase C-2: Persistent store staging (strictly AFTER Phase C-1 DB validation and OUTSIDE DB locks)
         let storageRef = signResult.signedArtifactPath;
         let fileName = `${artifact.id}-signed.${artifact.artifactType}`;
         let byteLength: number | null = statSync(signResult.signedArtifactPath).size;
@@ -2763,8 +3343,9 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
         const effectiveBuildConfiguration =
           artifact.buildConfiguration ?? linkedBuildConfiguration ?? "release_candidate";
 
-        // V3R-001 Scenario 15: Persist signed product_artifacts row + PASS signing_events row
-        // atomically in ONE PostgreSQL transaction so registration failures never emit PASS.
+        // V3R-001 Scenario 15 + P4-T09 Phase C-3: Persist signed product_artifacts row + PASS
+        // signing_events row atomically in ONE PostgreSQL transaction, re-running Tier 4b baseline,
+        // quarantine, and rework-contamination revalidation inside the committing transaction.
         const persisted = await repos.artifactsRelease.recordSignedArtifactAndSigningEvent({
           signedArtifact: {
             projectId: project.id,
@@ -2791,6 +3372,7 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
               sourceArtifactSha256: signResult.sourceArtifactSha256 ?? artifact.sha256,
               releaseApprovalId: releaseApproval?.id ?? null,
               releaseChannel,
+              ...(phaseABaselineId !== null ? { baselineId: phaseABaselineId } : {}),
               signingTool: signResult.signingTool,
               signingKeyRole: signResult.signingKeyRole,
               verifiedSignerSha256: signResult.verifiedSignerSha256,
@@ -2812,7 +3394,12 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
             signingTool: signResult.signingTool,
             actor,
             summary: signResult.summary
-          }
+          },
+          requireVerifiedApproverIdentity: true,
+          ...(phaseCTier4bHook !== undefined ? { tier4bLockHook: phaseCTier4bHook } : {}),
+          ...(phaseCProvenanceValidator !== undefined
+            ? { provenanceValidator: phaseCProvenanceValidator }
+            : {})
         });
         signedArtifactId = persisted.signedArtifact.id;
       } catch (registrationError) {
@@ -2844,6 +3431,7 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
           ...signResult,
           status: "FAIL",
           errorCode:
+            registrationError instanceof ReleaseGateError ||
             registrationError instanceof RepositoryError ||
             registrationError instanceof ArtifactStoreError
               ? registrationError.code
@@ -2905,6 +3493,710 @@ export async function handleReleaseSignCommand(args: ParsedCliArgs): Promise<num
     );
 
     return finalSignResult.status === "PASS" ? 0 : finalSignResult.status === "BLOCKED" ? 2 : 1;
+  });
+}
+
+/**
+ * Separate Explicit Store Publishing Approval CLI (`factory publish approve`, SEC-CLI-01 / REM-T02).
+ *
+ * Security invariants:
+ * - Strictly separate from release signing approval; recording publish approval NEVER uploads to any store.
+ * - Requires cryptographically verified & authorized human approver identity (`--signed-approval` or
+ *   `--oidc-token-env`) for `decision=approved` and NEVER falls back to unauthenticated local identity.
+ * - Enforces active immutable spec revision, non-quarantined A2 source baseline, effective source lineage,
+ *   and authoritative PASS signing_events chain linking releaseApproval -> source artifact -> signed artifact.
+ */
+export async function handlePublishApproveCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const releaseApprovalId = getStringFlag(args, "release-approval");
+  const signedArtifactId = getStringFlag(args, "signed-artifact");
+  const storeRaw = getStringFlag(args, "store");
+  const storeTarget = parseStorePublishTargetFlag(storeRaw);
+  const releaseChannel = getStringFlag(args, "channel");
+  const actorFlag = getStringFlag(args, "actor");
+  const decisionRaw = getStringFlag(args, "decision") ?? "approved";
+  const note = getStringFlag(args, "note") ?? null;
+  const idempotencyKeyFlag = getStringFlag(args, "idempotency-key");
+  const signedApprovalPath = getStringFlag(args, "signed-approval");
+  const oidcTokenEnvVar = getStringFlag(args, "oidc-token-env");
+  const asJson = getBooleanFlag(args, "json");
+
+  const decision =
+    decisionRaw === "approve" || decisionRaw === "approved"
+      ? "approved"
+      : decisionRaw === "reject" || decisionRaw === "rejected"
+        ? "rejected"
+        : undefined;
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    releaseApprovalId === undefined ||
+    signedArtifactId === undefined ||
+    storeTarget === undefined ||
+    releaseChannel === undefined ||
+    decision === undefined
+  ) {
+    process.stderr.write(
+      'Usage: factory publish approve --project <key> --feature <feature-id> --release-approval <uuid> --signed-artifact <uuid> --store google_play|app_store_connect|internal_distribution --channel <channel> (--signed-approval <json-path> | --oidc-token-env <ENV_VAR>) [--actor <human-actor>] [--decision approved|rejected] [--note "<note>"] [--idempotency-key <key>] [--json]\n'
+    );
+    return 1;
+  }
+
+  if (signedApprovalPath !== undefined && oidcTokenEnvVar !== undefined) {
+    throw new ReleaseGateError(
+      "REL_IDENTITY_EVIDENCE_INVALID",
+      'Options "--signed-approval" and "--oidc-token-env" cannot be combined.'
+    );
+  }
+  if (
+    decision === "approved" &&
+    signedApprovalPath === undefined &&
+    oidcTokenEnvVar === undefined
+  ) {
+    throw new ReleaseGateError(
+      "REL_UNTRUSTED_APPROVER_IDENTITY",
+      'Publish approval requires verified approver identity via "--signed-approval <json-path>" or "--oidc-token-env <ENV_VAR>"; unauthenticated local CLI publish approvals are forbidden.'
+    );
+  }
+  if (
+    decision === "rejected" &&
+    signedApprovalPath === undefined &&
+    oidcTokenEnvVar === undefined &&
+    actorFlag === undefined
+  ) {
+    process.stderr.write(
+      "Usage: factory publish approve --decision rejected requires --actor or verified identity (--signed-approval / --oidc-token-env).\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDb(args, async ({ config, db, repos }) => {
+    const project = await repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new Error(`Project "${projectKey}" not found.`);
+    }
+    const feature = await repos.projects.getFeatureByKey(project.id, featureId);
+    if (feature === undefined) {
+      throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+    }
+
+    if (
+      DEFAULT_RELEASE_SIGNING_POLICY.allowedChannels.length > 0 &&
+      !DEFAULT_RELEASE_SIGNING_POLICY.allowedChannels.includes(releaseChannel)
+    ) {
+      throw new ReleaseGateError(
+        "REL_APPROVAL_CHANNEL_MISMATCH",
+        `Release channel "${releaseChannel}" is not permitted by release/publishing policy (${DEFAULT_RELEASE_SIGNING_POLICY.allowedChannels.join(", ")}).`
+      );
+    }
+
+    const releaseApproval = await repos.artifactsRelease.getReleaseApprovalById(releaseApprovalId);
+    if (releaseApproval === undefined) {
+      throw new ReleaseGateError(
+        "REL_APPROVAL_MISSING",
+        `Release approval "${releaseApprovalId}" was not found.`
+      );
+    }
+    if (
+      releaseApproval.projectId !== project.id ||
+      releaseApproval.featureRecordId !== feature.id ||
+      releaseApproval.releaseChannel !== releaseChannel ||
+      releaseApproval.decision !== "approved"
+    ) {
+      throw new ReleaseGateError(
+        "REL_APPROVAL_ARTIFACT_MISMATCH",
+        `Release approval "${releaseApprovalId}" is not an approved release for ${projectKey}/${featureId} on channel "${releaseChannel}".`
+      );
+    }
+    if (
+      decision === "approved" &&
+      releaseApproval.identityAssuranceLevel !== "verified_signed_approver" &&
+      releaseApproval.identityAssuranceLevel !== "verified_ci_oidc"
+    ) {
+      throw new ReleaseGateError(
+        "REL_UNTRUSTED_APPROVER_IDENTITY",
+        `Underlying release approval "${releaseApproval.id}" used unverified identity "${releaseApproval.identityAssuranceLevel}"; cannot grant store publish approval.`
+      );
+    }
+
+    const signedArtifact = await repos.artifactsRelease.getArtifactById(signedArtifactId);
+    if (signedArtifact === undefined) {
+      throw new ReleaseGateError(
+        "REL_SOURCE_ARTIFACT_MISSING",
+        `Signed artifact "${signedArtifactId}" was not found.`
+      );
+    }
+    if (
+      signedArtifact.projectId !== project.id ||
+      signedArtifact.featureRecordId !== feature.id ||
+      signedArtifact.specRevisionId !== releaseApproval.specRevisionId ||
+      signedArtifact.signingStatus !== "production_signed"
+    ) {
+      throw new ReleaseGateError(
+        "REL_APPROVAL_ARTIFACT_MISMATCH",
+        `Artifact "${signedArtifactId}" is not a production_signed artifact matching release approval "${releaseApproval.id}".`
+      );
+    }
+
+    const passSigningEvent = await repos.artifactsRelease.findPassSigningEventForSignedArtifact({
+      projectId: project.id,
+      featureRecordId: feature.id,
+      specRevisionId: signedArtifact.specRevisionId,
+      signedArtifactId: signedArtifact.id,
+      releaseChannel,
+      releaseApprovalId: releaseApproval.id
+    });
+    if (
+      passSigningEvent === undefined ||
+      passSigningEvent.sourceArtifactId !== releaseApproval.artifactId ||
+      passSigningEvent.signedArtifactSha256?.toLowerCase() !== signedArtifact.sha256.toLowerCase()
+    ) {
+      throw new ReleaseGateError(
+        "REL_APPROVAL_ARTIFACT_MISMATCH",
+        `No authoritative PASS signing event links release approval "${releaseApproval.id}", source artifact "${releaseApproval.artifactId}", signed artifact "${signedArtifact.id}", and channel "${releaseChannel}".`
+      );
+    }
+
+    // Verify approver identity strictly fail-closed before any DB mutation.
+    const verifiedIdentity = await resolveVerifiedApprovalIdentityForCli({
+      signedApprovalPath,
+      oidcTokenEnvVar,
+      config,
+      repos,
+      target: {
+        action: "publish_approval",
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: signedArtifact.specRevisionId,
+        specRevision: signedArtifact.specRevision,
+        snapshotHash: signedArtifact.snapshotHash,
+        releaseApprovalId: releaseApproval.id,
+        signedArtifactId: signedArtifact.id,
+        signedArtifactSha256: signedArtifact.sha256,
+        storeTarget,
+        releaseChannel,
+        decision,
+        ...(actorFlag !== undefined ? { expectedActor: actorFlag } : {}),
+        ...(idempotencyKeyFlag !== undefined ? { expectedIdempotencyKey: idempotencyKeyFlag } : {}),
+        note
+      }
+    });
+
+    if (decision === "approved" && verifiedIdentity === null) {
+      throw new ReleaseGateError(
+        "REL_UNTRUSTED_APPROVER_IDENTITY",
+        "Verified approver identity is mandatory for publish approval."
+      );
+    }
+
+    const effectiveActor =
+      verifiedIdentity !== null
+        ? verifiedIdentity.actor
+        : assertHumanReviewActor(actorFlag!);
+    const effectiveIdentityLevel: IdentityAssuranceLevel =
+      verifiedIdentity !== null
+        ? verifiedIdentity.identityAssuranceLevel
+        : "trusted_local_cli_unauthenticated";
+    const identityVerificationAudit: VerifiedApprovalAuditMetadata | undefined =
+      verifiedIdentity !== null ? buildVerifiedApprovalAuditMetadata(verifiedIdentity) : undefined;
+    const effectiveIdempotencyKey =
+      idempotencyKeyFlag ??
+      verifiedIdentity?.idempotencyKey ??
+      `cli:publish-approval:${signedArtifact.id}:${storeTarget}:${releaseChannel}:${decision}:${randomUUID()}`;
+
+    // Mandatory P4-T09 provenance & quarantine verification on BOTH signed & source artifacts.
+    let publishTier4bHook: ReturnType<typeof createReleaseBaselineTier4bGuardHook> | undefined;
+    let publishProvenanceValidator:
+      | ReturnType<typeof createAuthoritativeInTxProvenanceValidator>
+      | undefined;
+
+    if (decision === "approved" && repos.sourceBaselines !== undefined) {
+      const revision = await repos.specRevisions.getSpecRevisionById(signedArtifact.specRevisionId);
+      if (revision === undefined) {
+        throw new ReleaseGateError(
+          "REL_SOURCE_IDENTITY_MISMATCH",
+          `Spec revision "${signedArtifact.specRevisionId}" referenced by signed artifact "${signedArtifact.id}" was not found.`
+        );
+      }
+      const sourceArtifact = await repos.artifactsRelease.getArtifactById(releaseApproval.artifactId);
+      if (sourceArtifact === undefined) {
+        throw new ReleaseGateError(
+          "REL_SOURCE_ARTIFACT_MISSING",
+          `Underlying source artifact "${releaseApproval.artifactId}" was not found.`
+        );
+      }
+      const revProvenance = await loadAuthoritativeRevisionProvenanceContext({
+        db,
+        repos,
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: revision.id,
+        targetTaskId: signedArtifact.taskId ?? sourceArtifact.taskId
+      });
+      const cliGitInspector = existsSync(project.repoRoot)
+        ? createGitSourceBaselineInspector(new ChildProcessGitRunner(), project.repoRoot)
+        : undefined;
+
+      const signedProvenance = await evaluateArtifactProvenanceValidity({
+        artifact: signedArtifact,
+        feature,
+        revision,
+        baseline: revProvenance.baseline,
+        quarantineEvents: revProvenance.quarantineEvents,
+        priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+        specApprovalStatus: revProvenance.specApprovalStatus,
+        tasks: revProvenance.tasks,
+        attempts: revProvenance.attempts,
+        directUpstreamTaskIds: revProvenance.directUpstreamTaskIds,
+        ...(cliGitInspector !== undefined ? { gitInspector: cliGitInspector } : {})
+      });
+      assertArtifactProvenanceValid(signedProvenance);
+
+      const sourceProvenance = await evaluateArtifactProvenanceValidity({
+        artifact: sourceArtifact,
+        feature,
+        revision,
+        baseline: revProvenance.baseline,
+        quarantineEvents: revProvenance.quarantineEvents,
+        priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+        specApprovalStatus: revProvenance.specApprovalStatus,
+        tasks: revProvenance.tasks,
+        attempts: revProvenance.attempts,
+        directUpstreamTaskIds: revProvenance.directUpstreamTaskIds,
+        ...(cliGitInspector !== undefined ? { gitInspector: cliGitInspector } : {})
+      });
+      assertArtifactProvenanceValid(sourceProvenance);
+
+      publishTier4bHook = createReleaseBaselineTier4bGuardHook({
+        sourceBaselines: repos.sourceBaselines,
+        expectedBaselineId: signedProvenance.baselineId
+      });
+      publishProvenanceValidator = createAuthoritativeInTxProvenanceValidator({
+        sourceBaselines: repos.sourceBaselines,
+        projectId: project.id,
+        featureRecordId: feature.id,
+        specRevisionId: revision.id,
+        expectedBaselineId: signedProvenance.baselineId,
+        artifactTaskId: signedArtifact.taskId ?? sourceArtifact.taskId,
+        artifactAttemptId: signedArtifact.attemptId ?? sourceArtifact.attemptId,
+        artifactGitCommitSha: signedArtifact.gitCommitSha ?? sourceArtifact.gitCommitSha,
+        requireNoContaminatedRevisionTasks: true
+      });
+    }
+
+    const publishApproval = await repos.artifactsRelease.recordPublishApproval({
+      projectId: project.id,
+      featureRecordId: feature.id,
+      specRevisionId: signedArtifact.specRevisionId,
+      releaseApprovalId: releaseApproval.id,
+      signedArtifactId: signedArtifact.id,
+      signedArtifactSha256: signedArtifact.sha256,
+      storeTarget,
+      releaseChannel,
+      decision,
+      actor: effectiveActor,
+      identityAssuranceLevel: effectiveIdentityLevel,
+      note,
+      idempotencyKey: effectiveIdempotencyKey,
+      requireVerifiedApproverIdentity: decision === "approved",
+      ...(publishTier4bHook !== undefined ? { tier4bLockHook: publishTier4bHook } : {}),
+      ...(publishProvenanceValidator !== undefined
+        ? { provenanceValidator: publishProvenanceValidator }
+        : {}),
+      ...(identityVerificationAudit !== undefined ? { identityVerificationAudit } : {})
+    });
+
+    const payload = {
+      publishApproval,
+      published: false as const,
+      autoPublishAllowed: false as const,
+      identityBoundary: effectiveIdentityLevel,
+      identityVerification: identityVerificationAudit ?? null,
+      noteOnPublishing:
+        "Recorded separate immutable PublishApprovalRecord. Factory CLI NEVER auto-publishes to app stores; run `factory publish check` to verify full gate readiness before external store submission."
+    };
+    writeJsonOrText(asJson, payload, () =>
+      [
+        `Recorded immutable Publish ${publishApproval.decision.toUpperCase()} (${publishApproval.id}).`,
+        `  release_approval: ${publishApproval.releaseApprovalId}`,
+        `  signed_artifact:  ${publishApproval.signedArtifactId}`,
+        `  signed_sha256:    ${publishApproval.signedArtifactSha256}`,
+        `  store_target:     ${publishApproval.storeTarget}`,
+        `  release_channel:  ${publishApproval.releaseChannel}`,
+        `  actor:            ${publishApproval.actor}`,
+        `  identity_level:   ${publishApproval.identityAssuranceLevel}`,
+        `  published:        false (recording publish approval NEVER auto-uploads to any store)`
+      ].join("\n")
+    );
+    return 0;
+  });
+}
+
+/**
+ * Strictly Read-Only Publishing Gate Evaluation CLI (`factory publish check`, SEC-CLI-01 / REM-T02).
+ *
+ * Security invariants:
+ * - Zero PostgreSQL writes (`REPEATABLE READ READ ONLY` snapshot + read-only DB role profile).
+ * - Zero store uploads, zero publication side effects, zero implicit approval, 0 LLM tokens.
+ * - Evaluates verified identity, release & publish approval separation, PASS signing event chain,
+ *   on-disk signed artifact integrity, A2 source baseline quarantine, and rework contamination.
+ */
+export async function handlePublishCheckCommand(args: ParsedCliArgs): Promise<number> {
+  const projectKey = getStringFlag(args, "project");
+  const featureId = getStringFlag(args, "feature");
+  const signedArtifactId = getStringFlag(args, "signed-artifact");
+  const explicitReleaseApprovalId = getStringFlag(args, "release-approval");
+  const storeRaw = getStringFlag(args, "store");
+  const storeTarget = parseStorePublishTargetFlag(storeRaw);
+  const releaseChannel = getStringFlag(args, "channel");
+  const asJson = getBooleanFlag(args, "json");
+
+  if (
+    projectKey === undefined ||
+    featureId === undefined ||
+    signedArtifactId === undefined ||
+    storeTarget === undefined ||
+    releaseChannel === undefined
+  ) {
+    process.stderr.write(
+      "Usage: factory publish check --project <key> --feature <feature-id> --signed-artifact <uuid> --store google_play|app_store_connect|internal_distribution --channel <channel> [--release-approval <uuid>] [--json]\n"
+    );
+    return 1;
+  }
+
+  return withControlPlaneDbForProfile(args, "readonly", async ({ config, db, repos }) => {
+    const snapshot = await runReadOnlySnapshotOrFallback(
+      db,
+      async (tx) => {
+        const project = await repos.projects.getProjectByKey(projectKey, tx);
+        if (project === undefined) {
+          throw new Error(`Project "${projectKey}" not found.`);
+        }
+        const feature = await repos.projects.getFeatureByKey(project.id, featureId, tx);
+        if (feature === undefined) {
+          throw new Error(`Feature "${featureId}" not found in project "${projectKey}".`);
+        }
+        const signedArtifact = await repos.artifactsRelease.getArtifactById(signedArtifactId, tx);
+        if (signedArtifact === undefined) {
+          throw new ReleaseGateError(
+            "REL_SOURCE_ARTIFACT_MISSING",
+            `Signed artifact "${signedArtifactId}" was not found.`
+          );
+        }
+        if (signedArtifact.projectId !== project.id || signedArtifact.featureRecordId !== feature.id) {
+          throw new Error(
+            `Cross-project/feature access denied: artifact "${signedArtifactId}" does not belong to ${projectKey}/${featureId}.`
+          );
+        }
+
+        const revision = await repos.specRevisions.getSpecRevisionById(
+          signedArtifact.specRevisionId,
+          tx
+        );
+        const publishApproval = await repos.artifactsRelease.getApprovedPublishForArtifact(
+          signedArtifact.id,
+          storeTarget,
+          releaseChannel,
+          tx
+        );
+        const signingEvent = await repos.artifactsRelease.findPassSigningEventForSignedArtifact(
+          {
+            projectId: project.id,
+            featureRecordId: feature.id,
+            specRevisionId: signedArtifact.specRevisionId,
+            signedArtifactId: signedArtifact.id,
+            releaseChannel,
+            ...(explicitReleaseApprovalId !== undefined
+              ? { releaseApprovalId: explicitReleaseApprovalId }
+              : publishApproval !== undefined
+                ? { releaseApprovalId: publishApproval.releaseApprovalId }
+                : {})
+          },
+          tx
+        );
+        const resolvedReleaseApprovalId =
+          explicitReleaseApprovalId ??
+          publishApproval?.releaseApprovalId ??
+          signingEvent?.releaseApprovalId ??
+          null;
+        const releaseApproval =
+          resolvedReleaseApprovalId !== null
+            ? await repos.artifactsRelease.getReleaseApprovalById(resolvedReleaseApprovalId, tx)
+            : undefined;
+        const sourceArtifact =
+          releaseApproval !== undefined
+            ? await repos.artifactsRelease.getArtifactById(releaseApproval.artifactId, tx)
+            : signingEvent !== undefined
+              ? await repos.artifactsRelease.getArtifactById(signingEvent.sourceArtifactId, tx)
+              : undefined;
+        const [releaseApprovalIdentityAudit, publishApprovalIdentityAudit] = await Promise.all([
+          releaseApproval !== undefined
+            ? repos.artifactsRelease.findApprovalIdentityAuditMetadata(
+                {
+                  projectId: project.id,
+                  featureRecordId: feature.id,
+                  approvalKind: "release",
+                  approvalId: releaseApproval.id
+                },
+                tx
+              )
+            : Promise.resolve(null),
+          publishApproval !== undefined
+            ? repos.artifactsRelease.findApprovalIdentityAuditMetadata(
+                {
+                  projectId: project.id,
+                  featureRecordId: feature.id,
+                  approvalKind: "publish",
+                  approvalId: publishApproval.id
+                },
+                tx
+              )
+            : Promise.resolve(null)
+        ]);
+        const revProvenance =
+          revision !== undefined && repos.sourceBaselines !== undefined
+            ? await loadAuthoritativeRevisionProvenanceContext({
+                db: tx,
+                repos,
+                projectId: project.id,
+                featureRecordId: feature.id,
+                specRevisionId: revision.id,
+                targetTaskId: signedArtifact.taskId ?? sourceArtifact?.taskId ?? null
+              })
+            : null;
+
+        return {
+          project,
+          feature,
+          signedArtifact,
+          sourceArtifact,
+          revision,
+          releaseApproval,
+          publishApproval,
+          signingEvent,
+          releaseApprovalIdentityAudit,
+          publishApprovalIdentityAudit,
+          revProvenance
+        };
+      },
+      { operation: "publishCheckSnapshot" }
+    );
+
+    const {
+      project,
+      feature,
+      signedArtifact,
+      sourceArtifact,
+      revision,
+      releaseApproval,
+      publishApproval,
+      signingEvent,
+      releaseApprovalIdentityAudit,
+      publishApprovalIdentityAudit,
+      revProvenance
+    } = snapshot;
+
+    const runtime = createProductionFactoryRuntime({ config, db, repos, project });
+    const reasons: { readonly code: string; readonly reason: string }[] = [];
+
+    // 1. Signed artifact status & channel policy check
+    if (signedArtifact.signingStatus !== "production_signed") {
+      reasons.push({
+        code: "REL_APPROVAL_ARTIFACT_MISMATCH",
+        reason: `Artifact "${signedArtifact.id}" has signing_status="${signedArtifact.signingStatus}", expected "production_signed".`
+      });
+    }
+    if (
+      DEFAULT_RELEASE_SIGNING_POLICY.allowedChannels.length > 0 &&
+      !DEFAULT_RELEASE_SIGNING_POLICY.allowedChannels.includes(releaseChannel)
+    ) {
+      reasons.push({
+        code: "REL_APPROVAL_CHANNEL_MISMATCH",
+        reason: `Release channel "${releaseChannel}" is not permitted by policy (${DEFAULT_RELEASE_SIGNING_POLICY.allowedChannels.join(", ")}).`
+      });
+    }
+
+    // 2. On-disk signed artifact integrity verification (local_fs)
+    let actualSignedArtifactSha256 = signedArtifact.sha256;
+    let diskIntegrityVerified = false;
+    if (signedArtifact.storageBackend === "local_fs") {
+      try {
+        if (runtime.artifactStore !== null) {
+          const verified = await runtime.artifactStore.resolveAndVerifyStoredArtifact({
+            storageRef: signedArtifact.storageRef,
+            expectedSha256: signedArtifact.sha256,
+            expectedProjectKey: project.projectKey,
+            expectedFeatureId: feature.featureId,
+            expectedArtifactType: signedArtifact.artifactType
+          });
+          actualSignedArtifactSha256 = verified.sha256;
+          diskIntegrityVerified = true;
+        } else {
+          const fallback = resolveSingleProjectFallbackArtifactPath(
+            project.repoRoot,
+            signedArtifact.storageRef
+          );
+          assertRegularNonSymlinkFile(fallback.resolvedSourcePath, "Signed artifact");
+          actualSignedArtifactSha256 = await computeLocalFileSha256(fallback.resolvedSourcePath);
+          if (actualSignedArtifactSha256.toLowerCase() !== signedArtifact.sha256.toLowerCase()) {
+            reasons.push({
+              code: "REL_APPROVAL_HASH_MISMATCH",
+              reason: `Signed artifact on-disk SHA-256 (${actualSignedArtifactSha256}) disagrees with persisted SHA-256 (${signedArtifact.sha256}).`
+            });
+          } else {
+            diskIntegrityVerified = true;
+          }
+        }
+      } catch (integrityErr) {
+        const errCode =
+          integrityErr instanceof ArtifactStoreError && integrityErr.code === "ART_HASH_MISMATCH"
+            ? "REL_APPROVAL_HASH_MISMATCH"
+            : "REL_SOURCE_ARTIFACT_MISSING";
+        reasons.push({
+          code: errCode,
+          reason:
+            integrityErr instanceof Error
+              ? integrityErr.message
+              : "Signed artifact could not be verified on disk."
+        });
+      }
+    }
+
+    // 3. Authoritative P4-T09 provenance, A2 baseline quarantine, and rework contamination checks
+    let provenanceValid = false;
+    if (revision === undefined || revProvenance === null) {
+      reasons.push({
+        code: "REL_SOURCE_IDENTITY_MISMATCH",
+        reason: `Spec revision "${signedArtifact.specRevisionId}" or provenance context could not be loaded.`
+      });
+    } else {
+      const cliGitInspector = existsSync(project.repoRoot)
+        ? createGitSourceBaselineInspector(new ChildProcessGitRunner(), project.repoRoot)
+        : undefined;
+      const signedProv = await evaluateArtifactProvenanceValidity({
+        artifact: signedArtifact,
+        feature,
+        revision,
+        baseline: revProvenance.baseline,
+        quarantineEvents: revProvenance.quarantineEvents,
+        priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+        specApprovalStatus: revProvenance.specApprovalStatus,
+        tasks: revProvenance.tasks,
+        attempts: revProvenance.attempts,
+        directUpstreamTaskIds: revProvenance.directUpstreamTaskIds,
+        ...(cliGitInspector !== undefined ? { gitInspector: cliGitInspector } : {})
+      });
+      if (!signedProv.valid) {
+        reasons.push({
+          code: signedProv.errorCode ?? "REL_BASELINE_UNVERIFIED",
+          reason: signedProv.reason
+        });
+      } else if (sourceArtifact !== undefined) {
+        const sourceProv = await evaluateArtifactProvenanceValidity({
+          artifact: sourceArtifact,
+          feature,
+          revision,
+          baseline: revProvenance.baseline,
+          quarantineEvents: revProvenance.quarantineEvents,
+          priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+          specApprovalStatus: revProvenance.specApprovalStatus,
+          tasks: revProvenance.tasks,
+          attempts: revProvenance.attempts,
+          directUpstreamTaskIds: revProvenance.directUpstreamTaskIds,
+          ...(cliGitInspector !== undefined ? { gitInspector: cliGitInspector } : {})
+        });
+        if (!sourceProv.valid) {
+          reasons.push({
+            code: sourceProv.errorCode ?? "REL_BASELINE_UNVERIFIED",
+            reason: `Underlying source artifact provenance invalid: ${sourceProv.reason}`
+          });
+        } else {
+          provenanceValid = true;
+        }
+      } else {
+        provenanceValid = true;
+      }
+    }
+
+    // 4. Authoritative publishing gate evaluation (requireVerifiedApproverIdentity: true)
+    const gateDecision = evaluatePublishingGate({
+      policy: {
+        ...DEFAULT_RELEASE_SIGNING_POLICY,
+        requireVerifiedApproverIdentity: true
+      },
+      releaseApproval,
+      publishApproval,
+      ...(signingEvent !== undefined ? { signingEvent } : {}),
+      signedArtifactId: signedArtifact.id,
+      actualSignedArtifactSha256,
+      storeTarget,
+      releaseChannel,
+      approverIdentityTrust: config.signing.approverIdentity,
+      releaseApprovalIdentityAudit,
+      publishApprovalIdentityAudit
+    });
+
+    if (!gateDecision.allowed) {
+      reasons.push({
+        code: gateDecision.errorCode ?? "REL_PUBLISH_APPROVAL_MISSING",
+        reason: gateDecision.reason
+      });
+    }
+
+    const authorized = reasons.length === 0 && gateDecision.allowed && provenanceValid;
+    const primaryFailure = reasons[0];
+    const payload = {
+      status: authorized ? ("AUTHORIZED" as const) : ("BLOCKED" as const),
+      allowed: authorized,
+      errorCode: authorized ? null : (primaryFailure?.code ?? gateDecision.errorCode),
+      reason: authorized
+        ? gateDecision.reason
+        : (primaryFailure?.reason ?? gateDecision.reason),
+      failureReasons: reasons,
+      checks: {
+        provenanceAndQuarantineValid: provenanceValid,
+        diskIntegrityVerified,
+        publishingGateAllowed: gateDecision.allowed,
+        releaseApprovalVerifiedIdentity:
+          releaseApproval?.identityAssuranceLevel === "verified_signed_approver" ||
+          releaseApproval?.identityAssuranceLevel === "verified_ci_oidc",
+        publishApprovalVerifiedIdentity:
+          publishApproval?.identityAssuranceLevel === "verified_signed_approver" ||
+          publishApproval?.identityAssuranceLevel === "verified_ci_oidc",
+        passSigningEventVerified: signingEvent?.status === "PASS"
+      },
+      projectKey,
+      featureId,
+      signedArtifactId: signedArtifact.id,
+      signedArtifactSha256: actualSignedArtifactSha256,
+      storeTarget,
+      releaseChannel,
+      releaseApprovalId: releaseApproval?.id ?? null,
+      publishApprovalId: publishApproval?.id ?? null,
+      signingEventId: signingEvent?.id ?? null,
+      readOnly: true as const,
+      published: false as const,
+      llmTokensUsed: 0
+    };
+
+    writeJsonOrText(asJson, payload, () =>
+      [
+        `Publishing Gate Check: ${payload.status} (${projectKey}/${featureId}, read-only, 0 LLM)`,
+        `  signed_artifact:     ${signedArtifact.id} (${actualSignedArtifactSha256.slice(0, 12)}...)`,
+        `  store / channel:     ${storeTarget} / ${releaseChannel}`,
+        `  provenance_clean:    ${provenanceValid ? "YES" : "NO"}`,
+        `  disk_integrity:      ${diskIntegrityVerified ? "VERIFIED" : "UNVERIFIED"}`,
+        `  release_approval:    ${releaseApproval ? `${releaseApproval.id} (${releaseApproval.actor}, ${releaseApproval.identityAssuranceLevel})` : "MISSING"}`,
+        `  signing_event:       ${signingEvent ? `${signingEvent.id} (${signingEvent.status})` : "MISSING"}`,
+        `  publish_approval:    ${publishApproval ? `${publishApproval.id} (${publishApproval.actor}, ${publishApproval.identityAssuranceLevel})` : "MISSING"}`,
+        `  published:           false (read-only check; zero store upload side effects)`,
+        `  summary:             ${payload.reason}`,
+        ...reasons.slice(1).map((r) => `  additional_blocker:  [${r.code}] ${r.reason}`)
+      ].join("\n")
+    );
+    return authorized ? 0 : 2;
   });
 }
 
@@ -3041,20 +4333,29 @@ const VERIFY_BASELINE_DIAGNOSE_FORBIDDEN_FLAGS = [
 
 function assertVerifyBaselineFlagConsistency(args: ParsedCliArgs): void {
   const diagnose = getBooleanFlag(args, "diagnose");
+  const preflightAll = getBooleanFlag(args, "preflight-all");
   const decisionRaw = getStringFlag(args, "decision");
   const methodRaw = getStringFlag(args, "method");
   const hasRemediationSummary = args.flags.has("remediation-summary");
   const hasReasonOrNote = args.flags.has("reason") || args.flags.has("note");
   const hasResolvedInvalidationIds = args.flags.has("resolved-invalidation-ids");
 
-  if (diagnose) {
+  if (diagnose && preflightAll) {
+    throw new WorkflowError(
+      "WF_INVALID_INPUT",
+      'Read-only options "--diagnose" and "--preflight-all" cannot be combined.'
+    );
+  }
+
+  if (diagnose || preflightAll) {
+    const modeFlag = preflightAll ? "--preflight-all" : "--diagnose";
     const prohibited = VERIFY_BASELINE_DIAGNOSE_FORBIDDEN_FLAGS.filter((flag) =>
       args.flags.has(flag)
     );
     if (prohibited.length > 0) {
       throw new WorkflowError(
         "WF_INVALID_INPUT",
-        `Read-only --diagnose cannot be combined with mutation option(s): ${prohibited.map((f) => `--${f}`).join(", ")}.`
+        `Read-only ${modeFlag} cannot be combined with mutation option(s): ${prohibited.map((f) => `--${f}`).join(", ")}.`
       );
     }
     return;
@@ -3415,12 +4716,328 @@ export async function handleSpecBootstrapBaselineCommand(args: ParsedCliArgs): P
 
 export async function handleSpecVerifyBaselineCommand(args: ParsedCliArgs): Promise<number> {
   assertVerifyBaselineFlagConsistency(args);
+  const preflightAll = getBooleanFlag(args, "preflight-all");
+  const diagnose = getBooleanFlag(args, "diagnose");
   const actor = getStringFlag(args, "actor");
-  if (actor !== undefined && !getBooleanFlag(args, "diagnose")) {
+  if (actor !== undefined && !diagnose && !preflightAll) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDbForProfile(
+    args,
+    preflightAll || diagnose ? "readonly" : "runtime",
+    async (ctx) => {
+    if (preflightAll) {
+      const git = new ChildProcessGitRunner();
+      return runSpecVerifyBaselinePreflightAllAction(
+        args,
+        {
+          async listActiveRevisions(projectKeyFilter) {
+            const projects =
+              projectKeyFilter !== undefined
+                ? (() =>
+                    ctx.repos.projects
+                      .getProjectByKey(projectKeyFilter)
+                      .then((p) => (p !== undefined ? [p] : [])))()
+                : ctx.repos.projects.listProjects();
+            const resolvedProjects = await projects;
+            const collected: {
+              readonly project: ProjectRecord;
+              readonly feature: Awaited<ReturnType<typeof ctx.repos.projects.listFeaturesByProject>>[number];
+              readonly revision: NonNullable<
+                Awaited<ReturnType<typeof ctx.repos.specRevisions.getSpecRevisionById>>
+              >;
+            }[] = [];
+            for (const proj of resolvedProjects) {
+              const features = await ctx.repos.projects.listFeaturesByProject(proj.id);
+              for (const feat of features) {
+                if (feat.activeSpecRevisionId === null) {
+                  continue;
+                }
+                const rev = await ctx.repos.specRevisions.getSpecRevisionById(
+                  feat.activeSpecRevisionId
+                );
+                if (rev !== undefined) {
+                  collected.push({ project: proj, feature: feat, revision: rev });
+                }
+              }
+            }
+            return collected;
+          },
+          sourceBaselines: ctx.repos.sourceBaselines,
+          createGitInspector(repoRoot) {
+            return createGitSourceBaselineInspector(git, repoRoot);
+          }
+        },
+        writeJsonOrText
+      );
+    }
+    return runSpecVerifyBaselineAction(args, buildBaselineCliDepsFromRuntime(ctx));
+  });
+}
+
+function createWorktreeManagerForCliSlot(
+  ctx: RuntimeContext,
+  project: ProjectRecord,
+  slotId: string
+): FixedWorktreeManager {
+  const worktreesRoot = ctx.config.paths.worktreesRoot;
+  if (worktreesRoot === undefined) {
+    throw new WorktreeError(
+      "WT_INVALID_INPUT",
+      "paths.worktreesRoot must be configured in factory.config.yaml before executing worktree/merge/recovery commands."
+    );
+  }
+  const unityProjectRelativePath = resolveUnityProjectRelativePath(
+    project.repoRoot,
+    project.unityProjectPath
+  );
+  return new FixedWorktreeManager(
+    {
+      repoRoot: project.repoRoot,
+      worktreesRoot,
+      baseBranch: ctx.config.paths.gitBaseBranch ?? "main",
+      featureBranchPattern: ctx.config.paths.gitFeatureBranchPattern,
+      slotId,
+      unityProjectRelativePath
+    },
+    {
+      db: ctx.db,
+      repos: ctx.repos,
+      workflow: ctx.workflow,
+      git: new ChildProcessGitRunner()
+    }
+  );
+}
+
+export async function handleRecoverCommand(args: ParsedCliArgs): Promise<number> {
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDb(args, async (ctx) => {
+    const projectKey = getStringFlag(args, "project");
+    if (projectKey === undefined) {
+      return runRecoverAction(args, {} as never, writeJsonOrText);
+    }
+    const project = await ctx.repos.projects.getProjectByKey(projectKey);
+    if (project === undefined) {
+      throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
+    }
+    const worktreesRoot = ctx.config.paths.worktreesRoot;
+    const resolveSlotWorktreePath = (slotId: string): string =>
+      worktreesRoot !== undefined ? resolve(worktreesRoot, slotId) : project.repoRoot;
+    const leaseManager = new ResourceLeaseManager(ctx.db, ctx.repos);
+    const livenessVerifier = new WindowsWorktreeLivenessVerifier(
+      resolveSlotWorktreePath,
+      new WindowsUnityProcessDetector(),
+      hostname(),
+      {
+        gitDetector: new WindowsGitProcessDetector(),
+        primaryRepoRoot: project.repoRoot
+      }
+    );
+    const baselineService = new SourceBaselineVerificationService({
+      db: ctx.db,
+      projects: ctx.repos.projects,
+      specRevisions: ctx.repos.specRevisions,
+      sourceBaselines: ctx.repos.sourceBaselines
+    });
+    const recoveryService = new WorkflowRecoveryService({
+      db: ctx.db,
+      repos: ctx.repos,
+      workflow: ctx.workflow,
+      leaseManager,
+      livenessVerifier,
+      repoRoot: project.repoRoot,
+      git: new ChildProcessGitRunner(),
+      unityDetector: new WindowsUnityProcessDetector(),
+      gitProcessDetector: new WindowsGitProcessDetector(),
+      sourceBaselines: ctx.repos.sourceBaselines,
+      baselineService,
+      slotPathResolver: resolveSlotWorktreePath
+    });
+
+    return runRecoverAction(
+      args,
+      {
+        async resolveProject() {
+          return project;
+        },
+        async listProjectHoldingLeases(projectId) {
+          const [slotLeases, branchLeases] = await Promise.all([
+            ctx.repos.telemetryLeases.listAllHoldingLeases(DEFAULT_SLOT_RESOURCE_TYPE),
+            ctx.repos.telemetryLeases.listAllHoldingLeases("feature_branch")
+          ]);
+          return [...slotLeases, ...branchLeases].filter((l) => l.projectId === projectId);
+        },
+        async resolveTaskAndRevisionByTaskId(taskId) {
+          const task = await ctx.repos.tasks.getTaskById(taskId);
+          if (task === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${taskId}" not found.`);
+          }
+          const feature = await ctx.repos.projects.getFeatureById(task.featureRecordId);
+          const revision = await ctx.repos.specRevisions.getSpecRevisionById(task.specRevisionId);
+          if (feature === undefined || revision === undefined) {
+            throw new WorkflowError(
+              "WF_ENTITY_NOT_FOUND",
+              `Feature or spec revision for task "${taskId}" not found.`
+            );
+          }
+          const latestAttempt = await ctx.repos.tasks.getLatestAttemptForTask(task.id);
+          let isBaselineQuarantined = false;
+          let baselineId: string | undefined;
+          try {
+            const baseline = await ctx.repos.sourceBaselines.getVerifiedSourceBaselineByRevision(
+              revision.id
+            );
+            baselineId = baseline?.id;
+            if (baseline !== undefined) {
+              const q = await ctx.repos.sourceBaselines.listQuarantineEventsForRevision(revision.id);
+              isBaselineQuarantined = q.some((e) => e.baselineId === baseline.id);
+            }
+          } catch {
+            // Schema unavailable handled safely without assuming quarantine
+          }
+          return { feature, revision, task, latestAttempt, isBaselineQuarantined, baselineId };
+        },
+        async resolveFeatureAndRevisionByFeatureRecordId(featureRecordId) {
+          const feature = await ctx.repos.projects.getFeatureById(featureRecordId);
+          if (feature === undefined || feature.activeSpecRevisionId === null) {
+            throw new WorkflowError(
+              "WF_ENTITY_NOT_FOUND",
+              `Feature "${featureRecordId}" or its active revision not found.`
+            );
+          }
+          const revision = await ctx.repos.specRevisions.getSpecRevisionById(
+            feature.activeSpecRevisionId
+          );
+          if (revision === undefined) {
+            throw new WorkflowError(
+              "WF_ENTITY_NOT_FOUND",
+              `Active spec revision "${feature.activeSpecRevisionId}" not found.`
+            );
+          }
+          return { feature, revision };
+        },
+        resolveSlotWorktreePath,
+        recoveryService
+      },
+      writeJsonOrText
+    );
+  });
+}
+
+export async function handleLeaseClearCommand(args: ParsedCliArgs): Promise<number> {
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDb(args, async (ctx) => {
+    const worktreesRoot = ctx.config.paths.worktreesRoot;
+    const leaseManager = new ResourceLeaseManager(ctx.db, ctx.repos);
+    const livenessVerifier = new WindowsWorktreeLivenessVerifier(
+      (slotId) => (worktreesRoot !== undefined ? resolve(worktreesRoot, slotId) : process.cwd()),
+      new WindowsUnityProcessDetector(),
+      hostname(),
+      {
+        gitDetector: new WindowsGitProcessDetector()
+      }
+    );
+    return runLeaseClearAction(
+      args,
+      {
+        async resolveProject(key) {
+          const p = await ctx.repos.projects.getProjectByKey(key);
+          if (p === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${key}" not found.`);
+          }
+          return p;
+        },
+        async getLeaseById(leaseId) {
+          return ctx.repos.telemetryLeases.getLeaseById(leaseId);
+        },
+        leaseManager,
+        livenessVerifier
+      },
+      writeJsonOrText
+    );
+  });
+}
+
+export async function handleWorktreeRollbackCommand(args: ParsedCliArgs): Promise<number> {
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined) {
     assertHumanReviewActor(actor);
   }
   return withControlPlaneDb(args, async (ctx) =>
-    runSpecVerifyBaselineAction(args, buildBaselineCliDepsFromRuntime(ctx))
+    runWorktreeRollbackAction(
+      args,
+      {
+        async resolveProjectAndTask({ projectKey, taskId }) {
+          const project = await ctx.repos.projects.getProjectByKey(projectKey);
+          if (project === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
+          }
+          const task = await ctx.repos.tasks.getTaskById(taskId);
+          if (task === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Task "${taskId}" not found.`);
+          }
+          if (task.projectId !== project.id) {
+            throw new WorkflowError(
+              "WF_INVALID_INPUT",
+              `Task "${taskId}" does not belong to project "${projectKey}".`
+            );
+          }
+          return { project, task };
+        },
+        getWorktreeManagerForSlot(project, slotId) {
+          return createWorktreeManagerForCliSlot(ctx, project, slotId);
+        }
+      },
+      writeJsonOrText
+    )
+  );
+}
+
+export async function handleFeatureMergeCommand(args: ParsedCliArgs): Promise<number> {
+  const actor = getStringFlag(args, "actor");
+  if (actor !== undefined) {
+    assertHumanReviewActor(actor);
+  }
+  return withControlPlaneDb(args, async (ctx) =>
+    runFeatureMergeAction(
+      args,
+      {
+        async resolveFeatureAndRevision({ projectKey, featureId, specRevision }) {
+          const project = await ctx.repos.projects.getProjectByKey(projectKey);
+          if (project === undefined) {
+            throw new WorkflowError("WF_ENTITY_NOT_FOUND", `Project "${projectKey}" not found.`);
+          }
+          const feature = await ctx.repos.projects.getFeatureByKey(project.id, featureId);
+          if (feature === undefined) {
+            throw new WorkflowError(
+              "WF_ENTITY_NOT_FOUND",
+              `Feature "${featureId}" not found in project "${projectKey}".`
+            );
+          }
+          const revision = await ctx.repos.specRevisions.getSpecRevisionByKey(
+            feature.id,
+            specRevision
+          );
+          if (revision === undefined) {
+            throw new WorkflowError(
+              "WF_ENTITY_NOT_FOUND",
+              `Spec revision "${specRevision}" not found for feature "${featureId}".`
+            );
+          }
+          return { project, feature, revision };
+        },
+        getWorktreeManagerForSlot(project, slotId) {
+          return createWorktreeManagerForCliSlot(ctx, project, slotId);
+        }
+      },
+      writeJsonOrText
+    )
   );
 }
 

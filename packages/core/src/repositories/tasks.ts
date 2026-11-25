@@ -740,7 +740,8 @@ export class TaskPersistenceRepository {
             reviewed_attempt_id: input.reviewedAttemptId,
             rework_attempt_id: reworkAttemptId,
             rework_attempt_number: attemptNumber,
-            source_review_action_id: reviewActionId
+            source_review_action_id: reviewActionId,
+            ...(input.auditPayloadExtra ?? {})
           })
         ]
       );

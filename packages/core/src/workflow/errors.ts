@@ -1,4 +1,5 @@
 import type { SpecApprovalDecision, TaskState } from "../repositories/types.js";
+import type { CascadeImpactPreview } from "./types.js";
 
 /**
  * Shared truthful actor-authority boundary constant matching `SPEC_ACTOR_AUTH_BOUNDARY`
@@ -36,6 +37,9 @@ export type WorkflowErrorCode =
   | "WF_INVALID_REVIEW_GATE_MODE"
   | "WF_MILESTONE_APPROVAL_REQUIRED"
   | "WF_DUPLICATE_IDEMPOTENCY_KEY"
+  | "WF_REVIEW_CONFLICTING_DECISION"
+  | "WF_CASCADE_CONFIRMATION_REQUIRED"
+  | "WF_CASCADE_FINGERPRINT_MISMATCH"
   | "WF_ACTIVE_LEASE_CONFLICT"
   | "WF_DEPENDENCY_NOT_READY"
   | "WF_PER_TASK_UNAPPROVED_EXPOSURE"
@@ -79,6 +83,11 @@ export interface WorkflowErrorDetails {
   readonly baselineTreeSha?: string;
   readonly verdict?: string;
   readonly idempotencyKey?: string;
+  readonly impactFingerprint?: string;
+  readonly expectedImpactFingerprint?: string;
+  readonly actualImpactFingerprint?: string;
+  readonly contaminatedTaskIds?: readonly string[];
+  readonly impactPreview?: CascadeImpactPreview;
 }
 
 export class WorkflowError extends Error {

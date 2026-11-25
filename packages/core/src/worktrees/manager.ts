@@ -2875,156 +2875,295 @@ export class FixedWorktreeManager {
   public async mergeFeatureBranchIntoBase(
     input: MergeFeatureBranchInput
   ): Promise<MergeFeatureBranchResult> {
-    const eligibility = await this.#workflow.checkFeatureCompletionEligibility({
-      expectedProjectId: input.projectId,
-      featureRecordId: input.featureRecordId,
-      specRevisionId: input.specRevisionId,
-      expectedSpecRevision: input.expectedSpecRevision,
-      expectedSnapshotHash: input.expectedSnapshotHash
-    });
-
-    if (!eligibility.eligibleForCompletion) {
-      throw new WorktreeError(
-        "WT_MERGE_APPROVAL_REQUIRED",
-        `Cannot merge feature "${input.featureId}" into "${this.#config.baseBranch}" before human milestone/feature approval: ${eligibility.blockingReasons.join("; ")}`,
-        { slotId: this.slotId, branch: this.#config.baseBranch }
-      );
-    }
-
-    await this.#assertNoActiveUnity("mergeFeatureBranchIntoBase", this.worktreePath);
-    await this.#assertNoActiveUnity("mergeFeatureBranchIntoBase", this.#config.repoRoot);
-    await this.#assertNoHoldingLeases(input.projectId, "mergeFeatureBranchIntoBase");
-    await this.#assertCleanWorktree("mergeFeatureBranchIntoBase");
-
     const featureBranch = resolveFeatureBranchName(
       input.featureId,
       this.#config.featureBranchPattern
     );
-
-    // Ensure primary repository checkout is clean before merging into baseBranch.
-    const primaryStatus = await this.#gitOrThrow(
-      ["status", "--porcelain", "-z", "--untracked-files=all"],
-      this.#config.repoRoot
+    const featureBranchLeaseKey = formatFeatureBranchLeaseKey(
+      input.projectId,
+      input.featureRecordId
     );
-    if (!parseGitStatusPorcelainZ(primaryStatus.stdout).clean) {
-      throw new WorktreeError(
-        "WT_DIRTY_WORKING_TREE",
-        `Refusing feature merge: primary repository "${this.#config.repoRoot}" has uncommitted changes.`,
-        { branch: this.#config.baseBranch }
+    const useFencedBranchLease = input.acquireFeatureBranchLease === true;
+    const requireVerifiedBaseline = input.requireVerifiedBaseline === true;
+
+    let branchLeaseToken: ResourceLeaseToken | null = null;
+    let gitMergeCommittedSha: string | null = null;
+
+    const assertNonQuarantinedBaseline = async (tx?: SqlExecutor): Promise<void> => {
+      if (!requireVerifiedBaseline) {
+        return;
+      }
+      if (this.#repos.sourceBaselines === undefined) {
+        throw new WorktreeError(
+          "WT_MERGE_APPROVAL_REQUIRED",
+          "Cannot verify A2 source baseline for feature merge: SourceBaselineRepository is unavailable.",
+          { slotId: this.slotId, branch: featureBranch }
+        );
+      }
+      const baseline = await this.#repos.sourceBaselines.getVerifiedSourceBaselineByRevision(
+        input.specRevisionId,
+        tx
       );
-    }
-
-    await this.#gitOrThrow(["switch", this.#config.baseBranch], this.#config.repoRoot);
-    const mergeRes = await this.#git.exec(
-      [
-        "merge",
-        "--no-ff",
-        "-m",
-        `merge(${input.featureId}): approved feature revision ${input.expectedSpecRevision}`,
-        featureBranch
-      ],
-      this.#config.repoRoot
-    );
-
-    if (mergeRes.exitCode !== 0) {
-      const conflictStatus = await this.#git.exec(
-        ["diff", "--name-only", "--diff-filter=U", "-z"],
-        this.#config.repoRoot
+      if (baseline === undefined) {
+        throw new WorktreeError(
+          "WT_MERGE_APPROVAL_REQUIRED",
+          `Cannot merge feature "${input.featureId}": no human-verified A2 source baseline exists for spec revision "${input.expectedSpecRevision}".`,
+          { slotId: this.slotId, branch: featureBranch }
+        );
+      }
+      if (
+        baseline.specRevision !== input.expectedSpecRevision ||
+        baseline.snapshotHash !== input.expectedSnapshotHash ||
+        baseline.featureBranch !== featureBranch
+      ) {
+        throw new WorktreeError(
+          "WT_MERGE_APPROVAL_REQUIRED",
+          `Cannot merge feature "${input.featureId}": verified source baseline "${baseline.id}" identity mismatches active revision/branch.`,
+          { slotId: this.slotId, branch: featureBranch }
+        );
+      }
+      const quarantines = await this.#repos.sourceBaselines.listQuarantineEventsForRevision(
+        input.specRevisionId,
+        tx
       );
-      const conflictedFiles = parseGitNullPaths(conflictStatus.stdout);
+      const activeQuarantine = quarantines.find((q) => q.baselineId === baseline.id);
+      if (activeQuarantine !== undefined) {
+        throw new WorktreeError(
+          "WT_MERGE_APPROVAL_REQUIRED",
+          `Cannot merge feature "${input.featureId}": source baseline "${baseline.id}" is quarantined (${activeQuarantine.reason}).`,
+          { slotId: this.slotId, branch: featureBranch }
+        );
+      }
+    };
 
-      await this.#git.exec(["merge", "--abort"], this.#config.repoRoot);
+    try {
+      // Phase 1: Acquire continuous fenced `feature_branch` lease (when enabled) + verify Model A
+      // completion eligibility, non-quarantined A2 baseline, liveness, and clean worktrees.
+      if (useFencedBranchLease) {
+        const acquiredLease = await this.#leaseManager.acquireResourceLease({
+          projectId: input.projectId,
+          resourceType: "feature_branch",
+          resourceKey: featureBranchLeaseKey,
+          slotId: "feature-branch",
+          holderId:
+            input.holderId ??
+            `feature-merge-${input.featureId}-${process.pid}-${Date.now()}`,
+          actor: input.actor,
+          ttlMs: 5 * 60 * 1000,
+          ownerPid: process.pid,
+          ownerHostname: hostname(),
+          taskId: null,
+          attemptId: null
+        });
+        branchLeaseToken = toResourceLeaseToken(acquiredLease);
+      }
 
-      const reason =
-        conflictedFiles.length > 0
-          ? `Merge conflict merging "${featureBranch}" into "${this.#config.baseBranch}" (${conflictedFiles.join(", ")}); merge aborted for manual resolution.`
-          : `Merge of "${featureBranch}" into "${this.#config.baseBranch}" failed (exit ${mergeRes.exitCode}); aborted for manual resolution.`;
-
-      await this.#repos.telemetryLeases.appendAuditEvent({
-        projectId: input.projectId,
+      const eligibility = await this.#workflow.checkFeatureCompletionEligibility({
+        expectedProjectId: input.projectId,
         featureRecordId: input.featureRecordId,
         specRevisionId: input.specRevisionId,
-        eventType: "worktree.merge_conflict_blocked",
-        actor: input.actor,
-        payload: {
-          base_branch: this.#config.baseBranch,
-          feature_branch: featureBranch,
-          conflicted_files: conflictedFiles,
-          reason
-        }
+        expectedSpecRevision: input.expectedSpecRevision,
+        expectedSnapshotHash: input.expectedSnapshotHash
       });
 
-      return {
-        status: "blocked",
-        baseBranch: this.#config.baseBranch,
-        featureBranch,
-        reason,
-        conflictedFiles
-      };
-    }
+      if (!eligibility.eligibleForCompletion) {
+        throw new WorktreeError(
+          "WT_MERGE_APPROVAL_REQUIRED",
+          `Cannot merge feature "${input.featureId}" into "${this.#config.baseBranch}" before human milestone/feature approval: ${eligibility.blockingReasons.join("; ")}`,
+          { slotId: this.slotId, branch: this.#config.baseBranch }
+        );
+      }
 
-    const headRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.#config.repoRoot);
-    const mergeCommitSha = assertValidCommitSha(headRes.stdout, "merge_commit_sha");
+      await assertNonQuarantinedBaseline();
+      await this.#assertNoActiveUnity("mergeFeatureBranchIntoBase", this.worktreePath);
+      await this.#assertNoActiveUnity("mergeFeatureBranchIntoBase", this.#config.repoRoot);
+      await this.#assertNoHoldingLeases(input.projectId, "mergeFeatureBranchIntoBase");
+      await this.#assertCleanWorktree("mergeFeatureBranchIntoBase");
 
-    // Phase C (Post-Operation Locked Revalidation, P4-T02):
-    // Re-lock T2..T5 FOR SHARE and revalidate Model A + F03 active revision eligibility inside
-    // one short DB transaction BEFORE persisting `worktree.feature_merged` (zero PG tx was held during Git!).
-    await runPureDbTransaction(
-      this.#db,
-      async (tx) => {
-        await lockFeatureGovernanceRowsForShare(tx, {
+      // Ensure primary repository checkout is clean before merging into baseBranch.
+      const primaryStatus = await this.#gitOrThrow(
+        ["status", "--porcelain", "-z", "--untracked-files=all"],
+        this.#config.repoRoot
+      );
+      if (!parseGitStatusPorcelainZ(primaryStatus.stdout).clean) {
+        throw new WorktreeError(
+          "WT_DIRTY_WORKING_TREE",
+          `Refusing feature merge: primary repository "${this.#config.repoRoot}" has uncommitted changes.`,
+          { branch: this.#config.baseBranch }
+        );
+      }
+
+      // Phase 2: Supervised Git merge strictly OUTSIDE any PostgreSQL transaction.
+      await this.#gitOrThrow(["switch", this.#config.baseBranch], this.#config.repoRoot);
+      const mergeRes = await this.#git.exec(
+        [
+          "merge",
+          "--no-ff",
+          "-m",
+          `merge(${input.featureId}): approved feature revision ${input.expectedSpecRevision}`,
+          featureBranch
+        ],
+        this.#config.repoRoot
+      );
+
+      if (mergeRes.exitCode !== 0) {
+        const conflictStatus = await this.#git.exec(
+          ["diff", "--name-only", "--diff-filter=U", "-z"],
+          this.#config.repoRoot
+        );
+        const conflictedFiles = parseGitNullPaths(conflictStatus.stdout);
+
+        await this.#git.exec(["merge", "--abort"], this.#config.repoRoot);
+
+        const reason =
+          conflictedFiles.length > 0
+            ? `Merge conflict merging "${featureBranch}" into "${this.#config.baseBranch}" (${conflictedFiles.join(", ")}); merge aborted for manual resolution.`
+            : `Merge of "${featureBranch}" into "${this.#config.baseBranch}" failed (exit ${mergeRes.exitCode}); aborted for manual resolution.`;
+
+        await this.#repos.telemetryLeases.appendAuditEvent({
           projectId: input.projectId,
           featureRecordId: input.featureRecordId,
-          specRevisionId: input.specRevisionId
+          specRevisionId: input.specRevisionId,
+          eventType: "worktree.merge_conflict_blocked",
+          actor: input.actor,
+          payload: {
+            base_branch: this.#config.baseBranch,
+            feature_branch: featureBranch,
+            conflicted_files: conflictedFiles,
+            reason
+          }
         });
-        await tx.query(
-          "SELECT id FROM tasks WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
-          [input.specRevisionId]
-        );
 
-        const postMergeEligibility = await this.#workflow.checkFeatureCompletionEligibility(
-          {
-            expectedProjectId: input.projectId,
-            featureRecordId: input.featureRecordId,
-            specRevisionId: input.specRevisionId,
-            expectedSpecRevision: input.expectedSpecRevision,
-            expectedSnapshotHash: input.expectedSnapshotHash
-          },
-          tx
-        );
-        if (!postMergeEligibility.eligibleForCompletion) {
-          throw new WorktreeError(
-            "WT_MERGE_APPROVAL_REQUIRED",
-            `Post-merge locked revalidation failed for feature "${input.featureId}" (merge commit ${mergeCommitSha} requires operator inspection): ${postMergeEligibility.blockingReasons.join("; ")}`,
-            { slotId: this.slotId, branch: this.#config.baseBranch }
-          );
+        if (branchLeaseToken !== null) {
+          await this.#leaseManager.releaseResourceLease(branchLeaseToken, input.actor);
+          branchLeaseToken = null;
         }
 
-        await this.#repos.telemetryLeases.appendAuditEvent(
-          {
+        return {
+          status: "blocked",
+          baseBranch: this.#config.baseBranch,
+          featureBranch,
+          reason,
+          conflictedFiles
+        };
+      }
+
+      const headRes = await this.#gitOrThrow(["rev-parse", "HEAD"], this.#config.repoRoot);
+      const mergeCommitSha = assertValidCommitSha(headRes.stdout, "merge_commit_sha");
+      gitMergeCommittedSha = mergeCommitSha;
+
+      if (input.beforePhaseCHook !== undefined) {
+        await input.beforePhaseCHook({ mergeCommitSha });
+      }
+
+      // Phase 3 (Post-Operation Locked Revalidation, P4-T02 + P4-T14):
+      // Re-lock T2..T4b..T5 FOR SHARE, verify lease fencing, revalidate non-quarantined A2 baseline
+      // and Model A + F03 active revision eligibility inside one short DB transaction BEFORE
+      // persisting `worktree.feature_merged` (zero PG tx was held during Git!).
+      await runPureDbTransaction(
+        this.#db,
+        async (tx) => {
+          await lockFeatureGovernanceRowsForShare(tx, {
             projectId: input.projectId,
             featureRecordId: input.featureRecordId,
             specRevisionId: input.specRevisionId,
-            eventType: "worktree.feature_merged",
-            actor: input.actor,
-            payload: {
-              base_branch: this.#config.baseBranch,
-              feature_branch: featureBranch,
-              merge_commit_sha: mergeCommitSha
-            }
-          },
-          tx
-        );
-      },
-      { operation: "mergeFeatureBranchIntoBase.phaseC", retryOnLockFailure: true }
-    );
+            ...(requireVerifiedBaseline && this.#repos.sourceBaselines !== undefined
+              ? { tier4bLockHook: this.#repos.sourceBaselines.createTier4bLockHook() }
+              : {})
+          });
+          await tx.query(
+            "SELECT id FROM tasks WHERE spec_revision_id = $1 ORDER BY id ASC FOR SHARE",
+            [input.specRevisionId]
+          );
 
-    return {
-      status: "merged",
-      baseBranch: this.#config.baseBranch,
-      featureBranch,
-      mergeCommitSha
-    };
+          await assertNonQuarantinedBaseline(tx);
+
+          const postMergeEligibility = await this.#workflow.checkFeatureCompletionEligibility(
+            {
+              expectedProjectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              expectedSpecRevision: input.expectedSpecRevision,
+              expectedSnapshotHash: input.expectedSnapshotHash
+            },
+            tx
+          );
+          if (!postMergeEligibility.eligibleForCompletion) {
+            throw new WorktreeError(
+              "WT_MERGE_APPROVAL_REQUIRED",
+              `Post-merge locked revalidation failed for feature "${input.featureId}" (merge commit ${mergeCommitSha} was created locally; PostgreSQL rollback did NOT undo Git/filesystem changes — operator inspection required): ${postMergeEligibility.blockingReasons.join("; ")}`,
+              { slotId: this.slotId, branch: this.#config.baseBranch, commitSha: mergeCommitSha }
+            );
+          }
+
+          if (branchLeaseToken !== null) {
+            await this.#leaseManager.assertResourceLeaseFencingValid(branchLeaseToken, tx);
+          }
+
+          await this.#repos.telemetryLeases.appendAuditEvent(
+            {
+              projectId: input.projectId,
+              featureRecordId: input.featureRecordId,
+              specRevisionId: input.specRevisionId,
+              eventType: "worktree.feature_merged",
+              actor: input.actor,
+              payload: {
+                base_branch: this.#config.baseBranch,
+                feature_branch: featureBranch,
+                merge_commit_sha: mergeCommitSha,
+                fencing_token: branchLeaseToken?.fencingToken ?? null,
+                baseline_verified_enforced: requireVerifiedBaseline
+              }
+            },
+            tx
+          );
+        },
+        { operation: "mergeFeatureBranchIntoBase.phaseC", retryOnLockFailure: true }
+      );
+
+      if (branchLeaseToken !== null) {
+        await this.#leaseManager.releaseResourceLease(branchLeaseToken, input.actor);
+        branchLeaseToken = null;
+      }
+
+      return {
+        status: "merged",
+        baseBranch: this.#config.baseBranch,
+        featureBranch,
+        mergeCommitSha
+      };
+    } catch (error) {
+      if (branchLeaseToken !== null) {
+        if (gitMergeCommittedSha !== null) {
+          // Git HEAD already moved before Phase 3 failed (e.g. mid-merge quarantine): NEVER release
+          // the lease blindly and NEVER pretend DB rollback undid Git/FS state; retain `recovery_blocked`.
+          try {
+            await this.#leaseManager.markResourceLeaseRecoveryBlocked(
+              branchLeaseToken,
+              `Post-merge revalidation failed after local Git merge commit ${gitMergeCommittedSha} (DB rollback did NOT undo Git/filesystem changes): ${error instanceof Error ? error.message : String(error)}`,
+              input.actor
+            );
+          } catch {
+            // Preserve original error
+          }
+          if (error instanceof WorktreeError && !error.message.includes("did NOT undo Git/filesystem")) {
+            throw new WorktreeError(
+              error.code,
+              `${error.message} | Local Git merge commit ${gitMergeCommittedSha} already exists on "${this.#config.baseBranch}"; PostgreSQL rollback did NOT undo Git/filesystem changes and feature_branch lease was retained as recovery_blocked.`,
+              { slotId: this.slotId, branch: this.#config.baseBranch, commitSha: gitMergeCommittedSha }
+            );
+          }
+        } else {
+          // Pre-merge validation failure (zero Git refs modified): cleanly release temporary branch lease.
+          try {
+            await this.#leaseManager.releaseResourceLease(branchLeaseToken, input.actor);
+          } catch {
+            // Preserve original error
+          }
+        }
+      }
+      throw error;
+    }
   }
 
   /**

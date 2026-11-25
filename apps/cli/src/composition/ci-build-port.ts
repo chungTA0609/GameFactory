@@ -3,6 +3,13 @@ import { resolve } from "node:path";
 import type { UnityAndroidOutputFormat } from "@game-factory/contracts";
 import {
   assertValidCommitSha,
+  ChildProcessGitRunner,
+  createAuthoritativeInTxProvenanceValidator,
+  createGitSourceBaselineInspector,
+  createReleaseBaselineTier4bGuardHook,
+  evaluateArtifactProvenanceValidity,
+  loadAuthoritativeRevisionProvenanceContext,
+  ReleaseGateError,
   RepositoryError,
   SchedulerError,
   verifyWorktreeSourceProvenance,
@@ -19,16 +26,25 @@ import {
   type ProjectRecord,
   type ResourceLeaseManager,
   type ScopeDiffGuardrails,
+  type SqlExecutor,
   type StaticCheckRunner,
   type WorkflowEngine,
   type DagScheduler
 } from "@game-factory/core";
-import type { AndroidBuildPipeline, AndroidBuildResult } from "@game-factory/integration-unity";
+import type {
+  AndroidBuildPipeline,
+  AndroidBuildResult,
+  IosBuildMetadataPort,
+  IosBuildPipeline,
+  IosProvisioningConfig
+} from "@game-factory/integration-unity";
+import { PerTaskConfigError, resolvePerTaskBuildProfile } from "./task-config.js";
 
 export interface CiBuildDispatchPortDeps {
   readonly config: FactoryConfig;
   readonly project: ProjectRecord;
   readonly expectedRepoRoot: string;
+  readonly db?: SqlExecutor;
   readonly repos: FactoryRepositories;
   readonly workflow: WorkflowEngine;
   readonly scheduler: DagScheduler;
@@ -42,6 +58,10 @@ export interface CiBuildDispatchPortDeps {
   readonly androidBuildPipeline: AndroidBuildPipeline;
   readonly androidOutputFormat?: UnityAndroidOutputFormat;
   readonly androidBuildMode?: "development" | "release_unsigned" | "release_candidate";
+  readonly iosBuildPipeline?: IosBuildPipeline;
+  readonly iosMetadataPort?: IosBuildMetadataPort;
+  readonly iosProvisioning?: IosProvisioningConfig;
+  readonly iosPlatformOverride?: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   /** Optional Git runner override for deterministic provenance verification tests. */
   readonly git?: GitCommandRunner;
@@ -61,6 +81,7 @@ export interface PromoteVerifiedAndroidBuildParams {
   readonly record: AndroidBuildResult;
   readonly leaseClaim: LeaseClaimToken;
   readonly verifiedCommitSha: string;
+  readonly verifiedBaselineId?: string | null;
 }
 
 /**
@@ -155,7 +176,38 @@ export function createCiBuildDispatchPort(deps: CiBuildDispatchPortDeps): CiBuil
     }
 
     const buildConfiguration = params.record.buildConfiguration;
+    const promotionTier4bHook =
+      repos.sourceBaselines !== undefined
+        ? createReleaseBaselineTier4bGuardHook({
+            sourceBaselines: repos.sourceBaselines,
+            ...(params.verifiedBaselineId !== undefined
+              ? { expectedBaselineId: params.verifiedBaselineId }
+              : {})
+          })
+        : undefined;
+    const promotionProvenanceValidator =
+      repos.sourceBaselines !== undefined
+        ? createAuthoritativeInTxProvenanceValidator({
+            sourceBaselines: repos.sourceBaselines,
+            projectId: params.record.projectId,
+            featureRecordId: params.record.featureRecordId,
+            specRevisionId: params.record.specRevisionId,
+            ...(params.verifiedBaselineId !== undefined
+              ? { expectedBaselineId: params.verifiedBaselineId }
+              : {}),
+            artifactTaskId: params.record.taskId,
+            artifactAttemptId: params.record.attemptId,
+            artifactGitCommitSha: verifiedCommitSha,
+            requireNoContaminatedRevisionTasks: false
+          })
+        : undefined;
+
     const promoted = await repos.artifactsRelease.recordVerifiedBuildAndArtifact({
+      requireActiveSpecRevision: true,
+      ...(promotionTier4bHook !== undefined ? { tier4bLockHook: promotionTier4bHook } : {}),
+      ...(promotionProvenanceValidator !== undefined
+        ? { provenanceValidator: promotionProvenanceValidator }
+        : {}),
       activeLease: {
         leaseId: params.leaseClaim.leaseId,
         projectId: params.leaseClaim.projectId,
@@ -210,7 +262,10 @@ export function createCiBuildDispatchPort(deps: CiBuildDispatchPortDeps): CiBuil
           sourcePath: params.record.artifact.filePath,
           modifiedAtUtc: params.record.artifact.modifiedAtUtc,
           unityUseCustomKeystore: false,
-          buildConfiguration
+          buildConfiguration,
+          ...(params.verifiedBaselineId !== undefined && params.verifiedBaselineId !== null
+            ? { baselineId: params.verifiedBaselineId }
+            : {})
         },
         createdBy: "factory-cli-android-pipeline"
       }
@@ -267,12 +322,70 @@ export function createCiBuildDispatchPort(deps: CiBuildDispatchPortDeps): CiBuil
         heartbeat.assertHealthy();
 
         const unityProjectInWorktree = slotWorktreeManager.resolveVerifiedUnityProjectPath();
-        const outputFormat: UnityAndroidOutputFormat = deps.androidOutputFormat ?? "apk";
-        const androidBuildMode = deps.androidBuildMode ?? "development";
-        const developmentBuild = androidBuildMode === "development";
-        const buildConfiguration: "development" | "release_candidate" = developmentBuild
-          ? "development"
-          : "release_candidate";
+        const specRevisionRecord = await repos.specRevisions.getSpecRevisionById(
+          claim.task.specRevisionId
+        );
+        const buildTaskDef = specRevisionRecord?.tasksDocument.tasks.find(
+          (t) => t.id === claim.task.taskKey
+        );
+
+        let resolvedBuildProfile: ReturnType<typeof resolvePerTaskBuildProfile>;
+        try {
+          resolvedBuildProfile = resolvePerTaskBuildProfile({
+            taskKey: claim.task.taskKey,
+            taskBuildProfile: buildTaskDef?.build_profile,
+            ...(deps.androidOutputFormat !== undefined
+              ? { fallbackAndroidOutputFormat: deps.androidOutputFormat }
+              : {}),
+            ...(deps.androidBuildMode !== undefined
+              ? { fallbackAndroidBuildMode: deps.androidBuildMode }
+              : {})
+          });
+        } catch (profileErr) {
+          const profileCode =
+            profileErr instanceof PerTaskConfigError
+              ? profileErr.code
+              : "P4T10_INVALID_BUILD_PROFILE";
+          const profileReason =
+            profileErr instanceof Error ? profileErr.message : String(profileErr);
+          await workflow.recordFailure({
+            taskId: started.task.id,
+            attemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: profileReason,
+            errorSlice: profileReason
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: started.task.id,
+            failedAttemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: profileReason
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: profileReason,
+            errorCode: profileCode,
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: { artifactPromoted: false, llmTokensUsed: 0 }
+          };
+        }
+
+        const outputFormat: UnityAndroidOutputFormat =
+          resolvedBuildProfile.target === "android"
+            ? (resolvedBuildProfile.outputFormat as UnityAndroidOutputFormat)
+            : (deps.androidOutputFormat ?? "apk");
+        const androidBuildMode = resolvedBuildProfile.buildMode;
+        const developmentBuild = resolvedBuildProfile.developmentBuild;
+        const buildConfiguration: "development" | "release_candidate" =
+          resolvedBuildProfile.buildConfiguration;
 
         // Pre-build non-mutating Static Check & worktree cleanliness check (FRR-009)
         const preBuildStaticCheck = await staticCheckRunner.run({
@@ -415,16 +528,310 @@ export function createCiBuildDispatchPort(deps: CiBuildDispatchPortDeps): CiBuil
         );
 
         // Resolve optional explicit Unity build scene list from the immutable spec revision (P3I-009).
-        const specRevisionRecord = await repos.specRevisions.getSpecRevisionById(
-          claim.task.specRevisionId
-        );
-        const buildTaskDef = specRevisionRecord?.tasksDocument.tasks.find(
-          (t) => t.id === claim.task.taskKey
-        );
+        // P4-T09 P1-01 + P4-T10 pre-build gate: verify active spec revision, accepted
+        // non-quarantined A2 source baseline, and effective source lineage strictly BEFORE
+        // launching external Android or iOS build work.
+        let verifiedBaselineId: string | null = null;
+        if (repos.sourceBaselines !== undefined) {
+          let preBuildGateErrorCode: string | null = null;
+          let preBuildGateReason = "";
+          try {
+            if (deps.db === undefined) {
+              throw new ReleaseGateError(
+                "REL_SOURCE_IDENTITY_MISMATCH",
+                "Cannot run authoritative pre-build A2 baseline & lineage verification without database executor."
+              );
+            }
+            const featureRecord = await repos.projects.getFeatureById(claim.slot.featureRecordId);
+            if (featureRecord === undefined || specRevisionRecord === undefined) {
+              throw new ReleaseGateError(
+                "REL_SOURCE_IDENTITY_MISMATCH",
+                `Cannot verify A2 source baseline: feature "${claim.slot.featureRecordId}" or spec revision "${claim.task.specRevisionId}" was not found.`
+              );
+            }
+            const revProvenance = await loadAuthoritativeRevisionProvenanceContext({
+              db: deps.db,
+              repos,
+              projectId: claim.slot.projectId,
+              featureRecordId: claim.slot.featureRecordId,
+              specRevisionId: claim.task.specRevisionId,
+              targetTaskId: claim.task.id
+            });
+            const worktreeGitInspector = createGitSourceBaselineInspector(
+              deps.git ?? new ChildProcessGitRunner(),
+              branchPrep.worktreePath
+            );
+            const preBuildEval = await evaluateArtifactProvenanceValidity({
+              artifact: {
+                id: `prebuild:${started.attempt.id}`,
+                projectId: claim.slot.projectId,
+                featureRecordId: claim.slot.featureRecordId,
+                specRevisionId: claim.task.specRevisionId,
+                specRevision: claim.specRevision,
+                snapshotHash: claim.snapshotHash,
+                taskId: started.task.id,
+                attemptId: started.attempt.id,
+                gitCommitSha: verifiedPreBuildCommitSha,
+                artifactType: resolvedBuildProfile.outputFormat,
+                sha256: claim.snapshotHash
+              },
+              feature: featureRecord,
+              revision: specRevisionRecord,
+              baseline: revProvenance.baseline,
+              quarantineEvents: revProvenance.quarantineEvents,
+              priorRevisionBaselines: revProvenance.priorRevisionBaselines,
+              specApprovalStatus: revProvenance.specApprovalStatus,
+              gitInspector: worktreeGitInspector,
+              tasks: revProvenance.tasks,
+              attempts: revProvenance.attempts,
+              directUpstreamTaskIds: revProvenance.directUpstreamTaskIds
+            });
+            if (!preBuildEval.valid) {
+              preBuildGateErrorCode = preBuildEval.errorCode ?? "REL_BASELINE_UNVERIFIED";
+              preBuildGateReason = preBuildEval.reason;
+            } else {
+              verifiedBaselineId = preBuildEval.baselineId;
+            }
+          } catch (gateErr) {
+            preBuildGateErrorCode =
+              gateErr instanceof ReleaseGateError
+                ? gateErr.code
+                : "REL_SOURCE_IDENTITY_MISMATCH";
+            preBuildGateReason = gateErr instanceof Error ? gateErr.message : String(gateErr);
+          }
+
+          if (preBuildGateErrorCode !== null) {
+            const gateSummary = `Refusing ci_build before Unity launch (${preBuildGateErrorCode}): ${preBuildGateReason}`;
+            try {
+              await repos.artifactsRelease.recordBuild({
+                projectId: claim.slot.projectId,
+                featureRecordId: claim.slot.featureRecordId,
+                specRevisionId: claim.task.specRevisionId,
+                specRevision: claim.specRevision,
+                snapshotHash: claim.snapshotHash,
+                taskId: started.task.id,
+                attemptId: started.attempt.id,
+                gitCommitSha: verifiedPreBuildCommitSha,
+                buildTarget: resolvedBuildProfile.target,
+                outputFormat: resolvedBuildProfile.outputFormat,
+                unityVersion: config.unity.editorVersion ?? null,
+                buildConfiguration,
+                buildStatus: "BLOCKED",
+                signingStatus: "unsigned",
+                summary: gateSummary,
+                errorSlice: gateSummary,
+                durationMs: 0,
+                createdBy:
+                  resolvedBuildProfile.target === "ios"
+                    ? "factory-cli-ios-pipeline"
+                    : "factory-cli-android-pipeline"
+              });
+            } catch {
+              // Preserve primary pre-build gate failure if audit telemetry write fails.
+            }
+            await workflow.recordFailure({
+              taskId: started.task.id,
+              attemptId: started.attempt.id,
+              expectedSpecRevisionId: claim.task.specRevisionId,
+              expectedFromState: "Running",
+              actor,
+              failureReason: gateSummary,
+              errorSlice: gateSummary
+            });
+            const resolved = await workflow.resolveFailedTask({
+              taskId: started.task.id,
+              failedAttemptId: started.attempt.id,
+              expectedSpecRevisionId: claim.task.specRevisionId,
+              expectedSpecRevision: claim.specRevision,
+              expectedSnapshotHash: claim.snapshotHash,
+              actor,
+              recoverable: false,
+              forceBlockReason: gateSummary
+            });
+            return {
+              status: "BLOCKED",
+              finalTaskState: resolved.task.currentState,
+              summary: gateSummary,
+              errorCode: preBuildGateErrorCode,
+              leaseAlreadyReleased: false,
+              humanReviewCompleted: false,
+              metadata: {
+                buildStatus: "BLOCKED",
+                buildTarget: resolvedBuildProfile.target,
+                outputFormat: resolvedBuildProfile.outputFormat,
+                androidBuildMode,
+                buildConfiguration,
+                signingStatus: "unsigned",
+                artifactPromoted: false,
+                llmTokensUsed: 0
+              }
+            };
+          }
+        }
+
         const explicitBuildScenes =
           buildTaskDef?.scenes !== undefined && buildTaskDef.scenes.length > 0
             ? buildTaskDef.scenes
             : undefined;
+
+        // P4-T10 / P4-DEC-006 Option A: iOS build_profile routing with verified 40-hex gitCommitSha
+        // threaded through iosMetadataPort and honest DEFERRED_PLATFORM_UNAVAILABLE on Windows.
+        if (resolvedBuildProfile.target === "ios") {
+          const iosOutBase = resolve(outputDir, "ios");
+          const iosRes =
+            deps.iosBuildPipeline !== undefined
+              ? await deps.iosBuildPipeline.buildOptionalIosIpa({
+                  worktreePath: branchPrep.worktreePath,
+                  unityProjectPath: unityProjectInWorktree,
+                  ...(config.unity.executablePath !== undefined
+                    ? { unityExecutablePath: config.unity.executablePath }
+                    : {}),
+                  ...(config.unity.editorVersion !== undefined
+                    ? { expectedEditorVersion: config.unity.editorVersion }
+                    : {}),
+                  authorization: {
+                    mode: "authorized_task",
+                    projectId: claim.slot.projectId,
+                    featureRecordId: claim.slot.featureRecordId,
+                    specRevisionId: claim.task.specRevisionId,
+                    specRevision: claim.specRevision,
+                    expectedSnapshotHash: claim.snapshotHash,
+                    taskId: claim.task.id,
+                    taskKey: claim.task.taskKey,
+                    attemptId: started.attempt.id,
+                    slotId: claim.slot.slotId,
+                    worktreePath: branchPrep.worktreePath,
+                    leaseId: heartbeat.currentClaim.leaseId,
+                    holderId: heartbeat.currentClaim.holderId,
+                    fencingToken: heartbeat.currentClaim.fencingToken,
+                    actor,
+                    taskScope: claim.task.scope,
+                    abortSignal: heartbeat.signal
+                  },
+                  xcodeExportDirectory: resolve(iosOutBase, "xcode"),
+                  archiveOutputPath: resolve(iosOutBase, "archive", "Unity-iPhone.xcarchive"),
+                  ipaOutputDirectory: resolve(iosOutBase, "ipa"),
+                  releaseChannel: "internal-qa",
+                  provisioning: deps.iosProvisioning ?? {
+                    bundleIdentifier: "com.gamefactory.deferred",
+                    exportMethod: "development",
+                    signingStyle: "manual"
+                  },
+                  releaseSigningGate: {
+                    async verifyReleaseSigningAuthorized() {
+                      return {
+                        allowed: false,
+                        errorCode: "REL_APPROVAL_MISSING",
+                        reason:
+                          "Production iOS signing is strictly gated behind explicit human release approval."
+                      };
+                    }
+                  },
+                  ...(explicitBuildScenes !== undefined ? { scenes: explicitBuildScenes } : {}),
+                  development: developmentBuild,
+                  allowOverwrite: true,
+                  ...(deps.iosPlatformOverride !== undefined
+                    ? { platformOverride: deps.iosPlatformOverride }
+                    : {}),
+                  gitCommitSha: verifiedPreBuildCommitSha,
+                  ...(deps.iosMetadataPort !== undefined
+                    ? { metadataPort: deps.iosMetadataPort }
+                    : {}),
+                  env
+                })
+              : null;
+
+          const iosDeferred =
+            iosRes === null || iosRes.status === "DEFERRED_PLATFORM_UNAVAILABLE";
+          const iosSummary =
+            iosRes?.summary ??
+            "Optional iOS IPA pipeline deferred: macOS/Xcode runner unavailable on this host.";
+          const iosErrorCode = iosDeferred
+            ? "DEFERRED_PLATFORM_UNAVAILABLE"
+            : iosRes.errorCode ?? "IOS_BUILD_BLOCKED";
+
+          if (iosRes === null && deps.iosMetadataPort !== undefined) {
+            await deps.iosMetadataPort.recordIosBuild({
+              status: "DEFERRED_PLATFORM_UNAVAILABLE",
+              executed: false,
+              exitCode: null,
+              terminationKind: null,
+              errorCode: "IOS_PLATFORM_UNAVAILABLE",
+              summary: iosSummary,
+              projectId: claim.slot.projectId,
+              featureRecordId: claim.slot.featureRecordId,
+              specRevisionId: claim.task.specRevisionId,
+              specRevision: claim.specRevision,
+              snapshotHash: claim.snapshotHash,
+              taskId: started.task.id,
+              taskKey: claim.task.taskKey,
+              attemptId: started.attempt.id,
+              gitCommitSha: verifiedPreBuildCommitSha,
+              buildConfiguration,
+              targetPlatform: "ios",
+              optionalPipeline: true,
+              blocksAndroidMvp: false,
+              signingStatus: "unsigned",
+              published: false,
+              publishAuthorizationRequired: true,
+              humanReviewCompleted: false,
+              toolchain: {
+                overallStatus: "DEFERRED_PLATFORM_UNAVAILABLE",
+                hostPlatform: deps.iosPlatformOverride ?? process.platform,
+                checkedAtUtc: new Date().toISOString(),
+                components: [],
+                reasons: [iosSummary]
+              },
+              unityExportOperation: null,
+              archivePath: null,
+              ipaArtifact: null,
+              startedAtUtc: new Date().toISOString(),
+              finishedAtUtc: new Date().toISOString(),
+              durationMs: 0
+            });
+          }
+
+          await workflow.recordFailure({
+            taskId: started.task.id,
+            attemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedFromState: "Running",
+            actor,
+            failureReason: iosSummary,
+            errorSlice: iosSummary
+          });
+          const resolved = await workflow.resolveFailedTask({
+            taskId: started.task.id,
+            failedAttemptId: started.attempt.id,
+            expectedSpecRevisionId: claim.task.specRevisionId,
+            expectedSpecRevision: claim.specRevision,
+            expectedSnapshotHash: claim.snapshotHash,
+            actor,
+            recoverable: false,
+            forceBlockReason: iosSummary
+          });
+          return {
+            status: "BLOCKED",
+            finalTaskState: resolved.task.currentState,
+            summary: iosSummary,
+            errorCode: iosErrorCode,
+            commitSha: verifiedPreBuildCommitSha,
+            leaseAlreadyReleased: false,
+            humanReviewCompleted: false,
+            metadata: {
+              buildStatus: iosRes?.status ?? "DEFERRED_PLATFORM_UNAVAILABLE",
+              buildTarget: "ios",
+              outputFormat: "ipa",
+              buildMode: resolvedBuildProfile.buildMode,
+              buildConfiguration,
+              gitCommitSha: verifiedPreBuildCommitSha,
+              baselineId: verifiedBaselineId,
+              platformDeferred: iosDeferred,
+              artifactPromoted: false,
+              llmTokensUsed: 0
+            }
+          };
+        }
 
         // Execute build WITHOUT premature product_artifacts registration or artifact store promotion (V2R-001).
         // Authoritative persistence is deferred until post-build heartbeat, active lease fencing,
@@ -775,7 +1182,8 @@ export function createCiBuildDispatchPort(deps: CiBuildDispatchPortDeps): CiBuil
           promotedBuild = await promoteVerifiedAndroidBuild({
             record: buildRes,
             leaseClaim: heartbeat.currentClaim,
-            verifiedCommitSha
+            verifiedCommitSha,
+            verifiedBaselineId
           });
         } catch (promotionError) {
           const isLeaseError =
@@ -786,9 +1194,11 @@ export function createCiBuildDispatchPort(deps: CiBuildDispatchPortDeps): CiBuil
                 promotionError.code === "SCH_STALE_LEASE_FENCING"));
           const promotionErrorCode = isLeaseError
             ? "WKR_LEASE_LOST"
-            : promotionError instanceof RepositoryError
+            : promotionError instanceof ReleaseGateError
               ? promotionError.code
-              : "CI_BUILD_PROMOTION_FAILED";
+              : promotionError instanceof RepositoryError
+                ? promotionError.code
+                : "CI_BUILD_PROMOTION_FAILED";
           const promotionMsg = `Refused authoritative Android artifact promotion for "${claim.task.taskKey}": ${promotionError instanceof Error ? promotionError.message : "artifact promotion failed"}`;
           try {
             // Preserve separate non-authoritative build attempt audit record without registering product_artifacts (V3R-002).

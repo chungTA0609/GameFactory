@@ -13,6 +13,7 @@ import type {
   TaskState,
   Tier4bSourceBaselineLockHook
 } from "../repositories/index.js";
+import type { SourceBaselineGitInspector } from "./source-baseline.js";
 
 export const TASK_STATES = [
   "Created",
@@ -156,6 +157,41 @@ export interface RecordStaticCheckPassInput {
   readonly summary?: string;
 }
 
+export interface TaskOutputManifestEntryInput {
+  readonly relativePath: string;
+  readonly artifactType:
+    | "source_ref"
+    | "asset_ref"
+    | "unity_scene"
+    | "unity_prefab"
+    | "apk"
+    | "aab"
+    | "ipa";
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly storageRef?: string;
+}
+
+export interface CompleteStaticCheckPassOutputManifestInput {
+  readonly baselineId: string;
+  readonly baselineCommitSha: string;
+  readonly baselineTreeSha: string;
+  readonly commitSha: string;
+  readonly treeSha: string;
+  readonly outputs: readonly TaskOutputManifestEntryInput[];
+  readonly idempotencyKey: string;
+  /**
+   * Optional worktree root for pre-transaction on-disk SHA-256 and regular-file verification
+   * (executes strictly outside the PostgreSQL transaction).
+   */
+  readonly worktreePath?: string;
+  /**
+   * Optional Git inspector for pre-transaction authoritative commit/tree & baseline-ancestry
+   * verification (executes strictly outside the PostgreSQL transaction).
+   */
+  readonly gitInspector?: SourceBaselineGitInspector;
+}
+
 export interface CompleteStaticCheckPassInput {
   readonly taskId: string;
   readonly attemptId: string;
@@ -169,6 +205,12 @@ export interface CompleteStaticCheckPassInput {
    */
   readonly requireCommittedSha?: boolean;
   readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+  /**
+   * Optional P4-T09 A2 baseline-bound TaskOutputManifest recorded atomically in `audit_events`
+   * (`event_type = 'task.output_manifest.recorded'`) alongside the Static Check -> Human Review
+   * transition.
+   */
+  readonly outputManifest?: CompleteStaticCheckPassOutputManifestInput;
   /**
    * Optional Tier 7 active lease fencing verification (`FOR SHARE` + fresh `clock_timestamp()`)
    * executed strictly AFTER Tier 5/6 locks & updates and BEFORE Tier 9 audit_events INSERT.
@@ -188,6 +230,8 @@ export interface CompleteStaticCheckPassInput {
 
 export interface CompleteStaticCheckPassResult extends TransitionAttemptResult {
   readonly dependencyEligibility: DependencyReleaseEligibility;
+  readonly outputManifestEvent?: AuditEventRecord;
+  readonly outputManifestIdempotentReplay?: boolean;
 }
 
 export interface RecordTaskFailureInput {
@@ -251,6 +295,72 @@ export interface ResolveFailedTaskInTxResult {
   readonly deferredAuditEvent: import("../repositories/types.js").AppendAuditEventInput;
 }
 
+export type CascadeContaminationReason =
+  | "logical_dag_dependency"
+  | "git_commit_ancestry";
+
+export type CascadeTaskDisposition =
+  | "will_block_terminal"
+  | "already_blocked"
+  | "blocking_active_state"
+  | "blocking_completed_state";
+
+export interface CascadeImpactedTaskSummary {
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly currentState: TaskState;
+  readonly latestAttemptId: string | null;
+  readonly latestAttemptNumber: number | null;
+  readonly latestCommitSha: string | null;
+  readonly contaminatedAttemptIds: readonly string[];
+  readonly reasons: readonly CascadeContaminationReason[];
+  readonly disposition: CascadeTaskDisposition;
+}
+
+export interface CascadeImpactPreview {
+  readonly schemaVersion: "1.0";
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly featureId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly snapshotHash: string;
+  readonly targetTaskId: string;
+  readonly targetTaskKey: string;
+  readonly reviewedAttemptId: string;
+  readonly reviewedAttemptNumber: number;
+  readonly rejectedCommitSha: string | null;
+  readonly contaminatedTasks: readonly CascadeImpactedTaskSummary[];
+  readonly contaminatedTaskIds: readonly string[];
+  readonly contaminatedAttemptIds: readonly string[];
+  readonly unaffectedTaskIds: readonly string[];
+  readonly blockingActiveTaskIds: readonly string[];
+  readonly blockingCompletedTaskIds: readonly string[];
+  readonly requiresCascadeConfirmation: boolean;
+  readonly canExecuteOptionACascade: boolean;
+  readonly impactFingerprint: string;
+}
+
+export interface PreviewCascadeReworkImpactInput {
+  readonly taskId: string;
+  readonly reviewedAttemptId: string;
+  readonly expectedSpecRevisionId: string;
+  readonly expectedSpecRevision: string;
+  readonly expectedSnapshotHash: string;
+  readonly gitInspector?: SourceBaselineGitInspector;
+}
+
+export interface CascadeInvalidatedTaskResult {
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly previousState: TaskState;
+  readonly newState: "Blocked";
+  readonly invalidatedAttemptId: string | null;
+  readonly invalidatedCommitSha: string | null;
+  readonly contaminationReasons: readonly CascadeContaminationReason[];
+  readonly auditEventId: string;
+}
+
 export interface ApproveTaskReviewInput {
   readonly taskId: string;
   readonly attemptId: string;
@@ -260,6 +370,9 @@ export interface ApproveTaskReviewInput {
   readonly actor: string;
   readonly note?: string | null;
   readonly reviewIdempotencyKey: string;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+  /** When true, also requires an accepted non-quarantined A2 source baseline row. */
+  readonly requireVerifiedBaseline?: boolean;
 }
 
 export interface HumanReviewDecisionResult {
@@ -268,6 +381,7 @@ export interface HumanReviewDecisionResult {
   readonly reviewAction: ReviewActionRecord;
   readonly auditEvent: AuditEventRecord;
   readonly dependencyEligibility: DependencyReleaseEligibility;
+  readonly idempotentReplay?: boolean;
 }
 
 export interface RejectTaskForReworkInput {
@@ -283,11 +397,39 @@ export interface RejectTaskForReworkInput {
   readonly attemptIdempotencyKey: string;
   readonly beforeTaskRef?: string | null;
   readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
+  /**
+   * Authoritative SHA-256 `impactFingerprint` from Stage 1 dry-run preview (`P4-DEC-003 Option A`).
+   * Required whenever contaminated descendant tasks exist (or when `requireCascadeConfirmation` is true).
+   */
+  readonly confirmedImpactFingerprint?: string | null;
+  /**
+   * Canonical P4-T12 alias for `confirmedImpactFingerprint` validated during exact T6a review replay.
+   * When both are supplied they must match identically or execution fails closed.
+   */
+  readonly authorizedImpactFingerprint?: string | null;
+  /**
+   * Optional read-only Git inspector used outside the DB transaction to discover DAG-independent
+   * Git ancestry descendants of the rejected attempt's commit SHA.
+   */
+  readonly gitInspector?: SourceBaselineGitInspector;
+  /**
+   * When true, requires an explicit `confirmedImpactFingerprint` match even if the contaminated
+   * descendant set is empty.
+   */
+  readonly requireCascadeConfirmation?: boolean;
+  /**
+   * When true, requires an accepted non-quarantined A2 source baseline row in `spec_revision_source_baselines`.
+   */
+  readonly requireVerifiedBaseline?: boolean;
 }
 
 export interface RejectTaskForReworkResult extends ReworkPersistenceResult {
   readonly task: TaskRecord;
   readonly idempotentReplay?: boolean;
+  readonly impactFingerprint?: string;
+  readonly impactPreview?: CascadeImpactPreview;
+  readonly cascadeApplied?: boolean;
+  readonly invalidatedTasks?: readonly CascadeInvalidatedTaskResult[];
 }
 
 export interface BlockTaskInHumanReviewInput {
@@ -299,6 +441,7 @@ export interface BlockTaskInHumanReviewInput {
   readonly actor: string;
   readonly reason: string;
   readonly reviewIdempotencyKey: string;
+  readonly tier4bLockHook?: Tier4bSourceBaselineLockHook;
 }
 
 export interface CheckFeatureCompletionOptions {

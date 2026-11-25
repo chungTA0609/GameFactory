@@ -20,24 +20,38 @@ import {
 } from "./secrets.js";
 import {
   ANDROID_AAB_SIGNATURE_ALGORITHMS,
+  APPROVAL_ACTIONS,
   BRIDGE_TRANSPORTS,
   CONFIG_PRECEDENCE,
   CONFIG_SCHEMA_VERSION,
+  DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY,
+  OIDC_JWT_ALGORITHMS,
   REVIEW_GATE_MODES,
+  SIGNED_APPROVER_ALGORITHMS,
   TARGET_PLATFORMS,
+  type ApprovalAction,
+  type ApprovalExpiryReplayPolicyConfig,
+  type ApproverIdentityTrustConfig,
   type AssetsConfig,
   type BridgeTransport,
+  type CiOidcIssuerPolicyConfig,
   type ConfigValidationStage,
   type ConfigValueSource,
+  type DatabaseRoleProfile,
   type FactoryConfig,
   type FactoryConfigOverrides,
   type LlmHandlerBudgetConfig,
   type LoadedFactoryConfig,
   type MultiProjectEntryConfig,
   type MultiProjectFactoryConfig,
+  type OidcJwtAlgorithm,
+  type OidcPinnedPublicKeyConfig,
   type ReviewGateMode,
   type SecretRef,
-  type TargetPlatform
+  type SignedApproverAlgorithm,
+  type SignedApproverKeyConfig,
+  type TargetPlatform,
+  type TrustedHumanApproverConfig
 } from "./types.js";
 
 export interface LoadFactoryConfigOptions {
@@ -60,6 +74,12 @@ export interface LoadFactoryConfigOptions {
    * Defaults to true for non-global stages that require secrets.
    */
   readonly verifyRequiredSecrets?: boolean;
+  /**
+   * Optional PostgreSQL connection role profile validated for stage `"control_plane_db"`.
+   * Defaults to `"runtime"`. Ensures read-only or runtime hosts only need their own profile's
+   * credential resolved while still enforcing structural separation when `requireLeastPrivilegeRole=true`.
+   */
+  readonly databaseRoleProfile?: DatabaseRoleProfile;
 }
 
 const ALLOWED_ROOT_KEYS = new Set([
@@ -97,13 +117,16 @@ const ALLOWED_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   database: new Set([
     "urlSecretRef",
+    "migrationUrlSecretRef",
+    "readOnlyUrlSecretRef",
     "host",
     "port",
     "database",
     "user",
     "passwordSecretRef",
     "sslMode",
-    "poolMax"
+    "poolMax",
+    "requireLeastPrivilegeRole"
   ]),
   budgets: new Set(["deterministic", "llm", "errorSliceMaxBytes"]),
   routing: new Set([
@@ -125,7 +148,7 @@ const ALLOWED_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
     "requireSpecApprovalBeforeProduction",
     "requireHumanReleaseApproval"
   ]),
-  signing: new Set(["android"]),
+  signing: new Set(["android", "approverIdentity"]),
   assets: new Set([
     "localPackRoots",
     "cacheRoot",
@@ -139,6 +162,965 @@ const ALLOWED_SECTION_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
 };
 
 const ALLOWED_SSL_MODES = ["disable", "prefer", "require"] as const;
+const ALLOWED_STORE_TARGETS = [
+  "google_play",
+  "app_store_connect",
+  "internal_distribution"
+] as const;
+const FORBIDDEN_APPROVER_ACTORS = new Set([
+  "ai",
+  "llm",
+  "bot",
+  "agent",
+  "codex",
+  "antigravity",
+  "system",
+  "auto"
+]);
+const DEFAULT_OIDC_ALLOWED_ALGORITHMS: readonly OidcJwtAlgorithm[] = [
+  "RS256",
+  "PS256",
+  "ES256",
+  "ES384",
+  "EdDSA"
+];
+const SHA256_HEX_64_RE = /^[a-f0-9]{64}$/;
+const PRIVATE_KEY_PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
+
+function normalizeOptionalSha256Fingerprint(
+  raw: string,
+  fieldPath: string,
+  issues: ConfigIssue[]
+): string | undefined {
+  const cleaned = raw.trim().replaceAll(":", "").toLowerCase();
+  if (!SHA256_HEX_64_RE.test(cleaned)) {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        fieldPath,
+        "global",
+        `${fieldPath} must be a 64-character hex SHA-256 fingerprint (optional colons).`
+      )
+    );
+    return undefined;
+  }
+  return cleaned;
+}
+
+function validateHttpsUrlWithoutCredentials(
+  raw: string,
+  fieldPath: string,
+  issues: ConfigIssue[]
+): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        fieldPath,
+        "global",
+        `${fieldPath} must be a valid HTTPS URL.`
+      )
+    );
+    return undefined;
+  }
+  if (parsed.protocol !== "https:") {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        fieldPath,
+        "global",
+        `${fieldPath} must use the "https:" scheme (received "${parsed.protocol}").`
+      )
+    );
+    return undefined;
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    issues.push(
+      createIssue(
+        "CFG_INLINE_SECRET_FORBIDDEN",
+        fieldPath,
+        "global",
+        `${fieldPath} must not embed credentials in URL.`
+      )
+    );
+    return undefined;
+  }
+  return raw;
+}
+
+function validateHumanApproverActorString(
+  raw: string | undefined,
+  fieldPath: string,
+  issues: ConfigIssue[]
+): string | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || FORBIDDEN_APPROVER_ACTORS.has(trimmed.toLowerCase())) {
+    issues.push(
+      createIssue(
+        "CFG_INVALID_VALUE",
+        fieldPath,
+        "global",
+        `${fieldPath} must identify a human approver (AI/bot/system identifier "${trimmed}" is forbidden).`
+      )
+    );
+    return undefined;
+  }
+  return trimmed;
+}
+
+function readOptionalEnumArray<T extends string>(
+  obj: PlainObject | undefined,
+  key: string,
+  fieldPath: string,
+  allowedValues: readonly T[],
+  issues: ConfigIssue[]
+): readonly T[] | undefined {
+  const rawList = readOptionalStringArray(obj, key, fieldPath, issues);
+  if (rawList === undefined) {
+    return undefined;
+  }
+  const result: T[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i]!;
+    if (!(allowedValues as readonly string[]).includes(item)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_VALUE",
+          `${fieldPath}[${i}]`,
+          "global",
+          `${fieldPath}[${i}] must be one of [${allowedValues.join(", ")}] (received "${item}").`
+        )
+      );
+      continue;
+    }
+    if (!result.includes(item as T)) {
+      result.push(item as T);
+    }
+  }
+  return result;
+}
+
+function parseApproverIdentitySection(
+  rawSection: unknown,
+  issues: ConfigIssue[]
+): ApproverIdentityTrustConfig {
+  const basePath = "signing.approverIdentity";
+  if (rawSection === undefined || rawSection === null) {
+    return {
+      trustedApprovers: [],
+      signedApprovers: [],
+      revokedKeyIds: [],
+      revokedPublicKeySha256s: [],
+      ciOidcIssuers: [],
+      policy: { ...DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY }
+    };
+  }
+  if (!isPlainObject(rawSection)) {
+    issues.push(
+      createIssue("CFG_INVALID_TYPE", basePath, "global", `${basePath} must be an object.`)
+    );
+    return {
+      trustedApprovers: [],
+      signedApprovers: [],
+      revokedKeyIds: [],
+      revokedPublicKeySha256s: [],
+      ciOidcIssuers: [],
+      policy: { ...DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY }
+    };
+  }
+
+  checkUnknownKeys(
+    rawSection,
+    new Set([
+      "trustedApprovers",
+      "signedApprovers",
+      "revokedKeyIds",
+      "revokedPublicKeySha256s",
+      "ciOidcIssuers",
+      "policy"
+    ]),
+    basePath,
+    issues
+  );
+
+  // 1. trustedApprovers
+  const trustedApprovers: TrustedHumanApproverConfig[] = [];
+  const seenTrustedActors = new Set<string>();
+  if (rawSection["trustedApprovers"] !== undefined && rawSection["trustedApprovers"] !== null) {
+    const rawList = rawSection["trustedApprovers"];
+    if (!Array.isArray(rawList)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          `${basePath}.trustedApprovers`,
+          "global",
+          `${basePath}.trustedApprovers must be an array.`
+        )
+      );
+    } else {
+      const allowedKeys = new Set([
+        "actor",
+        "enabled",
+        "revoked",
+        "allowedActions",
+        "allowedChannels",
+        "allowedStoreTargets"
+      ]);
+      for (let i = 0; i < rawList.length; i += 1) {
+        const entry = rawList[i];
+        const prefix = `${basePath}.trustedApprovers[${i}]`;
+        if (!isPlainObject(entry)) {
+          issues.push(createIssue("CFG_INVALID_TYPE", prefix, "global", `${prefix} must be an object.`));
+          continue;
+        }
+        checkUnknownKeys(entry, allowedKeys, prefix, issues);
+        const actor = validateHumanApproverActorString(
+          readOptionalString(entry, "actor", `${prefix}.actor`, issues),
+          `${prefix}.actor`,
+          issues
+        );
+        const enabled = readOptionalBoolean(entry, "enabled", `${prefix}.enabled`, true, issues);
+        const revoked = readOptionalBoolean(entry, "revoked", `${prefix}.revoked`, false, issues);
+        const allowedActions = readOptionalEnumArray<ApprovalAction>(
+          entry,
+          "allowedActions",
+          `${prefix}.allowedActions`,
+          APPROVAL_ACTIONS,
+          issues
+        );
+        const allowedChannels =
+          readOptionalStringArray(entry, "allowedChannels", `${prefix}.allowedChannels`, issues) ?? [];
+        const allowedStoreTargets =
+          readOptionalEnumArray(
+            entry,
+            "allowedStoreTargets",
+            `${prefix}.allowedStoreTargets`,
+            ALLOWED_STORE_TARGETS,
+            issues
+          ) ?? [];
+
+        if (actor === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              `${prefix}.actor`,
+              "global",
+              `${prefix}.actor is required.`
+            )
+          );
+          continue;
+        }
+        const actorKey = actor.toLowerCase();
+        if (seenTrustedActors.has(actorKey)) {
+          issues.push(
+            createIssue(
+              "CFG_INVALID_VALUE",
+              `${prefix}.actor`,
+              "global",
+              `Duplicate trusted approver actor "${actor}".`
+            )
+          );
+          continue;
+        }
+        seenTrustedActors.add(actorKey);
+
+        if (allowedActions === undefined || allowedActions.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              `${prefix}.allowedActions`,
+              "global",
+              `${prefix}.allowedActions must specify at least one action (${APPROVAL_ACTIONS.join(", ")}).`
+            )
+          );
+          continue;
+        }
+
+        trustedApprovers.push({
+          actor,
+          enabled,
+          revoked,
+          allowedActions,
+          allowedChannels,
+          allowedStoreTargets
+        });
+      }
+    }
+  }
+
+  // 2. signedApprovers
+  const signedApprovers: SignedApproverKeyConfig[] = [];
+  const seenSignedKeyIds = new Set<string>();
+  if (rawSection["signedApprovers"] !== undefined && rawSection["signedApprovers"] !== null) {
+    const rawList = rawSection["signedApprovers"];
+    if (!Array.isArray(rawList)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          `${basePath}.signedApprovers`,
+          "global",
+          `${basePath}.signedApprovers must be an array.`
+        )
+      );
+    } else {
+      const allowedKeys = new Set([
+        "keyId",
+        "actor",
+        "algorithm",
+        "publicKeyPath",
+        "publicKeyPem",
+        "enabled",
+        "revoked",
+        "allowedActions",
+        "allowedChannels",
+        "allowedStoreTargets"
+      ]);
+      for (let i = 0; i < rawList.length; i += 1) {
+        const entry = rawList[i];
+        const prefix = `${basePath}.signedApprovers[${i}]`;
+        if (!isPlainObject(entry)) {
+          issues.push(createIssue("CFG_INVALID_TYPE", prefix, "global", `${prefix} must be an object.`));
+          continue;
+        }
+        checkUnknownKeys(entry, allowedKeys, prefix, issues);
+        const keyId = readOptionalString(entry, "keyId", `${prefix}.keyId`, issues);
+        const actor = validateHumanApproverActorString(
+          readOptionalString(entry, "actor", `${prefix}.actor`, issues),
+          `${prefix}.actor`,
+          issues
+        );
+        const algorithm = readOptionalEnum<SignedApproverAlgorithm>(
+          entry,
+          "algorithm",
+          `${prefix}.algorithm`,
+          SIGNED_APPROVER_ALGORITHMS,
+          issues
+        );
+        const publicKeyPath = readOptionalString(
+          entry,
+          "publicKeyPath",
+          `${prefix}.publicKeyPath`,
+          issues
+        );
+        const publicKeyPem = readOptionalString(
+          entry,
+          "publicKeyPem",
+          `${prefix}.publicKeyPem`,
+          issues
+        );
+        const enabled = readOptionalBoolean(entry, "enabled", `${prefix}.enabled`, true, issues);
+        const revoked = readOptionalBoolean(entry, "revoked", `${prefix}.revoked`, false, issues);
+        const allowedActions = readOptionalEnumArray<ApprovalAction>(
+          entry,
+          "allowedActions",
+          `${prefix}.allowedActions`,
+          APPROVAL_ACTIONS,
+          issues
+        );
+        const allowedChannels =
+          readOptionalStringArray(entry, "allowedChannels", `${prefix}.allowedChannels`, issues) ?? [];
+        const allowedStoreTargets =
+          readOptionalEnumArray(
+            entry,
+            "allowedStoreTargets",
+            `${prefix}.allowedStoreTargets`,
+            ALLOWED_STORE_TARGETS,
+            issues
+          ) ?? [];
+
+        if (publicKeyPem !== undefined && PRIVATE_KEY_PEM_HEADER_RE.test(publicKeyPem)) {
+          issues.push(
+            createIssue(
+              "CFG_INLINE_SECRET_FORBIDDEN",
+              `${prefix}.publicKeyPem`,
+              "global",
+              `${prefix}.publicKeyPem must contain a public key only; private keys are forbidden.`
+            )
+          );
+          continue;
+        }
+
+        if ((publicKeyPath === undefined) === (publicKeyPem === undefined)) {
+          issues.push(
+            createIssue(
+              "CFG_INVALID_VALUE",
+              prefix,
+              "global",
+              `${prefix} must specify exactly one of "publicKeyPath" or "publicKeyPem".`
+            )
+          );
+          continue;
+        }
+
+        if (keyId === undefined || actor === undefined || algorithm === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              prefix,
+              "global",
+              `${prefix} requires keyId, human actor, and approved algorithm (${SIGNED_APPROVER_ALGORITHMS.join(", ")}).`
+            )
+          );
+          continue;
+        }
+
+        if (seenSignedKeyIds.has(keyId)) {
+          issues.push(
+            createIssue(
+              "CFG_INVALID_VALUE",
+              `${prefix}.keyId`,
+              "global",
+              `Duplicate signed approver keyId "${keyId}".`
+            )
+          );
+          continue;
+        }
+        seenSignedKeyIds.add(keyId);
+
+        if (allowedActions === undefined || allowedActions.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              `${prefix}.allowedActions`,
+              "global",
+              `${prefix}.allowedActions must specify at least one action (${APPROVAL_ACTIONS.join(", ")}).`
+            )
+          );
+          continue;
+        }
+
+        signedApprovers.push({
+          keyId,
+          actor,
+          algorithm,
+          publicKeyPath,
+          publicKeyPem,
+          enabled,
+          revoked,
+          allowedActions,
+          allowedChannels,
+          allowedStoreTargets
+        });
+      }
+    }
+  }
+
+  // 3. Revocation lists
+  const revokedKeyIds =
+    readOptionalStringArray(rawSection, "revokedKeyIds", `${basePath}.revokedKeyIds`, issues) ?? [];
+  const rawRevokedFingerprints =
+    readOptionalStringArray(
+      rawSection,
+      "revokedPublicKeySha256s",
+      `${basePath}.revokedPublicKeySha256s`,
+      issues
+    ) ?? [];
+  const revokedPublicKeySha256s: string[] = [];
+  for (let i = 0; i < rawRevokedFingerprints.length; i += 1) {
+    const normalized = normalizeOptionalSha256Fingerprint(
+      rawRevokedFingerprints[i]!,
+      `${basePath}.revokedPublicKeySha256s[${i}]`,
+      issues
+    );
+    if (normalized !== undefined) {
+      revokedPublicKeySha256s.push(normalized);
+    }
+  }
+
+  // 4. ciOidcIssuers
+  const ciOidcIssuers: CiOidcIssuerPolicyConfig[] = [];
+  const seenOidcIds = new Set<string>();
+  if (rawSection["ciOidcIssuers"] !== undefined && rawSection["ciOidcIssuers"] !== null) {
+    const rawList = rawSection["ciOidcIssuers"];
+    if (!Array.isArray(rawList)) {
+      issues.push(
+        createIssue(
+          "CFG_INVALID_TYPE",
+          `${basePath}.ciOidcIssuers`,
+          "global",
+          `${basePath}.ciOidcIssuers must be an array.`
+        )
+      );
+    } else {
+      const allowedKeys = new Set([
+        "id",
+        "issuer",
+        "audience",
+        "enabled",
+        "allowedAlgorithms",
+        "jwksPath",
+        "jwksUri",
+        "publicKeys",
+        "allowedWorkloadSubjects",
+        "allowedRepositories",
+        "allowedWorkflowRefs",
+        "allowedEnvironments",
+        "allowedRefs",
+        "humanActorClaim",
+        "requiredClaims",
+        "requireProtectedEnvironment",
+        "allowedActions",
+        "allowedChannels",
+        "allowedStoreTargets",
+        "maxClockSkewSeconds",
+        "maxTokenLifetimeSeconds",
+        "requireJti"
+      ]);
+      for (let i = 0; i < rawList.length; i += 1) {
+        const entry = rawList[i];
+        const prefix = `${basePath}.ciOidcIssuers[${i}]`;
+        if (!isPlainObject(entry)) {
+          issues.push(createIssue("CFG_INVALID_TYPE", prefix, "global", `${prefix} must be an object.`));
+          continue;
+        }
+        checkUnknownKeys(entry, allowedKeys, prefix, issues);
+        const id = readOptionalString(entry, "id", `${prefix}.id`, issues);
+        const rawIssuer = readOptionalString(entry, "issuer", `${prefix}.issuer`, issues);
+        const issuer =
+          rawIssuer !== undefined
+            ? validateHttpsUrlWithoutCredentials(rawIssuer, `${prefix}.issuer`, issues)
+            : undefined;
+        const audience = readOptionalString(entry, "audience", `${prefix}.audience`, issues);
+        const enabled = readOptionalBoolean(entry, "enabled", `${prefix}.enabled`, true, issues);
+        const allowedAlgorithms =
+          readOptionalEnumArray<OidcJwtAlgorithm>(
+            entry,
+            "allowedAlgorithms",
+            `${prefix}.allowedAlgorithms`,
+            OIDC_JWT_ALGORITHMS,
+            issues
+          ) ?? [...DEFAULT_OIDC_ALLOWED_ALGORITHMS];
+        const jwksPath = readOptionalString(entry, "jwksPath", `${prefix}.jwksPath`, issues);
+        const rawJwksUri = readOptionalString(entry, "jwksUri", `${prefix}.jwksUri`, issues);
+        const jwksUri =
+          rawJwksUri !== undefined
+            ? validateHttpsUrlWithoutCredentials(rawJwksUri, `${prefix}.jwksUri`, issues)
+            : undefined;
+
+        const publicKeys: OidcPinnedPublicKeyConfig[] = [];
+        if (entry["publicKeys"] !== undefined && entry["publicKeys"] !== null) {
+          if (!Array.isArray(entry["publicKeys"])) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_TYPE",
+                `${prefix}.publicKeys`,
+                "global",
+                `${prefix}.publicKeys must be an array.`
+              )
+            );
+          } else {
+            const seenPinKids = new Set<string>();
+            const allowedPinKeys = new Set([
+              "keyId",
+              "algorithm",
+              "publicKeyPath",
+              "publicKeyPem"
+            ]);
+            for (let k = 0; k < entry["publicKeys"].length; k += 1) {
+              const pkEntry = entry["publicKeys"][k];
+              const pkPrefix = `${prefix}.publicKeys[${k}]`;
+              if (!isPlainObject(pkEntry)) {
+                issues.push(
+                  createIssue("CFG_INVALID_TYPE", pkPrefix, "global", `${pkPrefix} must be an object.`)
+                );
+                continue;
+              }
+              checkUnknownKeys(pkEntry, allowedPinKeys, pkPrefix, issues);
+              const pkId = readOptionalString(pkEntry, "keyId", `${pkPrefix}.keyId`, issues);
+              const pkAlg = readOptionalEnum<OidcJwtAlgorithm>(
+                pkEntry,
+                "algorithm",
+                `${pkPrefix}.algorithm`,
+                OIDC_JWT_ALGORITHMS,
+                issues
+              );
+              const pkPath = readOptionalString(
+                pkEntry,
+                "publicKeyPath",
+                `${pkPrefix}.publicKeyPath`,
+                issues
+              );
+              const pkPem = readOptionalString(
+                pkEntry,
+                "publicKeyPem",
+                `${pkPrefix}.publicKeyPem`,
+                issues
+              );
+              if (pkPem !== undefined && PRIVATE_KEY_PEM_HEADER_RE.test(pkPem)) {
+                issues.push(
+                  createIssue(
+                    "CFG_INLINE_SECRET_FORBIDDEN",
+                    `${pkPrefix}.publicKeyPem`,
+                    "global",
+                    `${pkPrefix}.publicKeyPem must contain a public key only.`
+                  )
+                );
+                continue;
+              }
+              if ((pkPath === undefined) === (pkPem === undefined)) {
+                issues.push(
+                  createIssue(
+                    "CFG_INVALID_VALUE",
+                    pkPrefix,
+                    "global",
+                    `${pkPrefix} must specify exactly one of "publicKeyPath" or "publicKeyPem".`
+                  )
+                );
+                continue;
+              }
+              if (pkId === undefined) {
+                issues.push(
+                  createIssue("CFG_MISSING_REQUIRED", `${pkPrefix}.keyId`, "global", `${pkPrefix}.keyId is required.`)
+                );
+                continue;
+              }
+              if (seenPinKids.has(pkId)) {
+                issues.push(
+                  createIssue(
+                    "CFG_INVALID_VALUE",
+                    `${pkPrefix}.keyId`,
+                    "global",
+                    `Duplicate pinned OIDC keyId "${pkId}".`
+                  )
+                );
+                continue;
+              }
+              seenPinKids.add(pkId);
+              publicKeys.push({
+                keyId: pkId,
+                algorithm: pkAlg,
+                publicKeyPath: pkPath,
+                publicKeyPem: pkPem
+              });
+            }
+          }
+        }
+
+        const allowedWorkloadSubjects =
+          readOptionalStringArray(
+            entry,
+            "allowedWorkloadSubjects",
+            `${prefix}.allowedWorkloadSubjects`,
+            issues
+          ) ?? [];
+        const allowedRepositories =
+          readOptionalStringArray(
+            entry,
+            "allowedRepositories",
+            `${prefix}.allowedRepositories`,
+            issues
+          ) ?? [];
+        const allowedWorkflowRefs =
+          readOptionalStringArray(
+            entry,
+            "allowedWorkflowRefs",
+            `${prefix}.allowedWorkflowRefs`,
+            issues
+          ) ?? [];
+        const allowedEnvironments =
+          readOptionalStringArray(
+            entry,
+            "allowedEnvironments",
+            `${prefix}.allowedEnvironments`,
+            issues
+          ) ?? [];
+        const allowedRefs =
+          readOptionalStringArray(entry, "allowedRefs", `${prefix}.allowedRefs`, issues) ?? [];
+        const humanActorClaim =
+          readOptionalString(entry, "humanActorClaim", `${prefix}.humanActorClaim`, issues) ??
+          "actor";
+        if (humanActorClaim.toLowerCase() === "sub") {
+          issues.push(
+            createIssue(
+              "CFG_INVALID_VALUE",
+              `${prefix}.humanActorClaim`,
+              "global",
+              `${prefix}.humanActorClaim must not be "sub"; workload subject authentication must remain strictly separated from human approval actor claims.`
+            )
+          );
+        }
+
+        const requiredClaims: Record<string, readonly string[]> = {};
+        if (entry["requiredClaims"] !== undefined && entry["requiredClaims"] !== null) {
+          if (!isPlainObject(entry["requiredClaims"])) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_TYPE",
+                `${prefix}.requiredClaims`,
+                "global",
+                `${prefix}.requiredClaims must be a mapping of claim name to string or string array.`
+              )
+            );
+          } else {
+            for (const [claimKey, claimVal] of Object.entries(entry["requiredClaims"])) {
+              const claimPath = `${prefix}.requiredClaims.${claimKey}`;
+              if (typeof claimVal === "string" && claimVal.trim().length > 0) {
+                requiredClaims[claimKey] = [claimVal.trim()];
+              } else if (Array.isArray(claimVal) && claimVal.length > 0) {
+                const vals: string[] = [];
+                for (let j = 0; j < claimVal.length; j += 1) {
+                  const v = claimVal[j];
+                  if (typeof v !== "string" || v.trim().length === 0) {
+                    issues.push(
+                      createIssue(
+                        "CFG_INVALID_VALUE",
+                        `${claimPath}[${j}]`,
+                        "global",
+                        `${claimPath}[${j}] must be a non-empty string.`
+                      )
+                    );
+                  } else {
+                    vals.push(v.trim());
+                  }
+                }
+                if (vals.length > 0) {
+                  requiredClaims[claimKey] = vals;
+                }
+              } else {
+                issues.push(
+                  createIssue(
+                    "CFG_INVALID_VALUE",
+                    claimPath,
+                    "global",
+                    `${claimPath} must be a non-empty string or array of non-empty strings.`
+                  )
+                );
+              }
+            }
+          }
+        }
+
+        const requireProtectedEnvironment = readOptionalBoolean(
+          entry,
+          "requireProtectedEnvironment",
+          `${prefix}.requireProtectedEnvironment`,
+          true,
+          issues
+        );
+        const allowedActions = readOptionalEnumArray<ApprovalAction>(
+          entry,
+          "allowedActions",
+          `${prefix}.allowedActions`,
+          APPROVAL_ACTIONS,
+          issues
+        );
+        const allowedChannels =
+          readOptionalStringArray(entry, "allowedChannels", `${prefix}.allowedChannels`, issues) ?? [];
+        const allowedStoreTargets =
+          readOptionalEnumArray(
+            entry,
+            "allowedStoreTargets",
+            `${prefix}.allowedStoreTargets`,
+            ALLOWED_STORE_TARGETS,
+            issues
+          ) ?? [];
+        const maxClockSkewSeconds =
+          readOptionalNonNegativeInt(
+            entry,
+            "maxClockSkewSeconds",
+            `${prefix}.maxClockSkewSeconds`,
+            issues,
+            300
+          ) ?? 60;
+        const maxTokenLifetimeSeconds =
+          readOptionalPositiveInt(
+            entry,
+            "maxTokenLifetimeSeconds",
+            `${prefix}.maxTokenLifetimeSeconds`,
+            issues
+          ) ?? 900;
+        if (maxTokenLifetimeSeconds > 3600) {
+          issues.push(
+            createIssue(
+              "CFG_INVALID_VALUE",
+              `${prefix}.maxTokenLifetimeSeconds`,
+              "global",
+              `${prefix}.maxTokenLifetimeSeconds must not exceed 3600 seconds.`
+            )
+          );
+        }
+        const requireJti = readOptionalBoolean(
+          entry,
+          "requireJti",
+          `${prefix}.requireJti`,
+          true,
+          issues
+        );
+
+        if (id === undefined || issuer === undefined || audience === undefined) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              prefix,
+              "global",
+              `${prefix} requires id, https issuer, and audience.`
+            )
+          );
+          continue;
+        }
+        if (seenOidcIds.has(id)) {
+          issues.push(
+            createIssue("CFG_INVALID_VALUE", `${prefix}.id`, "global", `Duplicate CI OIDC issuer id "${id}".`)
+          );
+          continue;
+        }
+        seenOidcIds.add(id);
+
+        if (allowedAlgorithms.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              `${prefix}.allowedAlgorithms`,
+              "global",
+              `${prefix}.allowedAlgorithms must include at least one asymmetric JWT algorithm.`
+            )
+          );
+          continue;
+        }
+        if (jwksPath === undefined && jwksUri === undefined && publicKeys.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              prefix,
+              "global",
+              `${prefix} must configure at least one key verification source: jwksPath, jwksUri, or publicKeys[].`
+            )
+          );
+          continue;
+        }
+        if (allowedWorkloadSubjects.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              `${prefix}.allowedWorkloadSubjects`,
+              "global",
+              `${prefix}.allowedWorkloadSubjects must list at least one authorized CI workload subject.`
+            )
+          );
+          continue;
+        }
+        if (allowedActions === undefined || allowedActions.length === 0) {
+          issues.push(
+            createIssue(
+              "CFG_MISSING_REQUIRED",
+              `${prefix}.allowedActions`,
+              "global",
+              `${prefix}.allowedActions must specify at least one action (${APPROVAL_ACTIONS.join(", ")}).`
+            )
+          );
+          continue;
+        }
+
+        ciOidcIssuers.push({
+          id,
+          issuer,
+          audience,
+          enabled,
+          allowedAlgorithms,
+          jwksPath,
+          jwksUri,
+          publicKeys,
+          allowedWorkloadSubjects,
+          allowedRepositories,
+          allowedWorkflowRefs,
+          allowedEnvironments,
+          allowedRefs,
+          humanActorClaim,
+          requiredClaims,
+          requireProtectedEnvironment,
+          allowedActions,
+          allowedChannels,
+          allowedStoreTargets,
+          maxClockSkewSeconds,
+          maxTokenLifetimeSeconds,
+          requireJti
+        });
+      }
+    }
+  }
+
+  // 5. policy
+  let policy: ApprovalExpiryReplayPolicyConfig = { ...DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY };
+  if (rawSection["policy"] !== undefined && rawSection["policy"] !== null) {
+    const rawPolicy = rawSection["policy"];
+    const pPath = `${basePath}.policy`;
+    if (!isPlainObject(rawPolicy)) {
+      issues.push(createIssue("CFG_INVALID_TYPE", pPath, "global", `${pPath} must be an object.`));
+    } else {
+      checkUnknownKeys(
+        rawPolicy,
+        new Set([
+          "maxSignedApprovalValiditySeconds",
+          "maxClockSkewSeconds",
+          "requireNonce",
+          "enforceReplayProtection"
+        ]),
+        pPath,
+        issues
+      );
+      const maxSignedApprovalValiditySeconds =
+        readOptionalPositiveInt(
+          rawPolicy,
+          "maxSignedApprovalValiditySeconds",
+          `${pPath}.maxSignedApprovalValiditySeconds`,
+          issues
+        ) ?? DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY.maxSignedApprovalValiditySeconds;
+      if (maxSignedApprovalValiditySeconds > 86400) {
+        issues.push(
+          createIssue(
+            "CFG_INVALID_VALUE",
+            `${pPath}.maxSignedApprovalValiditySeconds`,
+            "global",
+            `${pPath}.maxSignedApprovalValiditySeconds must not exceed 86400 seconds (24h).`
+          )
+        );
+      }
+      const maxClockSkewSeconds =
+        readOptionalNonNegativeInt(
+          rawPolicy,
+          "maxClockSkewSeconds",
+          `${pPath}.maxClockSkewSeconds`,
+          issues,
+          300
+        ) ?? DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY.maxClockSkewSeconds;
+      const requireNonce = readOptionalBoolean(
+        rawPolicy,
+        "requireNonce",
+        `${pPath}.requireNonce`,
+        DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY.requireNonce,
+        issues
+      );
+      const enforceReplayProtection = readOptionalBoolean(
+        rawPolicy,
+        "enforceReplayProtection",
+        `${pPath}.enforceReplayProtection`,
+        DEFAULT_APPROVAL_EXPIRY_REPLAY_POLICY.enforceReplayProtection,
+        issues
+      );
+      policy = {
+        maxSignedApprovalValiditySeconds,
+        maxClockSkewSeconds,
+        requireNonce,
+        enforceReplayProtection
+      };
+    }
+  }
+
+  return {
+    trustedApprovers,
+    signedApprovers,
+    revokedKeyIds,
+    revokedPublicKeySha256s,
+    ciOidcIssuers,
+    policy
+  };
+}
 
 type PlainObject = Record<string, unknown>;
 
@@ -307,6 +1289,16 @@ function buildEnvLayer(
     ["database", "urlSecretRef"],
     parseOptionalEnvString(env, "FACTORY_DATABASE_URL_SECRET_REF")
   );
+  setNested(
+    out,
+    ["database", "migrationUrlSecretRef"],
+    parseOptionalEnvString(env, "FACTORY_DATABASE_MIGRATION_URL_SECRET_REF")
+  );
+  setNested(
+    out,
+    ["database", "readOnlyUrlSecretRef"],
+    parseOptionalEnvString(env, "FACTORY_DATABASE_READONLY_URL_SECRET_REF")
+  );
   setNested(out, ["database", "host"], parseOptionalEnvString(env, "FACTORY_DATABASE_HOST"));
   setNested(
     out,
@@ -325,6 +1317,16 @@ function buildEnvLayer(
     out,
     ["database", "poolMax"],
     parseOptionalEnvInt(env, "FACTORY_DATABASE_POOL_MAX", "database.poolMax", issues)
+  );
+  setNested(
+    out,
+    ["database", "requireLeastPrivilegeRole"],
+    parseOptionalEnvBoolean(
+      env,
+      "FACTORY_DATABASE_REQUIRE_LEAST_PRIVILEGE_ROLE",
+      "database.requireLeastPrivilegeRole",
+      issues
+    )
   );
 
   setNested(
@@ -531,6 +1533,16 @@ function buildEnvLayer(
     ["providers", "antigravity", "agyBinary"],
     parseOptionalEnvString(env, "FACTORY_ANTIGRAVITY_BINARY") ??
       parseOptionalEnvString(env, "AGY_BINARY")
+  );
+  setNested(
+    out,
+    ["providers", "antigravity", "toolTimeoutMs"],
+    parseOptionalEnvInt(
+      env,
+      "FACTORY_ANTIGRAVITY_TOOL_TIMEOUT_MS",
+      "providers.antigravity.toolTimeoutMs",
+      issues
+    )
   );
   setNested(
     out,
@@ -1046,11 +2058,16 @@ function loadYamlConfigFile(
   return parsed;
 }
 
+function secretRefKeyEqual(a: SecretRef | undefined, b: SecretRef | undefined): boolean {
+  return a !== undefined && b !== undefined && a.source === b.source && a.key === b.key;
+}
+
 function validateStageRequirements(
   config: FactoryConfig,
   stages: readonly ConfigValidationStage[],
   secretStores: SecretStoreRegistry,
   verifyRequiredSecrets: boolean,
+  databaseRoleProfile: DatabaseRoleProfile,
   issues: ConfigIssue[]
 ): void {
   const checkSecret = (
@@ -1084,71 +2101,169 @@ function validateStageRequirements(
         break;
 
       case "control_plane_db": {
-        const hasUrlRef = config.database.urlSecretRef !== undefined;
+        const dbCfg = config.database;
+        const hasRuntimeUrlRef = dbCfg.urlSecretRef !== undefined;
+        const hasMigrationUrlRef = dbCfg.migrationUrlSecretRef !== undefined;
+        const hasReadOnlyUrlRef = dbCfg.readOnlyUrlSecretRef !== undefined;
         const hasDiscrete =
-          config.database.host !== undefined ||
-          config.database.database !== undefined ||
-          config.database.user !== undefined ||
-          config.database.passwordSecretRef !== undefined;
+          dbCfg.host !== undefined ||
+          dbCfg.database !== undefined ||
+          dbCfg.user !== undefined ||
+          dbCfg.passwordSecretRef !== undefined;
 
-        if (!hasUrlRef && !hasDiscrete) {
-          issues.push(
-            createIssue(
-              "CFG_MISSING_REQUIRED",
-              "database.urlSecretRef",
-              stage,
-              'Configure either "database.urlSecretRef" or discrete PostgreSQL settings (host, port, database, user, passwordSecretRef).'
-            )
-          );
-        } else if (hasUrlRef) {
-          checkSecret(
-            config.database.urlSecretRef,
-            "database.urlSecretRef",
-            stage,
-            "PostgreSQL connection URL"
-          );
-        } else {
-          const hostIssue = validateRequiredNonPlaceholderString(
-            config.database.host,
-            "database.host",
-            stage,
-            "PostgreSQL host"
-          );
-          if (hostIssue !== undefined) issues.push(hostIssue);
-
-          if (config.database.port === undefined) {
+        // Enforce strict profile separation when requireLeastPrivilegeRole=true (DB-HARDEN-01).
+        if (dbCfg.requireLeastPrivilegeRole) {
+          if (!hasMigrationUrlRef) {
             issues.push(
               createIssue(
                 "CFG_MISSING_REQUIRED",
-                "database.port",
+                "database.migrationUrlSecretRef",
                 stage,
-                "Missing required PostgreSQL port."
+                'database.requireLeastPrivilegeRole=true requires a dedicated "database.migrationUrlSecretRef" separated from runtime and readonly credentials.'
               )
             );
           }
+          if (!hasReadOnlyUrlRef) {
+            issues.push(
+              createIssue(
+                "CFG_MISSING_REQUIRED",
+                "database.readOnlyUrlSecretRef",
+                stage,
+                'database.requireLeastPrivilegeRole=true requires a dedicated "database.readOnlyUrlSecretRef" separated from runtime and migrator credentials.'
+              )
+            );
+          }
+          if (!hasRuntimeUrlRef && !hasDiscrete) {
+            issues.push(
+              createIssue(
+                "CFG_MISSING_REQUIRED",
+                "database.urlSecretRef",
+                stage,
+                'database.requireLeastPrivilegeRole=true requires dedicated runtime credentials ("database.urlSecretRef" or discrete host/port/database/user/passwordSecretRef).'
+              )
+            );
+          }
+          if (secretRefKeyEqual(dbCfg.urlSecretRef, dbCfg.migrationUrlSecretRef)) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_VALUE",
+                "database.migrationUrlSecretRef",
+                stage,
+                "database.migrationUrlSecretRef must not reuse database.urlSecretRef when requireLeastPrivilegeRole=true."
+              )
+            );
+          }
+          if (secretRefKeyEqual(dbCfg.urlSecretRef, dbCfg.readOnlyUrlSecretRef)) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_VALUE",
+                "database.readOnlyUrlSecretRef",
+                stage,
+                "database.readOnlyUrlSecretRef must not reuse database.urlSecretRef when requireLeastPrivilegeRole=true."
+              )
+            );
+          }
+          if (secretRefKeyEqual(dbCfg.migrationUrlSecretRef, dbCfg.readOnlyUrlSecretRef)) {
+            issues.push(
+              createIssue(
+                "CFG_INVALID_VALUE",
+                "database.readOnlyUrlSecretRef",
+                stage,
+                "database.readOnlyUrlSecretRef must not reuse database.migrationUrlSecretRef when requireLeastPrivilegeRole=true."
+              )
+            );
+          }
+        }
 
-          const dbIssue = validateRequiredNonPlaceholderString(
-            config.database.database,
-            "database.database",
-            stage,
-            "PostgreSQL database name"
-          );
-          if (dbIssue !== undefined) issues.push(dbIssue);
+        const validateRuntimeFallback = (): void => {
+          if (!hasRuntimeUrlRef && !hasDiscrete) {
+            issues.push(
+              createIssue(
+                "CFG_MISSING_REQUIRED",
+                "database.urlSecretRef",
+                stage,
+                'Configure either "database.urlSecretRef" or discrete PostgreSQL settings (host, port, database, user, passwordSecretRef).'
+              )
+            );
+          } else if (hasRuntimeUrlRef) {
+            checkSecret(
+              dbCfg.urlSecretRef,
+              "database.urlSecretRef",
+              stage,
+              "PostgreSQL runtime connection URL"
+            );
+          } else {
+            const hostIssue = validateRequiredNonPlaceholderString(
+              dbCfg.host,
+              "database.host",
+              stage,
+              "PostgreSQL host"
+            );
+            if (hostIssue !== undefined) issues.push(hostIssue);
 
-          const userIssue = validateRequiredNonPlaceholderString(
-            config.database.user,
-            "database.user",
-            stage,
-            "PostgreSQL user"
-          );
-          if (userIssue !== undefined) issues.push(userIssue);
+            if (dbCfg.port === undefined) {
+              issues.push(
+                createIssue(
+                  "CFG_MISSING_REQUIRED",
+                  "database.port",
+                  stage,
+                  "Missing required PostgreSQL port."
+                )
+              );
+            }
 
-          checkSecret(
-            config.database.passwordSecretRef,
-            "database.passwordSecretRef",
-            stage,
-            "PostgreSQL password"
-          );
+            const dbIssue = validateRequiredNonPlaceholderString(
+              dbCfg.database,
+              "database.database",
+              stage,
+              "PostgreSQL database name"
+            );
+            if (dbIssue !== undefined) issues.push(dbIssue);
+
+            const userIssue = validateRequiredNonPlaceholderString(
+              dbCfg.user,
+              "database.user",
+              stage,
+              "PostgreSQL user"
+            );
+            if (userIssue !== undefined) issues.push(userIssue);
+
+            checkSecret(
+              dbCfg.passwordSecretRef,
+              "database.passwordSecretRef",
+              stage,
+              "PostgreSQL password"
+            );
+          }
+        };
+
+        // Resolve ONLY the requested role profile's credential so runtime/readonly hosts
+        // never need higher-privileged credentials present in their environment.
+        if (databaseRoleProfile === "migrator") {
+          if (hasMigrationUrlRef) {
+            checkSecret(
+              dbCfg.migrationUrlSecretRef,
+              "database.migrationUrlSecretRef",
+              stage,
+              "PostgreSQL migrator connection URL"
+            );
+          } else if (!dbCfg.requireLeastPrivilegeRole) {
+            validateRuntimeFallback();
+          }
+        } else if (databaseRoleProfile === "readonly") {
+          if (hasReadOnlyUrlRef) {
+            checkSecret(
+              dbCfg.readOnlyUrlSecretRef,
+              "database.readOnlyUrlSecretRef",
+              stage,
+              "PostgreSQL read-only connection URL"
+            );
+          } else if (!dbCfg.requireLeastPrivilegeRole) {
+            validateRuntimeFallback();
+          }
+        } else {
+          // "runtime" profile NEVER falls back to migrationUrlSecretRef.
+          validateRuntimeFallback();
         }
         break;
       }
@@ -1746,6 +2861,7 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
     "modelCooldownSeconds",
     "modelMaxRetries",
     "agyBinary",
+    "toolTimeoutMs",
     "authTokenSecretRef",
     "promptCaching"
   ]);
@@ -2272,6 +3388,18 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
         "database.urlSecretRef",
         issues
       ),
+      migrationUrlSecretRef: readOptionalSecretRef(
+        databaseObj,
+        "migrationUrlSecretRef",
+        "database.migrationUrlSecretRef",
+        issues
+      ),
+      readOnlyUrlSecretRef: readOptionalSecretRef(
+        databaseObj,
+        "readOnlyUrlSecretRef",
+        "database.readOnlyUrlSecretRef",
+        issues
+      ),
       host: readOptionalString(databaseObj, "host", "database.host", issues),
       port: dbPort,
       database: readOptionalString(databaseObj, "database", "database.database", issues),
@@ -2283,7 +3411,14 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
         issues
       ),
       sslMode,
-      poolMax: readOptionalPositiveInt(databaseObj, "poolMax", "database.poolMax", issues)
+      poolMax: readOptionalPositiveInt(databaseObj, "poolMax", "database.poolMax", issues),
+      requireLeastPrivilegeRole: readOptionalBoolean(
+        databaseObj,
+        "requireLeastPrivilegeRole",
+        "database.requireLeastPrivilegeRole",
+        false,
+        issues
+      )
     },
     budgets: {
       deterministic: { maxTokens: 0, maxTurns: 0, compileRetries: 0 },
@@ -2424,6 +3559,12 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           "providers.antigravity.agyBinary",
           issues
         ),
+        toolTimeoutMs: readOptionalPositiveInt(
+          antigravityProviderObj,
+          "toolTimeoutMs",
+          "providers.antigravity.toolTimeoutMs",
+          issues
+        ),
         authTokenSecretRef: readOptionalSecretRef(
           antigravityProviderObj,
           "authTokenSecretRef",
@@ -2539,7 +3680,8 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
           "signing.android.keytoolPath",
           issues
         )
-      }
+      },
+      approverIdentity: parseApproverIdentitySection(signingObj?.["approverIdentity"], issues)
     },
     assets: assetsConfig,
     multiProject: multiProjectConfig
@@ -2548,8 +3690,16 @@ export function loadFactoryConfig(options: LoadFactoryConfigOptions = {}): Loade
   const secretStores =
     options.secretStores ?? new SecretStoreRegistry([new EnvSecretStore(env)]);
   const verifyRequiredSecrets = options.verifyRequiredSecrets ?? true;
+  const databaseRoleProfile: DatabaseRoleProfile = options.databaseRoleProfile ?? "runtime";
 
-  validateStageRequirements(config, requestedStages, secretStores, verifyRequiredSecrets, issues);
+  validateStageRequirements(
+    config,
+    requestedStages,
+    secretStores,
+    verifyRequiredSecrets,
+    databaseRoleProfile,
+    issues
+  );
 
   if (issues.length > 0) {
     throw new FactoryConfigError(issues);

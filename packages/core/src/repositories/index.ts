@@ -14,8 +14,13 @@ export {
 
 export {
   createPostgresDatabaseFromConfig,
+  FACTORY_SCHEMA_TABLE_NAMES,
+  inspectDatabaseRolePosture,
   PostgresDatabase,
-  type CreatePostgresDatabaseOptions
+  resolveDatabaseProfileConnectionInfo,
+  type CreatePostgresDatabaseOptions,
+  type DatabaseProfileResolution,
+  type DatabaseRolePostureReport
 } from "./database.js";
 
 export {

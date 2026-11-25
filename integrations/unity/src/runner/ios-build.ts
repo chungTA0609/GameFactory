@@ -111,6 +111,8 @@ export interface OptionalIosBuildRequest {
   readonly timeoutMs?: number;
   readonly platformOverride?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Verified 40-hex Git commit SHA threaded through iosMetadataPort (P4-DEC-006 Option A). */
+  readonly gitCommitSha?: string | null;
   readonly metadataPort?: IosBuildMetadataPort;
 }
 
@@ -129,6 +131,10 @@ export interface IosBuildResult {
   readonly taskId: string;
   readonly taskKey: string;
   readonly attemptId: string;
+  /** Authoritative verified 40-hex Git commit SHA for Android/iOS provenance parity (P4-DEC-006 A). */
+  readonly gitCommitSha: string | null;
+  /** Resolved build configuration ("development" | "release_candidate"). */
+  readonly buildConfiguration: "development" | "release_candidate";
   readonly targetPlatform: "ios";
   readonly optionalPipeline: true;
   readonly blocksAndroidMvp: false;
@@ -382,6 +388,8 @@ export class IosBuildPipeline {
         taskId: request.authorization.taskId,
         taskKey: request.authorization.taskKey,
         attemptId: request.authorization.attemptId,
+        gitCommitSha: request.gitCommitSha ?? null,
+        buildConfiguration: request.development === false ? "release_candidate" : "development",
         targetPlatform: "ios",
         optionalPipeline: true,
         blocksAndroidMvp: false,

@@ -26,7 +26,12 @@ import {
   handleCostsCommand,
   handleDbMigrateCommand,
   handleDoctorCommand,
+  handleFeatureMergeCommand,
+  handleLeaseClearCommand,
   handleProjectInitCommand,
+  handlePublishApproveCommand,
+  handlePublishCheckCommand,
+  handleRecoverCommand,
   handleReleaseApproveCommand,
   handleReleaseSignCommand,
   handleReleaseStatusCommand,
@@ -34,6 +39,7 @@ import {
   handleReviewCommand,
   handleReviewHistoryCommand,
   handleRunDeterministicCommand,
+  handleRunFeatureCommand,
   handleRunNextCommand,
   handleSchedulerStatusCommand,
   handleSpecApproveCommand,
@@ -46,6 +52,7 @@ import {
   handleTasksImportCommand,
   handleTasksListOrStatusCommand,
   handleUsageCommand,
+  handleWorktreeRollbackCommand,
   runSpecBootstrapBaselineAction,
   runSpecInvalidateBaselineAction,
   runSpecVerifyBaselineAction,
@@ -53,11 +60,34 @@ import {
 } from "./commands.js";
 
 export {
+  runCascadeReviewAction,
+  runFeatureMergeAction,
+  runLeaseClearAction,
+  runRecoverAction,
+  runSpecVerifyBaselinePreflightAllAction,
+  runWorktreeRollbackAction,
+  type BulkBaselinePreflightDeps,
+  type BulkBaselinePreflightEntry,
+  type CascadeReviewActionDeps,
+  type FeatureMergeActionDeps,
+  type LeaseClearActionDeps,
+  type OutputWriter,
+  type RecoverActionDeps,
+  type WorktreeRollbackActionDeps
+} from "./operator-actions.js";
+
+export {
+  buildFeatureStatusEnrichment,
   buildFeatureStatusPayload,
   formatFeatureStatusText,
+  type BuildFeatureStatusEnrichmentInput,
+  type FeatureStatusBaselineVerdict,
+  type FeatureStatusDagSummary,
   type FeatureStatusJsonPayload,
   type FeatureStatusPresentationInput,
+  type FeatureStatusSourceBaselineSummary,
   type FeatureStatusTaskSummary,
+  type FeatureStatusUnresolvedRemediation,
   type FeatureStatusUsageSummary
 } from "./status-presentation.js";
 
@@ -156,19 +186,26 @@ function formatHelp(): string {
     "  factory spec approve [options]      Record mandatory human approval bound to exact revision & snapshot hash",
     "  factory spec reject [options]       Record explicit human rejection with mandatory reason (blocks production, 0 LLM)",
     "  factory spec bootstrap-baseline [o] Bootstrap feature branch from origin base & emit UNVERIFIED evidence bundle (human-only)",
-    "  factory spec verify-baseline [opt]  Diagnose (--diagnose) or record human verify/reject source baseline decision",
+    "  factory spec verify-baseline [opt]  Diagnose (--diagnose), bulk preflight (--preflight-all), or record human verify/reject source baseline decision",
     "  factory spec invalidate-baseline    Emergency decoupled quarantine/invalidation of a verified source baseline (human-only)",
     "  factory run [next] [options]        Dispatch & execute next ready task via deterministic rule-based router (Asset/CI/Antigravity/Codex)",
     "  factory run deterministic [options] Dispatch & execute next 0-LLM deterministic task (Asset Pipeline / Android Build + Static Check)",
-    "  factory review [options]            Record Human Review decision (approve | rework/reject --note | block --note)",
+    "  factory run feature [options]       Run bounded multi-task FeatureWorkflowRunner gated by 10 Operational Readiness checks (0 orchestration LLM)",
+    "  factory review [options]            Record Human Review decision (approve | rework/reject --note [--confirm-cascade-fingerprint] | block --note)",
     "  factory review history [options]    Inspect immutable review, attempt, and audit history for a task",
     "  factory review checklist [options]  Show path/policy for human-readable Android manual QA checklist",
+    "  factory recover [options]           Recover crashed workers, post-quarantine tasks, crashed bootstraps, handoffs, or --reconcile-committed (human-only)",
+    "  factory lease clear [options]       Clear one recovery_blocked/expired lease with exact --lease, --token, --reason & liveness proof (human-only)",
+    "  factory worktree rollback [options] Run P4-T04 offline fenced rollback preserving Library/ & .recovery-diffs/ (--confirm-no-user-changes, human-only)",
+    "  factory feature merge [options]     Execute 3-phase fenced git merge --no-ff after Model A + non-quarantined A2 baseline verification (human-only)",
     "  factory artifacts list [options]    List registered product artifacts (APK/AAB/IPA/source/asset/scene/prefab)",
     "  factory artifacts show [options]    Show full metadata & SHA-256 for a registered product artifact",
     "  factory builds list [options]       List internal/release build records for a feature",
     "  factory release status [options]    Read-only view of release signing & publishing approval status",
-    "  factory release approve [options]   Record immutable local human release decision bound to exact artifact SHA-256",
+    "  factory release approve [options]   Record immutable human release decision (supports --signed-approval or --oidc-token-env)",
     "  factory release sign [options]      Evaluate release signing gate & sign approved Android APK/AAB (fail-closed; never auto-publishes)",
+    "  factory publish approve [options]   Record separate verified human store publish approval (never auto-publishes)",
+    "  factory publish check [options]     Strictly read-only evaluation of publishing gate, provenance, quarantine & verified identity",
     "  factory costs [options]             Read-only LLM/Asset/Build cost & cache/retry report (0 LLM)",
     "  factory usage [options]             List raw tool_usage_records for a feature (0 LLM)",
     "  factory scheduler status [options]  Inspect multi-project concurrency and active/blocked slot leases",
@@ -346,6 +383,7 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "revision",
     "hash",
     "diagnose",
+    "preflight-all",
     "decision",
     "baseline-commit",
     "baseline-tree",
@@ -420,6 +458,24 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "guardrails-policy",
     "guardrail-policy"
   ]),
+  "run feature": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "max-cycles",
+    "commit",
+    "dry-run",
+    "format",
+    "build-mode",
+    "scene-job",
+    "guardrails-policy",
+    "guardrail-policy"
+  ]),
   review: new Set([
     "help",
     "json",
@@ -432,7 +488,60 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "actor",
     "note",
     "review-note",
+    "confirm-cascade-fingerprint",
     "idempotency-key"
+  ]),
+  recover: new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "actor",
+    "slot",
+    "reconcile-committed",
+    "feature",
+    "task",
+    "attempt",
+    "revision",
+    "hash",
+    "expected-origin-commit",
+    "expected-origin-tree",
+    "reason",
+    "note"
+  ]),
+  "lease clear": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "lease",
+    "token",
+    "actor",
+    "reason",
+    "note"
+  ]),
+  "worktree rollback": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "slot",
+    "task",
+    "attempt",
+    "before-ref",
+    "actor",
+    "confirm-no-user-changes"
+  ]),
+  "feature merge": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "revision",
+    "hash",
+    "actor",
+    "slot"
   ]),
   "review history": new Set(["help", "json", "config", "project", "task"]),
   "review checklist": new Set(["help", "json"]),
@@ -451,7 +560,9 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "actor",
     "decision",
     "note",
-    "idempotency-key"
+    "idempotency-key",
+    "signed-approval",
+    "oidc-token-env"
   ]),
   "release sign": new Set([
     "help",
@@ -463,6 +574,34 @@ const COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "channel",
     "actor",
     "output"
+  ]),
+  "publish approve": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "release-approval",
+    "signed-artifact",
+    "store",
+    "channel",
+    "actor",
+    "decision",
+    "note",
+    "idempotency-key",
+    "signed-approval",
+    "oidc-token-env"
+  ]),
+  "publish check": new Set([
+    "help",
+    "json",
+    "config",
+    "project",
+    "feature",
+    "signed-artifact",
+    "release-approval",
+    "store",
+    "channel"
   ]),
   costs: new Set(["help", "json", "config", "project", "feature", "breakdown", "pricing"]),
   usage: new Set(["help", "json", "config", "project", "feature"]),
@@ -614,6 +753,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return await handleRunDeterministicCommand(parsed);
     }
 
+    if (cmd === "run" && subcmd === "feature") {
+      assertExactPositionalCount(parsed, 2, "run feature");
+      assertAllowedFlagsForCommand(parsed, "run feature", COMMAND_ALLOWED_FLAGS["run feature"]!);
+      return await handleRunFeatureCommand(parsed);
+    }
+
     if (cmd === "run" && (subcmd === undefined || subcmd === "next")) {
       const label = subcmd === "next" ? "run next" : "run";
       assertExactPositionalCount(parsed, subcmd === "next" ? 2 : 1, label);
@@ -699,6 +844,26 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return await handleReleaseSignCommand(parsed);
     }
 
+    if (cmd === "publish" && subcmd === "approve") {
+      assertExactPositionalCount(parsed, 2, "publish approve");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "publish approve",
+        COMMAND_ALLOWED_FLAGS["publish approve"]!
+      );
+      return await handlePublishApproveCommand(parsed);
+    }
+
+    if (cmd === "publish" && subcmd === "check") {
+      assertExactPositionalCount(parsed, 2, "publish check");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "publish check",
+        COMMAND_ALLOWED_FLAGS["publish check"]!
+      );
+      return await handlePublishCheckCommand(parsed);
+    }
+
     if (cmd === "costs") {
       assertExactPositionalCount(parsed, 1, "costs");
       assertAllowedFlagsForCommand(parsed, "costs", COMMAND_ALLOWED_FLAGS["costs"]!);
@@ -719,6 +884,38 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         COMMAND_ALLOWED_FLAGS["scheduler status"]!
       );
       return await handleSchedulerStatusCommand(parsed);
+    }
+
+    if (cmd === "recover") {
+      assertExactPositionalCount(parsed, 1, "recover");
+      assertAllowedFlagsForCommand(parsed, "recover", COMMAND_ALLOWED_FLAGS["recover"]!);
+      return await handleRecoverCommand(parsed);
+    }
+
+    if (cmd === "lease" && subcmd === "clear") {
+      assertExactPositionalCount(parsed, 2, "lease clear");
+      assertAllowedFlagsForCommand(parsed, "lease clear", COMMAND_ALLOWED_FLAGS["lease clear"]!);
+      return await handleLeaseClearCommand(parsed);
+    }
+
+    if (cmd === "worktree" && subcmd === "rollback") {
+      assertExactPositionalCount(parsed, 2, "worktree rollback");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "worktree rollback",
+        COMMAND_ALLOWED_FLAGS["worktree rollback"]!
+      );
+      return await handleWorktreeRollbackCommand(parsed);
+    }
+
+    if (cmd === "feature" && subcmd === "merge") {
+      assertExactPositionalCount(parsed, 2, "feature merge");
+      assertAllowedFlagsForCommand(
+        parsed,
+        "feature merge",
+        COMMAND_ALLOWED_FLAGS["feature merge"]!
+      );
+      return await handleFeatureMergeCommand(parsed);
     }
 
     process.stderr.write(

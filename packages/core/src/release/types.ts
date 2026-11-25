@@ -1,13 +1,23 @@
 import type { ArtifactSigningStatus } from "../artifacts/types.js";
 import type {
   AndroidAabSignatureAlgorithm,
+  ApprovalAction,
+  ApproverIdentityTrustConfig,
   FactoryConfig,
-  SecretStoreRegistry
+  OidcJwtAlgorithm,
+  SecretStoreRegistry,
+  SignedApproverAlgorithm
 } from "../config/index.js";
 import type { CommandProcessRunner } from "../static-checks/index.js";
 import type { ReleaseGateErrorCode } from "./errors.js";
 
-export type { AndroidAabSignatureAlgorithm };
+export type {
+  AndroidAabSignatureAlgorithm,
+  ApprovalAction,
+  ApproverIdentityTrustConfig,
+  OidcJwtAlgorithm,
+  SignedApproverAlgorithm
+};
 
 export type IdentityAssuranceLevel =
   | "verified_ci_oidc"
@@ -123,6 +133,10 @@ export interface EvaluateReleaseSigningGateInput {
   readonly actualArtifactSha256: string;
   readonly releaseChannel: string;
   readonly releaseApproval: ReleaseApprovalRecord | undefined;
+  /** Optional configured approver identity trust policy (enforces revocation & human authorization at signing time). */
+  readonly approverIdentityTrust?: ApproverIdentityTrustConfig | undefined;
+  /** Optional persisted non-secret identity verification audit summary from audit_events for releaseApproval. */
+  readonly releaseApprovalIdentityAudit?: VerifiedApprovalAuditMetadata | null | undefined;
 }
 
 export interface ReleaseSigningGateDecision {
@@ -144,6 +158,12 @@ export interface EvaluatePublishingGateInput {
   readonly actualSignedArtifactSha256: string;
   readonly storeTarget: StorePublishTarget;
   readonly releaseChannel: string;
+  /** Optional configured approver identity trust policy (enforces revocation & human authorization at publish check). */
+  readonly approverIdentityTrust?: ApproverIdentityTrustConfig | undefined;
+  /** Optional persisted non-secret identity verification audit summary for releaseApproval. */
+  readonly releaseApprovalIdentityAudit?: VerifiedApprovalAuditMetadata | null | undefined;
+  /** Optional persisted non-secret identity verification audit summary for publishApproval. */
+  readonly publishApprovalIdentityAudit?: VerifiedApprovalAuditMetadata | null | undefined;
 }
 
 export interface PublishingGateDecision {
@@ -151,6 +171,174 @@ export interface PublishingGateDecision {
   readonly status: "AUTHORIZED" | "BLOCKED";
   readonly errorCode: ReleaseGateErrorCode | null;
   readonly reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// Verified Approver Identity Contracts (SEC-CLI-01 / REM-T01)
+// ---------------------------------------------------------------------------
+
+export interface SignedApprovalBasePayload {
+  readonly action: ApprovalAction;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly snapshotHash: string;
+  readonly releaseChannel: string;
+  readonly decision: ReleaseApprovalDecision;
+  readonly actor: string;
+  readonly idempotencyKey: string;
+  readonly nonce: string;
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+  /** Optional SHA-256 hex digest of the approval note text to bind review rationale cryptographically. */
+  readonly noteSha256?: string | undefined;
+}
+
+export interface SignedReleaseApprovalPayload extends SignedApprovalBasePayload {
+  readonly action: "release_approval";
+  readonly artifactId: string;
+  readonly artifactSha256: string;
+}
+
+export interface SignedPublishApprovalPayload extends SignedApprovalBasePayload {
+  readonly action: "publish_approval";
+  readonly releaseApprovalId: string;
+  readonly signedArtifactId: string;
+  readonly signedArtifactSha256: string;
+  readonly storeTarget: StorePublishTarget;
+}
+
+export type SignedApprovalPayload = SignedReleaseApprovalPayload | SignedPublishApprovalPayload;
+
+export interface SignedApprovalEnvelope {
+  readonly schemaVersion: "1.0";
+  readonly action: ApprovalAction;
+  readonly keyId: string;
+  readonly algorithm: SignedApproverAlgorithm;
+  readonly payload: SignedApprovalPayload;
+  readonly signatureBase64Url: string;
+}
+
+export type VerifyApprovalTargetBinding =
+  | {
+      readonly action: "release_approval";
+      readonly projectId: string;
+      readonly featureRecordId: string;
+      readonly specRevisionId: string;
+      readonly specRevision: string;
+      readonly snapshotHash: string;
+      readonly artifactId: string;
+      readonly artifactSha256: string;
+      readonly releaseChannel: string;
+      readonly decision: ReleaseApprovalDecision;
+      readonly expectedActor?: string | undefined;
+      readonly expectedIdempotencyKey?: string | undefined;
+      readonly note?: string | null | undefined;
+    }
+  | {
+      readonly action: "publish_approval";
+      readonly projectId: string;
+      readonly featureRecordId: string;
+      readonly specRevisionId: string;
+      readonly specRevision: string;
+      readonly snapshotHash: string;
+      readonly releaseApprovalId: string;
+      readonly signedArtifactId: string;
+      readonly signedArtifactSha256: string;
+      readonly storeTarget: StorePublishTarget;
+      readonly releaseChannel: string;
+      readonly decision: ReleaseApprovalDecision;
+      readonly expectedActor?: string | undefined;
+      readonly expectedIdempotencyKey?: string | undefined;
+      readonly note?: string | null | undefined;
+    };
+
+export interface ApprovalReplayCheckInput {
+  readonly action: ApprovalAction;
+  readonly verificationMethod: "verified_signed_approver" | "verified_ci_oidc";
+  readonly evidenceDigestSha256: string;
+  readonly nonceOrJti: string | null;
+  readonly idempotencyKey: string | null;
+  readonly projectId: string;
+  readonly featureRecordId: string;
+  readonly specRevisionId: string;
+  readonly artifactId: string;
+  readonly releaseChannel: string;
+  readonly storeTarget?: StorePublishTarget | undefined;
+}
+
+export interface ApprovalReplayCheckResult {
+  readonly replayed: boolean;
+  readonly reason?: string | undefined;
+}
+
+export type ApprovalEvidenceReplayGuard = (
+  input: ApprovalReplayCheckInput
+) => Promise<ApprovalReplayCheckResult> | ApprovalReplayCheckResult;
+
+export interface VerifiedWorkloadAuthentication {
+  readonly issuerId: string;
+  readonly issuer: string;
+  readonly audience: string;
+  readonly subject: string;
+  readonly jwtId: string | null;
+  readonly repository: string | null;
+  readonly workflowRef: string | null;
+  readonly environment: string | null;
+  readonly gitRef: string | null;
+  readonly issuedAtUtc: string;
+  readonly expiresAtUtc: string;
+  readonly keyId: string;
+  readonly algorithm: OidcJwtAlgorithm;
+  readonly publicKeySha256: string;
+}
+
+export interface VerifiedApproverIdentityResult {
+  readonly identityAssuranceLevel: "verified_signed_approver" | "verified_ci_oidc";
+  readonly verificationMethod: "signed_approval_envelope" | "ci_oidc_jwt";
+  readonly action: ApprovalAction;
+  readonly actor: string;
+  readonly humanAuthorizationVerified: true;
+  readonly keyId: string;
+  readonly publicKeySha256: string;
+  readonly algorithm: SignedApproverAlgorithm | OidcJwtAlgorithm;
+  readonly evidenceDigestSha256: string;
+  readonly canonicalPayloadSha256: string | null;
+  readonly nonceOrJti: string | null;
+  readonly idempotencyKey: string | null;
+  readonly issuedAtUtc: string;
+  readonly expiresAtUtc: string;
+  readonly verifiedAtUtc: string;
+  readonly workloadAuth: VerifiedWorkloadAuthentication | null;
+}
+
+/**
+ * Strictly non-secret audit summary persisted inside `audit_events.payload_json`
+ * alongside verified release and publishing approvals (never includes raw JWTs,
+ * private keys, or credentials).
+ */
+export interface VerifiedApprovalAuditMetadata {
+  readonly identity_assurance_level: "verified_signed_approver" | "verified_ci_oidc";
+  readonly verification_method: "signed_approval_envelope" | "ci_oidc_jwt";
+  readonly action: ApprovalAction;
+  readonly verified_actor: string;
+  readonly human_authorization_verified: true;
+  readonly key_id: string;
+  readonly public_key_sha256: string;
+  readonly algorithm: string;
+  readonly evidence_digest_sha256: string;
+  readonly canonical_payload_sha256: string | null;
+  readonly nonce_or_jti: string | null;
+  readonly issued_at_utc: string;
+  readonly expires_at_utc: string;
+  readonly verified_at_utc: string;
+  readonly oidc_issuer_id: string | null;
+  readonly oidc_issuer: string | null;
+  readonly oidc_workload_subject: string | null;
+  readonly oidc_repository: string | null;
+  readonly oidc_workflow_ref: string | null;
+  readonly oidc_environment: string | null;
 }
 
 export interface AndroidReleaseSignRequest {
@@ -176,6 +364,8 @@ export interface AndroidReleaseSignRequest {
   readonly sourceSigningStatus?: ArtifactSigningStatus;
   readonly releaseChannel: string;
   readonly releaseApproval: ReleaseApprovalRecord | undefined;
+  /** Optional persisted non-secret identity verification audit summary for releaseApproval. */
+  readonly releaseApprovalIdentityAudit?: VerifiedApprovalAuditMetadata | null | undefined;
   readonly actor: string;
   /**
    * Explicit Android signing key role. Defaults to:

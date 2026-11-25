@@ -1,6 +1,10 @@
 import type { RuntimeTaskHandler, TaskComplexity, TaskKind } from "@game-factory/contracts";
 import type { BuildRecord } from "../artifacts/types.js";
-import type { TaskAttemptRecord, ToolUsageRecord } from "../repositories/types.js";
+import type {
+  LeaseResourceType,
+  TaskAttemptRecord,
+  ToolUsageRecord
+} from "../repositories/types.js";
 
 export type CostMeasurementSource =
   | "measured"
@@ -209,6 +213,12 @@ export interface ResourceAwareTaskCandidate {
   readonly canonicalUnityLibraryPath: string;
   readonly requiresUnityProcess: boolean;
   readonly priority: number;
+  /** Optional canonical feature-branch ownership key (defaults to `${projectId}:${featureRecordId}`). */
+  readonly featureBranchKey?: string;
+  /** Optional sticky-slot worktree affinity preference for the feature branch (P4-T03/P4-T13). */
+  readonly stickySlotId?: string | null;
+  /** Optional resource type for per-resource-type concurrency accounting (defaults to "unity_editor"). */
+  readonly resourceType?: LeaseResourceType;
 }
 
 export interface ResourceAwareScheduleInput {
@@ -216,12 +226,29 @@ export interface ResourceAwareScheduleInput {
   readonly globalMaxConcurrency?: number;
   readonly availableLeaseSlots: number;
   readonly candidates: readonly ResourceAwareTaskCandidate[];
+  /** Currently active `feature_branch` lease keys (`${projectId}:${featureRecordId}`). */
+  readonly activeFeatureBranchKeys?: readonly string[];
+  /** Currently `recovery_blocked` `feature_branch` lease keys. */
+  readonly recoveryBlockedFeatureBranchKeys?: readonly string[];
+  /** Currently active scoped slot lease keys (`${projectId}:${slotId}`). */
+  readonly activeSlotKeys?: readonly string[];
+  /** Currently `recovery_blocked` scoped slot lease keys (`${projectId}:${slotId}`). */
+  readonly recoveryBlockedSlotKeys?: readonly string[];
+  /** Total active + `recovery_blocked` slot leases counted against `globalMaxConcurrency`. */
+  readonly holdingSlotLeaseCount?: number;
+  /** Total active + `recovery_blocked` `feature_branch` leases counted against `globalMaxConcurrency`. */
+  readonly holdingBranchLeaseCount?: number;
 }
 
 export interface ResourceAwareScheduleDecision {
   readonly llmTokensUsedForScheduling: 0;
+  /** Explicit boundary marker: planning is pure/read-only and strictly distinct from authoritative DB lease acquisition. */
+  readonly planningOnly: true;
   readonly effectiveConcurrencyLimit: number;
   readonly executionMode: "sequential" | "parallel_isolated";
+  readonly stickyAffinityHonored: boolean;
+  readonly globalHoldingSlotLeasesAccounted: number;
+  readonly globalHoldingBranchLeasesAccounted: number;
   readonly selected: readonly ResourceAwareTaskCandidate[];
   readonly deferred: readonly {
     readonly taskId: string;

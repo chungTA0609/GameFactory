@@ -375,6 +375,18 @@ export interface MergeFeatureBranchInput {
   readonly expectedSpecRevision: string;
   readonly expectedSnapshotHash: string;
   readonly actor: string;
+  /**
+   * When true (P4-T14 `factory feature merge`), acquires a continuous fenced `feature_branch`
+   * lease across Phase 1 (DB verify) -> Phase 2 (Git merge outside DB tx) -> Phase 3 (locked
+   * post-merge revalidation + audit) and retains `recovery_blocked` if Phase 3 fails after Git moved.
+   */
+  readonly acquireFeatureBranchLease?: boolean;
+  /** When true, requires an accepted non-quarantined A2 source baseline before and after Git merge. */
+  readonly requireVerifiedBaseline?: boolean;
+  /** Optional holder identifier for the temporary `feature_branch` merge lease. */
+  readonly holderId?: string;
+  /** Optional deterministic hook invoked strictly after Phase 2 Git merge and before Phase 3 revalidation (for testing mid-merge quarantine). */
+  readonly beforePhaseCHook?: (context: { readonly mergeCommitSha: string }) => Promise<void>;
 }
 
 export type MergeFeatureBranchResult =

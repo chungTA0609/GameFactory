@@ -389,13 +389,46 @@ export class ZeroLlmAssetPipeline implements DeterministicAssetTaskHandler {
 
     let selectedIds: Set<string>;
     if (input.targetAssetIds !== undefined) {
+      if (input.targetAssetIds.length === 0) {
+        return buildFinalResult({
+          status: "FAIL",
+          summary: `Task "${input.taskKey}" specified an empty targetAssetIds subset; omit targetAssetIds to use scope-based selection.`,
+          errorCode: "ASSET_MANIFEST_INVALID",
+          errorSlice: null,
+          assets: [],
+          unityImportOutcome: null,
+          unityPrefabOutcome: null
+        });
+      }
       selectedIds = new Set<string>();
       for (const requestedId of input.targetAssetIds) {
-        if (!assetsById.has(requestedId)) {
+        const requestedItem = assetsById.get(requestedId);
+        if (requestedItem === undefined) {
           return buildFinalResult({
             status: "FAIL",
             summary: `Task requested unknown asset ID "${requestedId}" not present in approved ASSET_MANIFEST.json (${input.specRevision}).`,
             errorCode: "ASSET_MANIFEST_INVALID",
+            errorSlice: null,
+            assets: [],
+            unityImportOutcome: null,
+            unityPrefabOutcome: null
+          });
+        }
+        const requestedRepoRel = toRepoRelativeUnityPath(
+          projectMetadata.projectRelativePath,
+          requestedItem.target_path
+        );
+        if (
+          !isPathWithinTaskScope(
+            requestedRepoRel,
+            input.taskScope,
+            projectMetadata.projectRelativePath
+          )
+        ) {
+          return buildFinalResult({
+            status: "BLOCKED",
+            summary: `Task "${input.taskKey}" requested asset ID "${requestedId}" targeting "${requestedRepoRel}", which is outside approved task scope [${input.taskScope.join(", ")}].`,
+            errorCode: "ASSET_PATH_OUT_OF_SCOPE",
             errorSlice: null,
             assets: [],
             unityImportOutcome: null,

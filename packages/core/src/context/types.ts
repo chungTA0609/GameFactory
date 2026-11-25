@@ -1,5 +1,15 @@
 import type { RuntimeTaskHandler, TaskComplexity, TaskKind } from "@game-factory/contracts";
-import type { AttemptKind } from "../repositories/types.js";
+import type {
+  BaselineQuarantineEventRecord,
+  SpecRevisionApprovalStatusSummary,
+  VerifiedSourceBaselineRecord
+} from "../repositories/source-baselines.js";
+import type { AttemptKind, FeatureRecord, SpecRevisionRecord } from "../repositories/types.js";
+import type {
+  LineageAttemptSnapshot,
+  LineageTaskSnapshot,
+  SourceBaselineGitInspector
+} from "../workflow/source-baseline.js";
 
 export const TASK_PACKET_SCHEMA_VERSION = "1.0" as const;
 export const PROMPT_PREFIX_SCHEMA_VERSION = "1.0" as const;
@@ -95,6 +105,119 @@ export interface ReworkFeedbackContext {
   readonly humanFeedback: string;
 }
 
+export const UPSTREAM_CONTEXT_SCHEMA_VERSION = "1.0" as const;
+
+export type UpstreamContextDiagnosticCode =
+  | "OMITTED_BY_BYTE_BUDGET"
+  | "OMITTED_EXCLUDED_FILE"
+  | "INELIGIBLE_LINEAGE"
+  | "INELIGIBLE_ATTEMPT_STATE"
+  | "INELIGIBLE_NOT_DIRECT_UPSTREAM"
+  | "MISSING_SOURCE_EVIDENCE";
+
+export interface UpstreamContextDiagnostic {
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly code: UpstreamContextDiagnosticCode;
+  readonly message: string;
+}
+
+export interface UpstreamContextFileEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly lineCount: number;
+  readonly symbols: readonly ExtractedInterfaceSignature[];
+  readonly readOnly: true;
+}
+
+export interface UpstreamTaskContextEntry {
+  readonly taskId: string;
+  readonly taskKey: string;
+  readonly attemptId: string;
+  readonly attemptNumber: number;
+  readonly attemptKind: AttemptKind;
+  readonly specRevisionId: string;
+  readonly commitSha: string;
+  readonly treeSha: string;
+  readonly contentAggregateHash: string;
+  readonly lineageValid: true;
+  readonly baselineVerdict: "VERIFIED_CLEAN_BASELINE" | "VERIFIED_REMEDIATED_BASELINE";
+  readonly files: readonly UpstreamContextFileEntry[];
+  readonly readOnly: true;
+}
+
+/**
+ * Bounded, hash-verified, strictly READ-ONLY upstream context packet (`P4-T08`, `P4-DEC-001 Option B`).
+ * NEVER expands writable `StatelessTaskPacket.allowedPaths` (`allowedPaths === task.scope`).
+ */
+export interface UpstreamTaskContextPacket {
+  readonly schemaVersion: typeof UPSTREAM_CONTEXT_SCHEMA_VERSION;
+  readonly readOnly: true;
+  readonly specRevisionId: string;
+  readonly specRevision: string;
+  readonly baselineId: string;
+  readonly baselineVerdict: "VERIFIED_CLEAN_BASELINE" | "VERIFIED_REMEDIATED_BASELINE";
+  readonly maxUpstreamContextBytes: number;
+  readonly serializedByteLength: number;
+  readonly truncated: boolean;
+  readonly omittedTaskIds: readonly string[];
+  readonly omittedFilePaths: readonly string[];
+  readonly entries: readonly UpstreamTaskContextEntry[];
+  readonly diagnostics: readonly UpstreamContextDiagnostic[];
+  readonly aggregateHash: string;
+}
+
+export interface BuildUpstreamContextRequest {
+  readonly feature: Pick<
+    FeatureRecord,
+    "id" | "projectId" | "featureId" | "gitBranch" | "activeSpecRevisionId" | "reviewGateMode"
+  >;
+  readonly revision: Pick<
+    SpecRevisionRecord,
+    "id" | "projectId" | "featureRecordId" | "specRevision" | "snapshotHash"
+  >;
+  readonly baseline: VerifiedSourceBaselineRecord | null;
+  readonly quarantineEvents: readonly BaselineQuarantineEventRecord[];
+  readonly priorRevisionBaselines?: readonly VerifiedSourceBaselineRecord[];
+  readonly specApprovalStatus?: SpecRevisionApprovalStatusSummary;
+  readonly tasks: readonly LineageTaskSnapshot[];
+  readonly attempts: readonly LineageAttemptSnapshot[];
+  /** Direct DAG upstream task IDs (`depends_on`) of the downstream task. */
+  readonly directUpstreamTaskIds: readonly string[];
+  /**
+   * Optional explicit `context_from` subset (must be a subset of `directUpstreamTaskIds` or
+   * verified DAG ancestors). When omitted, defaults to `directUpstreamTaskIds`.
+   */
+  readonly requestedContextFromTaskIds?: readonly string[];
+  /** Authoritative repository-relative file paths associated with each upstream task ID. */
+  readonly upstreamFilePathsByTaskId:
+    | ReadonlyMap<string, readonly string[]>
+    | Readonly<Record<string, readonly string[]>>;
+  /**
+   * Optional authoritative SHA-256 content hashes keyed by normalized repo-relative file path.
+   * When present for a file, any live disk hash mismatch fails closed immediately (tamper detection).
+   */
+  readonly expectedFileHashes?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+  /**
+   * Optional v1.1 `read_only_scope` allowlist (strictly read-only; `.unity`/`.prefab`/`.meta`
+   * forbidden; NEVER merged into `allowedPaths`).
+   */
+  readonly readOnlyScope?: readonly string[];
+  readonly gitInspector: SourceBaselineGitInspector;
+  /**
+   * Mandatory explicit UTF-8 serialized byte budget for `UpstreamTaskContextPacket` (`P4-T08`).
+   * Missing or invalid values fail closed — never falls back to an unlimited budget.
+   */
+  readonly maxUpstreamContextBytes: number;
+  /**
+   * Policy when an individual direct upstream fails lineage/attempt eligibility (default: `"fail_closed"`).
+   * Note: missing/quarantined baseline, superseded revision, tampered hashes, invalid config,
+   * and secret leaks ALWAYS fail closed regardless of this setting.
+   */
+  readonly onIneligibleUpstream?: "fail_closed" | "omit_with_diagnostic";
+}
+
 export interface StatelessTaskPacket {
   readonly packetSchemaVersion: typeof TASK_PACKET_SCHEMA_VERSION;
   /** Workers MUST launch a fresh LLM session per task/attempt and discard it afterward (ADR-07). */
@@ -129,6 +252,12 @@ export interface StatelessTaskPacket {
     readonly symbols: readonly ExtractedInterfaceSignature[];
   }[];
   readonly fileSlices: readonly FileSlice[];
+  /**
+   * Optional bounded, hash-verified, strictly READ-ONLY upstream context (`P4-T08`).
+   * Omitted on single-task packets when no upstream context is requested.
+   * NEVER expands `allowedPaths`.
+   */
+  readonly upstreamContext?: UpstreamTaskContextPacket;
   /** Non-null ONLY for rework attempts backed by a verified source_review_action_id. */
   readonly reworkFeedback: ReworkFeedbackContext | null;
   /** Optional bounded diagnostic slice on compile_retry attempts only (never full Editor.log). */
@@ -186,4 +315,9 @@ export interface BuildTaskPacketInput {
   /** Optional max UTF-8 bytes allowed for compile_retry errorSlice (defaults to 8192). */
   readonly errorSliceMaxBytes?: number;
   readonly knownSecrets?: readonly string[];
+  /**
+   * Optional bounded read-only upstream context request (`P4-T08`, `P4-DEC-001 Option B`).
+   * When omitted, single-task packet construction behaves identically to Phase 3.
+   */
+  readonly upstreamContext?: BuildUpstreamContextRequest;
 }
